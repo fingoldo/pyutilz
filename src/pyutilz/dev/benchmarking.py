@@ -757,7 +757,8 @@ def _placed_variant(fn: Callable, on_device: bool) -> Callable:
                 return _tree_to_host(fn(*args))
             except Exception:  # nosec B110 - a host-only variant: it pays the read-back, which is what it costs on data that lives on the device
                 logger.debug("placed sweep: variant failed on device arrays, retrying on host copies", exc_info=True)
-        return _tree_to_host(fn(*_tree_to_host(args)))
+            return _tree_to_host(fn(*_tree_to_host(args)))
+        return _tree_to_host(fn(*args))  # host-in: the inputs as the sweep made them (a module whose inputs are device arrays by construction keeps them)
 
     return _run
 

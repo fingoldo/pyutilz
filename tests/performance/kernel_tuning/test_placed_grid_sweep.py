@@ -1,4 +1,5 @@
 """A GPU-capable entry whose zero-argument tuner runs ``sweep_backend_grid`` is declared for host-in and device-in and swept once per placement."""
+
 from __future__ import annotations
 
 import numpy as np
@@ -39,7 +40,9 @@ def _tuner():
 
 def _entry(**extra):
     """The registered entry of ``_tuner``."""
-    return reg.kernel_tuner(kernel_name="placed_grid", variant_fns=(), tuner=_tuner, axes={"n": [100, 1000]}, fallback=lambda n: "host", gpu_capable=True, **extra)
+    return reg.kernel_tuner(
+        kernel_name="placed_grid", variant_fns=(), tuner=_tuner, axes={"n": [100, 1000]}, fallback=lambda n: "host", gpu_capable=True, **extra
+    )
 
 
 def test_zero_arg_grid_tuner_gets_host_and_device_in_scenarios():
@@ -62,3 +65,23 @@ def test_a_cpu_only_entry_or_a_declared_one_is_left_alone():
     assert tuple(spec.residencies) == (("host", "host"),) and spec.tuner is _tuner
     declared = _entry(residencies=(("host", "host"),))
     assert tuple(declared.residencies) == (("host", "host"),) and declared.tuner is _tuner
+
+
+def test_host_in_scenario_leaves_inputs_that_are_device_arrays_by_construction():
+    """A sweep whose ``make_inputs`` already builds device arrays (its variants need them) is not given host copies in the host-in scenario."""
+    from pyutilz.dev.benchmarking import GRID_PLACEMENT, sweep_backend_grid
+
+    def make(dims):
+        """Device inputs by construction."""
+        return (cp.arange(int(dims["n"]), dtype=cp.float64),)
+
+    def only_device(x):
+        """Breaks on a numpy array."""
+        return (x * 2.0).get()
+
+    token = GRID_PLACEMENT.set({"in": "host", "used": False})
+    try:
+        regions = sweep_backend_grid({"a": only_device, "b": only_device}, {"n": [100]}, make, reference="a", repeats=2, prune_dominated=False)
+    finally:
+        GRID_PLACEMENT.reset(token)
+    assert regions
