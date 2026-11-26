@@ -240,6 +240,46 @@ def _bind_scenario(tuner: Callable[..., list], scenario: tuple) -> Callable[[], 
     return _tune_scenario
 
 
+#: the placements a grid sweep without placements of its own is timed in: host arrays, and device-resident arrays read back on the host.
+_GRID_PLACEMENTS = (("host", "host"), ("device", "host"))
+
+
+def _placed_grid_tuner(tuner: Callable[[], list]) -> Callable[..., list]:
+    """``tuner`` (a zero-arg ``sweep_backend_grid`` runner) as a tuner of data placements: ``pyutilz.dev.benchmarking.GRID_PLACEMENT`` tells the grid sweep inside it where to put the inputs."""
+
+    def _placed(data_in_residency: str = "host", data_out_residency: str = "host") -> list:
+        """Run the sweep for the input placement (the output side of a placed grid sweep is the host)."""
+        from pyutilz.dev.benchmarking import GRID_PLACEMENT
+
+        state = {"in": str(data_in_residency), "used": False}
+        token = GRID_PLACEMENT.set(state)
+        try:
+            return tuner()
+        finally:
+            GRID_PLACEMENT.reset(token)
+            if not state["used"]:
+                logger.debug("kernel_tuner: the tuner %r ran no sweep_backend_grid, so its %s-input scenario is its host sweep", getattr(tuner, "__name__", tuner), data_in_residency)
+
+    _placed.residencies = _GRID_PLACEMENTS  # type: ignore[attr-defined]
+    _placed.__name__ = getattr(tuner, "__name__", "placed_tuner")
+    return _placed
+
+
+def _wants_grid_placements(kwargs: dict) -> bool:
+    """Whether a GPU-capable entry with a zero-argument tuner and no placements declared gets the host / device-in scenarios for its grid sweep."""
+    import importlib.util
+
+    tuner = kwargs.get("tuner")
+    if not (kwargs.get("gpu_capable") and callable(tuner)) or getattr(tuner, "residencies", None):
+        return False
+    try:
+        if inspect.signature(tuner).parameters:
+            return False
+    except (TypeError, ValueError):
+        return False
+    return importlib.util.find_spec("cupy") is not None
+
+
 def kernel_tuner(**kwargs) -> "TunerSpec":
     """Build + register a TunerSpec. Call it directly at a consumer module's
     top level (pyutilz is a hard dependency, so no defensive try/except is
@@ -264,6 +304,9 @@ def kernel_tuner(**kwargs) -> "TunerSpec":
         placements = getattr(kwargs.get("tuner"), "residencies", None)
         if placements:
             kwargs["residencies"] = placements
+    if "residencies" not in kwargs and _wants_grid_placements(kwargs):
+        kwargs["tuner"] = _placed_grid_tuner(kwargs["tuner"])
+        kwargs["residencies"] = _GRID_PLACEMENTS
     spec = TunerSpec(**kwargs)
     spec.residencies = normalize_scenarios(spec.residencies)
     if len(spec.residencies) > 1 and callable(spec.tuner):
