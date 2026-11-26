@@ -259,6 +259,11 @@ def kernel_tuner(**kwargs) -> "TunerSpec":
 
     Registered under its (globally-unique) ``kernel_name``. Idempotent on
     re-registration. Returns the spec (handy for tests / introspection)."""
+    if "residencies" not in kwargs:
+        # a tuner that sweeps several data placements says which (``tuner.residencies``), so the entry is declared for them without every call site repeating it
+        placements = getattr(kwargs.get("tuner"), "residencies", None)
+        if placements:
+            kwargs["residencies"] = placements
     spec = TunerSpec(**kwargs)
     spec.residencies = normalize_scenarios(spec.residencies)
     if len(spec.residencies) > 1 and callable(spec.tuner):
