@@ -247,8 +247,8 @@ _GRID_PLACEMENTS = (("host", "host"), ("device", "host"))
 def _placed_grid_tuner(tuner: Callable[[], list]) -> Callable[..., list]:
     """``tuner`` (a zero-arg ``sweep_backend_grid`` runner) as a tuner of data placements: ``pyutilz.dev.benchmarking.GRID_PLACEMENT`` tells the grid sweep inside it where to put the inputs."""
 
-    def _placed(data_in_residency: str = "host", data_out_residency: str = "host") -> list:
-        """Run the sweep for the input placement (the output side of a placed grid sweep is the host)."""
+    def _placed(data_in_residency: str = "host", **_output_side: str) -> list:
+        """Run the sweep for the input placement (the output side of a placed grid sweep is the host, so the ``data_out_residency`` the scenario passes is not read)."""
         from pyutilz.dev.benchmarking import GRID_PLACEMENT
 
         state = {"in": str(data_in_residency), "used": False}
@@ -275,7 +275,8 @@ def _wants_grid_placements(kwargs: dict) -> bool:
     try:
         if inspect.signature(tuner).parameters:
             return False
-    except (TypeError, ValueError):
+    except (TypeError, ValueError) as exc:
+        logger.warning("kernel_tuner: the signature of the tuner %r cannot be inspected (%s: %s), so no host / device-in placements are declared for it", getattr(tuner, "__name__", tuner), type(exc).__name__, exc)
         return False
     return importlib.util.find_spec("cupy") is not None
 
