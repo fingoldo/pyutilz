@@ -117,7 +117,7 @@ repos:
       # Moved pre-commit -> pre-push 2026-10-04: ~3 min (subprocess isolation), far over the per-commit budget.
       - id: pyutilz-meta-tests
         name: "pyutilz meta-tests (alias / API / optional-deps / side effects)"
-        entry: pytest tests/test_meta/ --no-cov -p no:randomly -q -x
+        entry: python -m py_ci_shared.host_gate_lock --label pyutilz-meta --min-headroom-gib 30 -- pytest tests/test_meta/ --no-cov -p no:randomly -q -x
         language: system
         types: [python]
         pass_filenames: false
@@ -296,7 +296,7 @@ repos:
   # run on demand: `pre-commit run --hook-stage manual mypy-full-manual`.
   # rev is the same full SHA as every workflow `uses:` ref and requirements-dev.txt, so a hook run and CI execute one release.
   - repo: https://github.com/fingoldo/py-ci-shared
-    rev: 6cde3dc7ea7d8b36fb8273a5acb9dc96cf70caa5  # v1.23.12  # pragma: allowlist secret
+    rev: 60e21d8ccd902f9f10ed92320ee3c873ce03201c  # v1.23.17  # pragma: allowlist secret
     hooks:
       - id: mypy-full-manual
         args: ['src/pyutilz']
@@ -324,7 +324,7 @@ repos:
       # Moved pre-commit -> pre-push 2026-10-04: whole-project mypy takes minutes; a per-commit hook this slow gets --no-verify.
       - id: mypy-full-blocking
         name: "mypy (whole project, blocking, completion-asserted)"
-        entry: python -m py_ci_shared.mypy_gate --min-files 185 src/pyutilz
+        entry: python -m py_ci_shared.host_gate_lock --label mypy-full --min-headroom-gib 30 -- python -m py_ci_shared.mypy_gate --min-files 185 src/pyutilz
         language: system
         types: [python]
         pass_filenames: false
@@ -338,7 +338,9 @@ repos:
     hooks:
       - id: pytest-smoke-on-push
         name: "smoke tests: tests/stats (push only; full suite + matrix left to CI)"
-        entry: pytest tests/stats --no-cov -p no:randomly -n 2 -m "not gpu and not slow" -x
+        entry: >-
+          python -m py_ci_shared.host_gate_lock --label pytest-smoke --min-headroom-gib 30 --
+          pytest tests/stats --no-cov -p no:randomly -n 2 -m "not gpu and not slow" -x
         language: system
         types: [python]
         pass_filenames: false
