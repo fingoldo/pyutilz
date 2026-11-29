@@ -6,6 +6,7 @@ from __future__ import annotations
 # LOGGING
 # ----------------------------------------------------------------------------------------------------------------------------
 
+import contextvars
 import logging
 
 logger = logging.getLogger(__name__)
@@ -729,6 +730,39 @@ def _sweep_grid_cell(ctx: _GridSweepCtx, idx: tuple, combo: tuple, dims: dict) -
             _record_measured_cell(ctx, idx, combo, dims, res, measured)
 
 
+#: The data placement a ``sweep_backend_grid`` call must time, set by ``kernel_tuning.registry`` around a tuner that declares no placements itself: ``{"in": "host"|"device", "used": bool}``.
+#: When set, the sweep places the inputs on that side (outside the timing), runs every variant on them (a variant that cannot take device arrays is run on host copies, so its time carries the
+#: read-back, a pessimistic time and never an error) and reads every result back to the host (the output side of such scenarios is the host).
+GRID_PLACEMENT: "contextvars.ContextVar[Optional[dict]]" = contextvars.ContextVar("pyutilz_grid_placement", default=None)
+
+
+def _tree_to_host(value: Any) -> Any:
+    """``value`` with every device array replaced by its host copy (tuples, lists and dicts are walked)."""
+    if isinstance(value, (tuple, list)):
+        return type(value)(_tree_to_host(v) for v in value)
+    if isinstance(value, dict):
+        return {k: _tree_to_host(v) for k, v in value.items()}
+    if hasattr(value, "__cuda_array_interface__") and hasattr(value, "get"):
+        return value.get()
+    return value
+
+
+def _placed_variant(fn: Callable, on_device: bool) -> Callable:
+    """``fn`` for a placed sweep: tried on the arrays as placed, on host copies when it cannot take them, its result on the host."""
+
+    def _run(*args: Any) -> Any:
+        """One timed call of the variant in the placement of the sweep."""
+        if on_device:
+            try:
+                return _tree_to_host(fn(*args))
+            except Exception:  # nosec B110 - a host-only variant: it pays the read-back, which is what it costs on data that lives on the device
+                logger.debug("placed sweep: variant failed on device arrays, retrying on host copies", exc_info=True)
+            return _tree_to_host(fn(*_tree_to_host(args)))
+        return _tree_to_host(fn(*args))  # host-in: the inputs as the sweep made them (a module whose inputs are device arrays by construction keeps them)
+
+    return _run
+
+
 def sweep_backend_grid(
     variants: "dict[str, Callable]",
     axes: "dict[str, list]",
@@ -815,6 +849,11 @@ def sweep_backend_grid(
 
     if not variants or not axes:
         return []
+    placement = GRID_PLACEMENT.get()
+    if placement is not None:  # a placed sweep (see ``GRID_PLACEMENT``): one residency, the variants made placement-tolerant
+        placement["used"] = True
+        residencies = (placement["in"],)
+        variants = {k: _placed_variant(v, placement["in"] == "device") for k, v in variants.items()}
     names = list(variants)
     ref = reference or names[0]
     dim_names = list(axes)
