@@ -117,7 +117,7 @@ repos:
       # Moved pre-commit -> pre-push 2026-10-04: ~3 min (subprocess isolation), far over the per-commit budget.
       - id: pyutilz-meta-tests
         name: "pyutilz meta-tests (alias / API / optional-deps / side effects)"
-        entry: python -m py_ci_shared.host_gate_lock --label pyutilz-meta --min-headroom-gib 30 -- pytest tests/test_meta/ --no-cov -p no:randomly -q -x
+        entry: python -m host_gate_lock --label pyutilz-meta --min-headroom-gib 30 -- pytest tests/test_meta/ --no-cov -p no:randomly -q -x
         language: system
         types: [python]
         pass_filenames: false
@@ -296,7 +296,7 @@ repos:
   # run on demand: `pre-commit run --hook-stage manual mypy-full-manual`.
   # rev is the same full SHA as every workflow `uses:` ref and requirements-dev.txt, so a hook run and CI execute one release.
   - repo: https://github.com/fingoldo/py-ci-shared
-    rev: c70ccb186f9e89f71034a2141f9a50e6171cc351  # v1.23.17  # pragma: allowlist secret
+    rev: c70ccb186f9e89f71034a2141f9a50e6171cc351  # v1.23.18  # pragma: allowlist secret
     hooks:
       - id: mypy-full-manual
         args: ['src/pyutilz']
@@ -324,7 +324,7 @@ repos:
       # Moved pre-commit -> pre-push 2026-10-04: whole-project mypy takes minutes; a per-commit hook this slow gets --no-verify.
       - id: mypy-full-blocking
         name: "mypy (whole project, blocking, completion-asserted)"
-        entry: python -m py_ci_shared.host_gate_lock --label mypy-full --min-headroom-gib 30 -- python -m py_ci_shared.mypy_gate --min-files 185 src/pyutilz
+        entry: python -m host_gate_lock --label mypy-full --min-headroom-gib 30 -- python -m py_ci_shared.mypy_gate --min-files 185 src/pyutilz
         language: system
         types: [python]
         pass_filenames: false
@@ -339,7 +339,7 @@ repos:
       - id: pytest-smoke-on-push
         name: "smoke tests: tests/stats (push only; full suite + matrix left to CI)"
         entry: >-
-          python -m py_ci_shared.host_gate_lock --label pytest-smoke --min-headroom-gib 30 --
+          python -m host_gate_lock --label pytest-smoke --min-headroom-gib 30 --
           pytest tests/stats --no-cov -p no:randomly -n 2 -m "not gpu and not slow" -x
         language: system
         types: [python]
