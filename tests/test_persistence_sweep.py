@@ -300,10 +300,15 @@ def test_written_files_also_takes_txt_and_ndjson(tmp_path) -> None:
 def test_invalid_json_debug_message_names_the_exception_class(caplog) -> None:
     import logging
 
+    from pyutilz.core import jsonlib
+
+    # The class is the active JSON backend's own (JSONDecodeError for stdlib json and orjson, DecodeError for msgspec).
+    with pytest.raises(ValueError) as raised:
+        jsonlib.loads("{not json")
     with caplog.at_level(logging.DEBUG, logger=ps.logger.name):
         ps._decoded_json("{not json")
     assert len(caplog.records) == 1
-    assert caplog.records[0].getMessage().startswith("_decoded_json: text is not valid JSON: JSONDecodeError: ")
+    assert caplog.records[0].getMessage().startswith(f"_decoded_json: text is not valid JSON: {type(raised.value).__name__}: ")
 
 
 def test_a_float_value_never_matches_a_boolean_held_value() -> None:
