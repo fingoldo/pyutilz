@@ -11,6 +11,8 @@ import pytest
 
 from pyutilz.data.pandaslib import benchmarks
 
+pytestmark = pytest.mark.usefixtures("benchmark_sweeps_skip_gc")
+
 
 @pytest.fixture
 def small_frame():

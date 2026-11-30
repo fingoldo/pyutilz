@@ -33,6 +33,9 @@ except Exception:
     _has_polars_ds = False
 
 
+pytestmark = pytest.mark.usefixtures("benchmark_sweeps_skip_gc")
+
+
 def _subgroup_frame() -> pl.DataFrame:
     return pl.DataFrame(
         {

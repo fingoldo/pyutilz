@@ -12,6 +12,8 @@ import pytest
 
 import pyutilz.data.pandaslib.benchmarks as bm
 
+pytestmark = pytest.mark.usefixtures("benchmark_sweeps_skip_gc")
+
 
 @pytest.fixture
 def tqdm_calls(monkeypatch):

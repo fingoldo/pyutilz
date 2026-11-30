@@ -20,6 +20,9 @@ from pyutilz.data.pandaslib import (
 # HAS_IPYTHON = False branch (lines 41-42)
 # ---------------------------------------------------------------------------
 
+pytestmark = pytest.mark.usefixtures("benchmark_sweeps_skip_gc")
+
+
 class TestNoIPython:
     def test_showcase_no_ipython_falls_back_to_print(self, capsys):
         """When HAS_IPYTHON is False, showcase_df_columns uses print."""

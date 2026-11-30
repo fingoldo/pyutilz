@@ -230,6 +230,19 @@ def gemini_key() -> str:
     return _require_provider_key("GEMINI_API_KEY", "Gemini")
 
 
+@pytest.fixture
+def benchmark_sweeps_skip_gc(monkeypatch: pytest.MonkeyPatch):
+    """Turns the two ``gc.collect()`` calls per repeat of ``measure_read_write_performance`` into no-ops for a test.
+
+    Each full collection walks the whole heap of the test process (numba, polars, pandas, thousands of earlier tests), so a
+    sweep over 100+ compression configs of a three-row frame spent its seconds, and on CI its 120 s timeout, in the collector
+    and not in the codecs. The tests that use this fixture check which rows and labels a sweep produces, not memory timings.
+    """
+    import gc
+
+    monkeypatch.setattr(gc, "collect", lambda generation=2: 0)
+
+
 @pytest.fixture(autouse=True)
 def _no_heartbeat_retry_threads(monkeypatch: pytest.MonkeyPatch):
     """Keep ``pyutilz.system.monitoring``'s background heartbeat retry from outliving a test.
