@@ -52,6 +52,8 @@ class TestParquetSweepProgressSurvivors:
 
     def test_the_parquet_engine_and_compression_bars_are_labelled_and_cleared(self, tqdm_calls, tmp_path):
         df = pd.DataFrame({"a": [1.0, 2.0, 3.0], "b": [4, 5, 6]})
-        bm.benchmark_dataframe_parquet_compression(df, str(tmp_path), nrepeats=1, engines=("pyarrow",))
+        # One level per codec: the default sweep is 115 write/read/gc.collect rounds, which overran the 120 s test timeout on
+        # the CI legs whose heap is large after thousands of earlier tests (the timeout fired inside gc.collect).
+        bm.benchmark_dataframe_parquet_compression(df, str(tmp_path), nrepeats=1, engines=("pyarrow",), max_compression_level=1)
         assert _has_bar(tqdm_calls, "parquet engine")
         assert _has_bar(tqdm_calls, "parquet compression method")
