@@ -824,7 +824,11 @@ class TestRetryTimingAndExpiryWakeups:
         done = threading.Event()
         outcomes = iter([False, True])
 
-        def _fake(*args, **kwargs):
+        def _fake(endpoint, *args, **kwargs):
+            if endpoint != "https://x/gap":
+                # The process-wide retrier thread of an earlier test can still hold a due item and calls this
+                # patched function too; only this test's own heartbeat may consume an outcome or take a stamp.
+                return True
             stamps.append(time.monotonic())
             result = next(outcomes)
             if result:
