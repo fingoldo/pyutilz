@@ -51,6 +51,8 @@ def main():
     patcher_gpu = mock.patch.object(ktc, "_gpu_slug_and_cc", lambda: ("no-gpu", ""))
     patcher_cpu.start()
     patcher_gpu.start()
+    # Same pin as the test fixture: a probed clock differs between processes on a VM and splits the host directory.
+    mock.patch("pyutilz.performance.kernel_tuning.cache.cache_base._cpu_identity_suffix", lambda: "p2l4_f30").start()
     # Provenance pinned too, identical to the test fixture's: the real one queries cupy's CUDA runtime and the GPU
     # summary probe, which this file-claim test has no use for. Five workers doing that at once lost the GPU-name
     # race under load (a record silently rejected) and once died in native code with heap corruption, no traceback.

@@ -39,6 +39,9 @@ def host_dir(tmp_path, monkeypatch):
     monkeypatch.setenv("PYUTILZ_KERNEL_CACHE_DIR", str(tmp_path))
     monkeypatch.setattr(ktc, "_cpu_model_slug", lambda: "testcpu")
     monkeypatch.setattr(ktc, "_gpu_slug_and_cc", lambda: ("no-gpu", ""))
+    # The clock part of the key comes from psutil/cpuinfo, which on a VM without cpufreq reports a current clock that differs
+    # between processes (f38 in one worker, f39 in the others on a CI runner), sending a worker to another host directory.
+    monkeypatch.setattr("pyutilz.performance.kernel_tuning.cache.cache_base._cpu_identity_suffix", lambda: "p2l4_f30")
     # Identical to _concurrency_worker.py's pin: a record whose provenance differs from the reader's is discarded.
     monkeypatch.setattr(
         "pyutilz.performance.kernel_tuning.cache.cache_base._build_provenance_cached",
