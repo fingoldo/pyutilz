@@ -7,7 +7,9 @@ package ``__init__`` to preserve the public import surface.
 import logging
 import re
 
-from ._common import Any, Tuple, njit
+from typing import TYPE_CHECKING
+
+from ._common import Any, Tuple
 
 # A comma is a THOUSANDS separator only where it actually separates groups of three digits
 # ("1,234", "1,234.56"). Stripping commas unconditionally silently reinterprets a decimal comma --
@@ -50,8 +52,7 @@ def to_float(string: Any) -> float:
     return float(_strip_thousands_separators(str(string)))
 
 
-@njit()
-def integer_digits(n: int) -> Tuple[int, set]:
+def _integer_digits(n: int) -> Tuple[int, set]:
     """Counts the digits of a non-negative integer `n` and collects the set of distinct digit values it contains.
 
     Args:
@@ -69,6 +70,21 @@ def integer_digits(n: int) -> Tuple[int, set]:
         digits.add(digit)
         n //= 10
     return ntotal, digits
+
+
+if TYPE_CHECKING:
+    integer_digits = _integer_digits
+
+
+def __getattr__(name: str) -> Any:
+    """``integer_digits`` is the numba-compiled :func:`_integer_digits`, built on first use so importing this module does not import numba."""
+    if name == "integer_digits":
+        from ._common import njit
+
+        compiled = njit()(_integer_digits)
+        globals()["integer_digits"] = compiled
+        return compiled
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 # @njit()

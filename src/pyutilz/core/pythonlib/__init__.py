@@ -47,7 +47,6 @@ from ._common import (
     logger,
     logging,
     lru_cache,
-    njit,
     numbers,
     os,
     portalocker,
@@ -87,7 +86,6 @@ from .objects import (
 from .numerics import (
     count_trailing_zeros,
     float_distinct_digits_percent,
-    integer_digits,
     is_float,
     to_float,
 )
@@ -152,9 +150,24 @@ from . import _common, packages, objects, numerics, datetimes, stackutils, files
 _SUBMODULE_NAMES = frozenset({"_common", "packages", "objects", "numerics", "datetimes", "stackutils", "filesystem", "hardware"})
 
 
+_LAZY_NAMES = frozenset({"njit", "integer_digits"})
+
+
+def __getattr__(name: str) -> Any:
+    """``njit`` and ``integer_digits`` need numba, which costs about 1.8 s of CPU to import; they are bound on first use."""
+    if name == "njit":
+        from ._common import njit as value
+    elif name == "integer_digits":
+        from .numerics import integer_digits as value
+    else:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    globals()[name] = value
+    return value
+
+
 def __dir__() -> list:
     """Reports the facade's curated surface, hiding the submodule names the re-exports came from."""
-    return sorted(n for n in globals() if n not in _SUBMODULE_NAMES)
+    return sorted((set(globals()) | _LAZY_NAMES) - _SUBMODULE_NAMES)
 
 # Explicit public surface: makes this facade's re-export intent self-documenting and gives the
 # self-scan code-audit possibly_dead_import check an authoritative usage signal for names only

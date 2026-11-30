@@ -25,12 +25,12 @@ logger = logging.getLogger("pyutilz.core.pythonlib")  # pinned to the historical
 # -----------------------------------------------------------------------------------------------------------------------------------------------------
 
 from typing import Any, Callable, Iterable, Literal, Optional, Sequence, Set, Tuple, Union
+from typing import TYPE_CHECKING
 from collections.abc import Mapping as MappingABC, Sized as SizedABC
 
 import time
 import numbers
 import inspect
-from numba import njit
 from datetime import datetime, date, timezone
 
 from os.path import abspath, exists, join
@@ -75,6 +75,20 @@ def _lazy_import(name: str) -> Any:
 
 
 portalocker = _lazy_import("portalocker")
+
+if TYPE_CHECKING:
+    from numba import njit as njit
+
+
+def __getattr__(name: str) -> Any:
+    """``njit`` (importing numba costs about 1.8 s of CPU) is bound on first use, not when this module is imported."""
+    if name == "njit":
+        from numba import njit
+
+        globals()["njit"] = njit
+        return njit
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 # Declared explicitly because most of these names are unused HERE by construction -- this module
 # exists so the split submodules and the package facade bind them from one place, reproducing the
