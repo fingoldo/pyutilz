@@ -12,7 +12,7 @@
 # the marker keeps this file usable on a py3.8 interpreter, where those hooks are not needed.
 # Pinned to one full SHA shared with every workflow `uses:` ref, the reusable workflows' py-ci-shared-ref input and the
 # pre-commit rev: an unpinned install tracked master, so any py-ci-shared push could change this repo's gates unreviewed.
-py-ci-shared[api] @ git+https://github.com/fingoldo/py-ci-shared@5a0291c6b1679080dd94a8bcc3c2fd5d2350d55e ; python_version >= '3.9'  # v1.23.20  # pragma: allowlist secret
+py-ci-shared[api] @ git+https://github.com/fingoldo/py-ci-shared@4d9393c31261d5fb179710a7fa12dd831d4b4fc7 ; python_version >= '3.9'  # 4d9393c31261d5fb179710a7fa12dd831d4b4fc7  # pragma: allowlist secret
 
 # pytest-randomly moved to pyproject.toml's [dev] extra on 2026-09-03 (packaging audit 03/F02).
 # It was declared here alone, and no workflow installed this file then (ci.yml and mypy-full.yml do
