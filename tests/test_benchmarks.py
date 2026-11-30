@@ -17,6 +17,19 @@ def small_frame():
     return pd.DataFrame({"a": np.arange(40), "s": [f"x{i}" for i in range(40)]})
 
 
+def _orc_can_write(frame, tmp_name="probe.orc"):
+    """Whether this interpreter's pyarrow can write ORC at all: on Windows it needs an IANA time-zone database
+    ("Time zone file ... does not exist"), which the python 3.8 leg does not have; the sweep then logs and skips the row."""
+    import tempfile
+
+    try:
+        with tempfile.TemporaryDirectory() as folder:
+            frame.to_orc(f"{folder}/{tmp_name}")
+    except Exception:  # any failure to write is the environment lacking ORC support
+        return False
+    return True
+
+
 class TestMeasureReadWrite:
     def test_one_array_per_metric_with_one_value_per_repeat(self, small_frame, tmp_path):
         out = benchmarks.measure_read_write_performance(small_frame, str(tmp_path / "f.csv"), "read_csv", {}, "to_csv", {"index": False}, 2)
@@ -77,7 +90,10 @@ class TestFullBenchmark:
         out = benchmarks.benchmark_dataframe_compression(small_frame, head=0, benchmark_dir_path=None, nrepeats=1, return_styled=False, verbose=False)
         assert out.index.name == "config"
         assert list(out.columns) == ["mean_read_time", "mean_write_time", "mean_read_size", "mean_write_size"]
-        assert {"csv-zip", "pickle-zip", "feather", "orc"} <= set(out.index)
+        expected = {"csv-zip", "pickle-zip", "feather"}
+        if _orc_can_write(small_frame):
+            expected.add("orc")
+        assert expected <= set(out.index)
 
     def test_rows_are_sorted_by_the_write_size_by_default(self, small_frame):
         out = benchmarks.benchmark_dataframe_compression(small_frame, head=0, nrepeats=1, return_styled=False, verbose=False)
