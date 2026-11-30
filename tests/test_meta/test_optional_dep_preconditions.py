@@ -185,6 +185,7 @@ def _gated_pyutilz_modules() -> dict:
     return {module: group for module, group in _LEAF_MODULE_OWN_GROUP.items() if group not in installed and module in needs}
 
 
+@lru_cache(maxsize=None)
 def _class_required_packages() -> dict:
     """``{ClassName: package}`` scanned out of ``src/`` for pyutilz's own lazy-dependency classes.
 
@@ -268,8 +269,15 @@ def _violations() -> list:
     class_requires = _class_required_packages()
     problems: list = []
 
+    # A file can only produce a finding if its text names a gated root, a gated module path or a
+    # lazy-dependency class, so the others are never parsed.
+    tokens = {m for m in gated_modules} | {r for r in gated_roots} | set(class_requires)
+    prefilter = re.compile("|".join(re.escape(t) for t in sorted(tokens))) if tokens else None
+
     for path in _test_files():
         source = path.read_text(encoding="utf-8")
+        if prefilter is not None and not prefilter.search(source):
+            continue
         try:
             tree = ast.parse(source)
         except SyntaxError:  # pragma: no cover - a py-version-specific test file
