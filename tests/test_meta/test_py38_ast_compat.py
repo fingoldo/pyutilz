@@ -28,6 +28,8 @@ def _mentions(node: ast.AST, needle: str) -> bool:
 
 def _violations(src: str) -> "list[tuple[int, str]]":
     """``(line, what)`` for each 3.8-unsafe ``ast.unparse`` call or ``Subscript.slice`` read in *src*."""
+    if "unparse" not in src and "slice" not in src:
+        return []  # both rules need an attribute of one of these two names, so the parse and the parent map are skipped
     tree = ast.parse(src)
     parents: "dict[ast.AST, ast.AST]" = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
 
