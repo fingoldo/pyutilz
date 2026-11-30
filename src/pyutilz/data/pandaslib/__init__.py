@@ -85,6 +85,7 @@ from .frames import (
     get_non_stale_columns,
     get_suspiciously_constant_columns,
     remove_constant_columns,
+    without_constant_columns,
 )
 
 from .io_ops import (
@@ -191,6 +192,7 @@ __all__ = [
     "get_non_stale_columns",
     "get_suspiciously_constant_columns",
     "remove_constant_columns",
+    "without_constant_columns",
     "load_df",
     "concat_and_flush_df_list",
     "read_stats_from_multiple_files",

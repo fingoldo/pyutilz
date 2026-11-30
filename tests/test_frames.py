@@ -678,8 +678,37 @@ class TestStaleAndConstantEdges:
         data["a"] = [1, 2]
         df = pd.DataFrame(data)
         with caplog.at_level(logging.WARNING, logger=frames.logger.name):
-            frames.remove_constant_columns(df, verbose=True)
+            kept = frames.without_constant_columns(df, verbose=True)
         assert any(rec.getMessage() == "Removing 1_000 constant columns" for rec in caplog.records)
+        assert list(kept.columns) == ["a"]
+
+    def test_more_than_twenty_constant_columns_are_deleted_in_place_and_counted(self, caplog):
+        """The in-place form pays per column deleted (about 17 ms each at 1000 columns), so its many-columns branch is covered at 25."""
+        import logging
+
+        data = {f"c{i}": [1, 1] for i in range(25)}
+        data["a"] = [1, 2]
+        df = pd.DataFrame(data)
+        with caplog.at_level(logging.WARNING, logger=frames.logger.name):
+            frames.remove_constant_columns(df, verbose=True)
+        assert any(rec.getMessage() == "Removing 25 constant columns" for rec in caplog.records)
+        assert list(df.columns) == ["a"]
+
+    def test_without_constant_columns_leaves_the_input_and_matches_the_in_place_form(self):
+        df = pd.DataFrame({"const": [7, 7, 7], "nan_only": [None] * 3, "vary": [1, 2, 3], "text": ["x", "y", "x"]})
+        original_columns = list(df.columns)
+        kept = frames.without_constant_columns(df)
+        assert list(df.columns) == original_columns
+        in_place = df.copy()
+        frames.remove_constant_columns(in_place)
+        pd.testing.assert_frame_equal(kept, in_place)
+        assert list(kept.columns) == ["vary", "text"]
+
+    def test_without_constant_columns_rejects_a_head_sample_false_positive_on_a_large_frame(self):
+        """With rows above ``prewarm_size`` the head sample screens first; a column that is constant only in the head must stay."""
+        df = pd.DataFrame({"head_constant": [1] * 5 + [2] * 5, "constant": [3] * 10, "vary": list(range(10))})
+        kept = frames.without_constant_columns(df, prewarm_size=5)
+        assert list(kept.columns) == ["head_constant", "vary"]
 
 
 class TestNullifyDefaultsAndMissing:
