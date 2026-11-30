@@ -140,7 +140,7 @@ jobs:
         # let CI and the declared dependency name different commits.
         # py-ci-shared requires python>=3.9: the requirement's marker skips it on the 3.8 legs, where
         # conftest ignores the meta-tests that import it; on every other leg a missing install fails.
-        uv pip install -r requirements-dev.txt
+        uv pip install -r requirements-dev.txt "${OVERRIDE[@]}"
 
     - name: Download nltk punkt_tab data
       # [nlp] installs the nltk PACKAGE but not its corpora -- those are a separate runtime

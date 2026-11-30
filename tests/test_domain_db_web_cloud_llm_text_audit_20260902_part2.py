@@ -4,6 +4,7 @@ from pyutilz.dev.logginglib import reset_log_throttles
 import sys
 import threading
 import pytest
+from tests.spacy_gate_support import importorskip_working_spacy
 from pyutilz.llm.exceptions import JSONParsingError
 import pyutilz.llm.claude_code_provider as ccmod
 from pyutilz.text.similarity import normalize_sentence, sentences_similarity
@@ -39,7 +40,7 @@ def _require_spacy_model(name: str = "en_core_web_sm") -> None:
     spaCy installs the package but never the models -- those are a separate download, so the
     precondition is an explicit skip naming what is missing rather than a silently passing test.
     """
-    spacy = pytest.importorskip("spacy")
+    spacy = importorskip_working_spacy()
     # is_package is a pure existence check -- loading the model inside a try/except whose handler
     # skips would let a genuine breakage in the model-loading path masquerade as "not installed".
     if not spacy.util.is_package(name):

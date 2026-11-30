@@ -11,6 +11,7 @@ import random
 import unicodedata
 
 import pytest
+from tests.spacy_gate_support import importorskip_working_spacy
 
 from pyutilz.text.humanizer import introduce_typos, strip_ai_patterns, strip_emojis
 from pyutilz.text.secrets_scrub import redact_secrets
@@ -338,7 +339,7 @@ def test_f63_single_word_sentence_counts_as_last_word() -> None:
     pytest.importorskip("nltk")
     # AdvancedTokenizer raises "AdvancedTokenizer requires spacy" at construction; nltk alone is
     # not enough of a precondition, and CI installs neither.
-    pytest.importorskip("spacy")
+    importorskip_working_spacy()
     from pyutilz.text.tokenizers import AdvancedTokenizer
 
     tok = AdvancedTokenizer()

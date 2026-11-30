@@ -2,3 +2,8 @@
 # wheel, so the requirement is replaced by one whose marker is never true: the install drops it and jsonlib falls
 # back to the stdlib json module, which implements the same contract.
 orjson>=3; python_version < "0"
+
+# numpy: the polars wheel on 3.15t is built against NumPy 2.5 and fails at import under the 2.3 that requirements-dev.txt's spaCy workaround (`numpy<2.4`) selects, so the
+# 3.15 free-threaded leg takes numpy 2.5 and skips the spaCy model tests (tests/spacy_gate_support.py); 3.13t and 3.14t keep the cap. requirements-dev.txt is installed with this override too.
+numpy>=2.5 ; python_version >= "3.15"
+numpy<2.4 ; python_version >= "3.9" and python_version < "3.15"
