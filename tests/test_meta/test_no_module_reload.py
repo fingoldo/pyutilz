@@ -25,6 +25,8 @@ hazard for earlier-imported consumers, not just that it happened to work today.
 from __future__ import annotations
 
 import ast
+import re
+from functools import lru_cache
 from pathlib import Path
 
 import pytest
@@ -73,7 +75,11 @@ def _written_sys_modules_key(node: ast.Assign) -> bool:
     return False
 
 
-def _find_sys_modules_writes(root: Path) -> list[str]:
+_SYS_MODULES_TEXT = re.compile(r"\bsys\s*\.\s*modules")
+
+
+@lru_cache(maxsize=4)
+def _sys_modules_writes_cached(root: Path) -> tuple[str, ...]:
     out: list[str] = []
     for py in root.rglob("*.py"):
         if "__pycache__" in py.parts:
@@ -81,6 +87,8 @@ def _find_sys_modules_writes(root: Path) -> list[str]:
         try:
             src = py.read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError):
+            continue
+        if not _SYS_MODULES_TEXT.search(src):
             continue
         try:
             tree = ast.parse(src)
@@ -90,7 +98,11 @@ def _find_sys_modules_writes(root: Path) -> list[str]:
         for node in ast.walk(tree):
             if isinstance(node, ast.Assign) and _written_sys_modules_key(node):
                 out.append(f"{rel}:{node.lineno}")
-    return out
+    return tuple(out)
+
+
+def _find_sys_modules_writes(root: Path) -> list[str]:
+    return list(_sys_modules_writes_cached(root))
 
 
 def test_no_unreviewed_sys_modules_assignment():
