@@ -157,13 +157,31 @@ def test_cpu_identity_reads_physical_and_logical_cores_and_the_rated_maximum_clo
     cb._cpu_identity_suffix.cache_clear()
     assert cb._cpu_identity_suffix() == "p4l8_f28"
     freq.max = 0.0
-    monkeypatch.setitem(sys.modules, "cpuinfo", types.SimpleNamespace(get_cpu_info=lambda: {"hz_advertised": (3_400_000_000, 0)}))
+    monkeypatch.setitem(
+        sys.modules,
+        "cpuinfo",
+        types.SimpleNamespace(get_cpu_info=lambda: {"brand_raw": "Intel(R) Xeon(R) CPU @ 3.40GHz", "hz_advertised": (3_400_000_000, 0)}),
+    )
     cb._cpu_identity_suffix.cache_clear()
     assert cb._cpu_identity_suffix() == "p4l8_f34"
     monkeypatch.setitem(sys.modules, "cpuinfo", types.SimpleNamespace(get_cpu_info=lambda: {}))
     cb._cpu_identity_suffix.cache_clear()
     assert cb._cpu_identity_suffix() == "p4l8_fx"
     cb._cpu_identity_suffix.cache_clear()
+
+
+def test_a_clock_py_cpuinfo_takes_from_the_current_frequency_never_reaches_the_key(monkeypatch):
+    """On a VM with no cpufreq psutil reports no maximum and py-cpuinfo's ``hz_advertised`` is the CURRENT clock; it differs between processes, so the key must not carry it."""
+    fake = types.SimpleNamespace(cpu_count=lambda logical=True: 8 if logical else 4, cpu_freq=lambda: types.SimpleNamespace(current=2893.0, max=0.0))
+    monkeypatch.setitem(sys.modules, "psutil", fake)
+    keys = set()
+    for current_hz in (2_893_000_000, 2_901_000_000, 3_187_000_000):
+        info = {"brand_raw": "Intel(R) Xeon(R) Processor", "hz_advertised": (current_hz, 0), "hz_actual": (current_hz, 0)}
+        monkeypatch.setitem(sys.modules, "cpuinfo", types.SimpleNamespace(get_cpu_info=lambda info=info: info))
+        cb._cpu_identity_suffix.cache_clear()
+        keys.add(cb._cpu_identity_suffix())
+    cb._cpu_identity_suffix.cache_clear()
+    assert keys == {"p4l8_fx"}
 
 
 def test_vram_class_rounds_up_to_a_power_of_two_gib_for_both_mib_and_gib_inputs():

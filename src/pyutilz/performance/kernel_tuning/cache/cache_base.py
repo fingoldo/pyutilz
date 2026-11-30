@@ -65,6 +65,11 @@ def _cpu_model_slug() -> str:
         return "unknown"
 
 
+# py-cpuinfo fills ``hz_advertised`` from the brand string and, when the string names no clock, from the CURRENT clock in /proc/cpuinfo; the latter moves between processes on
+# a VM that has no cpufreq and would split the per-host cache, so it counts only when the brand string states one ("... CPU @ 2.80GHz").
+_BRAND_NAMES_A_CLOCK = re.compile(r"@\s*\d+(?:\.\d+)?\s*[GM]Hz", re.IGNORECASE)
+
+
 @lru_cache(maxsize=1)
 def _cpu_identity_suffix() -> str:
     """Physical and logical core counts and the RATED maximum clock of the CPU, rounded to 100 MHz, as a key fragment (``p4l8_f28``: 4 cores, 8 threads, 2.8 GHz); a field that cannot be read is ``x``.
@@ -84,8 +89,10 @@ def _cpu_identity_suffix() -> str:
         try:
             import cpuinfo
 
-            advertised = cpuinfo.get_cpu_info().get("hz_advertised")
-            mhz = float(advertised[0]) / 1e6 if advertised else None
+            info = cpuinfo.get_cpu_info()
+            advertised = info.get("hz_advertised")
+            if advertised and _BRAND_NAMES_A_CLOCK.search(str(info.get("brand_raw", ""))):
+                mhz = float(advertised[0]) / 1e6
         except Exception as e:
             logger.debug("cpuinfo clock probe failed (%s)", e)
     return f"p{physical or 'x'}l{logical or 'x'}_f{round(mhz / 100.0) if mhz else 'x'}"
