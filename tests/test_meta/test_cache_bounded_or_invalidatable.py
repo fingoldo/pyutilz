@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import ast
 import re
+from functools import lru_cache
 from pathlib import Path
 
 import pytest
@@ -88,6 +89,8 @@ def _collect_lru_functions(root: Path) -> tuple[list[str], list[tuple[str, str]]
             src = py.read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError):
             continue
+        if "cache" not in src:
+            continue  # every decorator this collects is spelled lru_cache or cache
         try:
             tree = ast.parse(src)
         except SyntaxError:
@@ -116,7 +119,10 @@ def _module_has_freshness_signal(py: Path) -> bool:
     return bool(_FRESHNESS_RE.search(src))
 
 
-def _cache_clear_call_exists(funcname: str) -> bool:
+@lru_cache(maxsize=1)
+def _cleared_function_names() -> frozenset[str]:
+    """Names that have a ``<name>.cache_clear(`` call anywhere in src/ or tests/, read once."""
+    names: set[str] = set()
     for root in (_SRC_DIR, _TESTS_DIR):
         for py in root.rglob("*.py"):
             if "__pycache__" in py.parts:
@@ -125,10 +131,12 @@ def _cache_clear_call_exists(funcname: str) -> bool:
                 src = py.read_text(encoding="utf-8")
             except (OSError, UnicodeDecodeError):
                 continue
-            for m in _CACHE_CLEAR_RE.finditer(src):
-                if m.group(1) == funcname:
-                    return True
-    return False
+            names.update(m.group(1) for m in _CACHE_CLEAR_RE.finditer(src))
+    return frozenset(names)
+
+
+def _cache_clear_call_exists(funcname: str) -> bool:
+    return funcname in _cleared_function_names()
 
 
 def test_no_unbounded_lru_cache():
