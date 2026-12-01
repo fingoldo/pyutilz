@@ -40,6 +40,7 @@ def _require_spacy_model(name: str = "en_core_web_sm") -> None:
     spaCy installs the package but never the models -- those are a separate download, so the
     precondition is an explicit skip naming what is missing rather than a silently passing test.
     """
+    pytest.importorskip("spacy")
     spacy = importorskip_working_spacy()
     # is_package is a pure existence check -- loading the model inside a try/except whose handler
     # skips would let a genuine breakage in the model-loading path masquerade as "not installed".
