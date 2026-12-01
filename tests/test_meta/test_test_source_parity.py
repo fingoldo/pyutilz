@@ -83,6 +83,7 @@ _TEST_EXEMPT_MODULES: dict[str, str] = {
 # Test files (by stem — no .py) that don't have a 1:1 source counterpart
 # but cover a real concern. Reverse-direction whitelist.
 _TEST_FILES_WITHOUT_SOURCE: dict[str, str] = {
+    "test_spacy_gate_support": "cross-cutting: the skip helper tests/spacy_gate_support.py that the spaCy model tests call, a test-suite module with no source counterpart",
     "test_shared_gates_adopted_hygiene": "cross-cutting: py-ci-shared source, test and CI-wiring gates wired at the 2026-11-04 pin, each over src/pyutilz or tests/",
     "test_shared_gates_adopted_more": "cross-cutting: the 2026-11-04 round of py-ci-shared gates over src/pyutilz or tests/ (one advisory-only)",
     "test_pyutilz_bound_redundant_test_fit": "cross-cutting: the py-ci-shared redundant-test-fit gate run against this repo's own test suite",
