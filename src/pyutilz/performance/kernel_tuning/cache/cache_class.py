@@ -133,6 +133,9 @@ class KernelTuningCache(_CachePersistenceMixin, _CacheSweepClaimMixin, _CacheTun
         # implementation pass).
         self._lock = threading.RLock()
         self._loaded: Optional[dict] = None  # None until first load() call
+        # Per-kernel entries read before the full load (``_kernel_entry``) and whether the layout allows that read.
+        self._lazy_entries: dict = {}
+        self._lazy_layout: Optional[bool] = None
         # Optional shared remote store (PYUTILZ_KERNEL_REMOTE=s3://...). None
         # for in-memory caches or when no remote is configured -> local-only.
         # Annotated explicitly: the two assignments below otherwise join to bare ``object``, which
@@ -259,7 +262,7 @@ class KernelTuningCache(_CachePersistenceMixin, _CacheSweepClaimMixin, _CacheTun
             cache.lookup("joint_hist_batched", n_samples=1_000_000, joint_size=25)
             # -> {"variant": "shared", "block_size": 512, "wall_ms": 0.78}
         """
-        entry = self._ensure_loaded().get("kernels", {}).get(kernel_name)
+        entry = self._kernel_entry(kernel_name)
         return self._lookup_in_entry(kernel_name, entry, dims)
 
     def _lookup_in_entry(self, kernel_name: str, entry: Optional[dict], dims: dict) -> Optional[dict]:
@@ -416,7 +419,7 @@ class KernelTuningCache(_CachePersistenceMixin, _CacheSweepClaimMixin, _CacheTun
         """Like ``lookup`` but explains the decision -- returns
         ``{matched, region_index, region, reason}``. For tests + debugging which
         region (and why) a dispatch resolved to."""
-        entry = self._ensure_loaded().get("kernels", {}).get(kernel_name)
+        entry = self._kernel_entry(kernel_name)
         regions = (entry or {}).get("regions") or []
         if not regions:
             return {"matched": False, "region_index": None, "region": None, "reason": f"no regions for kernel {kernel_name!r}"}

@@ -12,6 +12,7 @@ import glob as _glob
 from pyutilz.core import jsonlib
 import os
 import random
+import re
 import time
 from typing import Any, Optional
 
@@ -27,6 +28,8 @@ from .cache_base import (
     hw_fingerprint,
     provenance_changed,
 )
+
+_HASHED_KERNEL_DIR = re.compile(r"-[0-9a-f]{16}$")  # the digest suffix of ``_kernel_dir``
 
 
 class _CachePersistenceMixin(_CacheState):
@@ -276,6 +279,7 @@ class _CachePersistenceMixin(_CacheState):
         salt = entry.get("salt", 0)
         ts = time.time()
         fname = f"{_slug(str(cv), maxlen=70)}.{int(salt)}.{os.getpid()}.{int(ts * 1000)}.{random.randrange(1 << 24):x}.json"  # nosec B311 - unique cache-record filename suffix to avoid collisions between concurrent writers, not security/cryptographic use
+        self._lazy_entries.pop(kernel_name, None)
         kdir = _kernel_dir(self._path, kernel_name)
         final_path = os.path.join(kdir, fname)
         record = {
@@ -369,6 +373,36 @@ class _CachePersistenceMixin(_CacheState):
             with contextlib.suppress(OSError):
                 os.remove(p)
 
+    def _kernel_entry(self, kernel_name: str) -> Optional[dict]:
+        """The entry of one kernel, reading only that kernel's directory until the full payload is loaded.
+
+        The full scan reads every kernel directory (about 280 on a warm host); a process that consults a few kernels pays
+        for all of them. Before the full load a lookup reads the one hashed directory of ``kernel_name`` and keeps the result
+        in ``_lazy_entries`` (dropped on every write or eviction of that kernel). The full load still runs when a legacy
+        monolith exists, a remote store is configured, or the host directory holds a directory outside the hashed layout.
+        """
+        loaded = self._loaded
+        if loaded is not None:
+            return loaded.get("kernels", {}).get(kernel_name)
+        if self._in_memory or self._path is None or self._remote is not None or not self._lazy_layout_ok():
+            return self._ensure_loaded().get("kernels", {}).get(kernel_name)
+        with self._lock:
+            if kernel_name in self._lazy_entries:
+                return self._lazy_entries[kernel_name]
+            found = self._read_kernel_dir_all(_kernel_dir(self._path, kernel_name)).get(kernel_name)
+            entry = found[1] if found else None
+            self._lazy_entries[kernel_name] = entry
+            return entry
+
+    def _lazy_layout_ok(self) -> bool:
+        """True when a per-kernel read sees the whole cache: no legacy monolith and only hashed kernel directories."""
+        if self._lazy_layout is None:
+            ok = not os.path.isfile(cache_path())
+            if ok and os.path.isdir(self._path):
+                ok = all(_HASHED_KERNEL_DIR.search(d.name) for d in os.scandir(self._path) if d.is_dir())
+            self._lazy_layout = ok
+        return self._lazy_layout
+
     def _ensure_loaded(self) -> dict:
         """Return the live cache payload (loaded once per process). On
         miss returns an empty stub so subsequent updates can populate it."""
@@ -396,6 +430,7 @@ class _CachePersistenceMixin(_CacheState):
         file the newest-wins reader still resolves correctly after a re-tune."""
         if self._in_memory or self._path is None:
             return
+        self._lazy_entries.pop(kernel_name, None)
         kdir = _kernel_dir(self._path, kernel_name)
         for p in _glob.glob(os.path.join(kdir, "*.json")):
             with contextlib.suppress(OSError):

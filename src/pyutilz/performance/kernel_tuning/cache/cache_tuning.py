@@ -93,7 +93,7 @@ class _CacheTuningMixin(_CacheState):
         guard_key = (kernel_name, self._path if self._path is not None else id(self))
         # Resolve the entry ONCE and hand it to both the staleness check and the lookup: each used to
         # re-enter ``_ensure_loaded`` (a lock acquire plus dict walk) for the very same dict.
-        entry = self._ensure_loaded().get("kernels", {}).get(kernel_name)
+        entry = self._kernel_entry(kernel_name)
         if self._entry_code_version_stale(entry, code_version):
             if guard_key not in _INVALIDATION_LOGGED_THIS_PROCESS:
                 _INVALIDATION_LOGGED_THIS_PROCESS.add(guard_key)
@@ -290,7 +290,7 @@ class _CacheTuningMixin(_CacheState):
         """True iff a stored code_version exists and differs from the live one."""
         if code_version is None:
             return False
-        return self._entry_code_version_stale(self._ensure_loaded().get("kernels", {}).get(kernel_name), code_version)
+        return self._entry_code_version_stale(self._kernel_entry(kernel_name), code_version)
 
     @staticmethod
     def _entry_code_version_stale(entry: Optional[dict], code_version: Optional[str]) -> bool:
