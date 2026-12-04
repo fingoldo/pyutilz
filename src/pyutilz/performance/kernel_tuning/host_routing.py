@@ -1,0 +1,169 @@
+"""Measured choice between host implementations of one operation (a parallel njit pass versus a BLAS / numpy form, a serial versus a parallel kernel).
+
+A module constant that says "above this size use the other form" was measured on one machine. The crossover depends on the core count, the SMT layout (``prange`` runs one thread per logical CPU, BLAS
+libraries often one per physical core), the BLAS build and the cache sizes, and both forms return the same values, so a wrong route on another machine costs time and signals nothing.
+:func:`host_route` registers the two (or more) host forms with the kernel-tuning cache, sweeps them per size cell on the machine, and answers :meth:`HostRoute.choose` from the measurement; until the
+measurement exists, or when it fails, the caller's ``fallback`` (the old constant rule) decides.
+
+The sweep is the grid sweep of :func:`pyutilz.dev.benchmarking.sweep_backend_grid` with host-only variants, so every form is timed on the same inputs and a form whose output differs from the
+reference's beyond the tolerances is dropped from the cell. The cache entry is keyed by the machine fingerprint and by the code of the forms; this module adds the logical and physical CPU counts and
+the thread counts of the BLAS libraries to the salt, so a change of the BLAS thread pool or of the SMT setting re-tunes.
+"""
+
+from __future__ import annotations
+
+import logging
+import threading
+import zlib
+from collections.abc import Callable, Mapping, Sequence
+from typing import Any, Optional
+
+from .registry import TunerSpec, kernel_tuner
+
+logger = logging.getLogger(__name__)
+
+__all__ = ["HostRoute", "host_route", "host_signature", "signature_salt"]
+
+
+def host_signature() -> "dict[str, Any]":
+    """The facts of this machine the crossover of two host forms depends on: logical and physical CPU counts, and the thread count of every BLAS / OpenMP library loaded.
+
+    A fact that cannot be read is ``None`` (or an empty list), never an error: the signature only feeds the salt of the cache entry."""
+    import os
+
+    logical = os.cpu_count()
+    physical: "Optional[int]" = None
+    try:
+        import psutil
+
+        physical = psutil.cpu_count(logical=False)
+    except Exception as exc:  # psutil missing or failing: the logical count alone keys the entry
+        logger.debug("host_signature: physical core count unavailable (%s: %s)", type(exc).__name__, exc)
+    libraries: "list[tuple[str, str, int]]" = []
+    try:
+        from threadpoolctl import threadpool_info
+
+        libraries = sorted((str(i.get("user_api")), str(i.get("internal_api")), int(i.get("num_threads", 0))) for i in threadpool_info())
+    except Exception as exc:  # threadpoolctl missing or failing: the BLAS pool is then not in the key
+        logger.debug("host_signature: BLAS thread pools unavailable (%s: %s)", type(exc).__name__, exc)
+    return {"logical": logical, "physical": physical, "libraries": libraries}
+
+
+def signature_salt(salt: int = 0) -> int:
+    """``salt`` combined with the host signature into one non-negative integer below ``2**31``: a different SMT layout or BLAS thread pool gives a different salt, so the stored choice is stale."""
+    sig = host_signature()
+    return zlib.crc32(repr((int(salt), sig["logical"], sig["physical"], sig["libraries"])).encode("utf-8")) & 0x7FFFFFFF
+
+
+class HostRoute:
+    """The measured route of one operation: :meth:`choose` returns the name of the form to run for the size dims given.
+
+    ``spec`` is the registered :class:`TunerSpec`. The route taken for a size is logged at debug level the first time it is seen (and again when it changes), so a slow form on another machine is
+    visible in a profile run with logging."""
+
+    def __init__(self, name: str, spec: TunerSpec, fallback: Callable[..., str], names: "Sequence[str]") -> None:
+        self.name = name
+        self.spec = spec
+        self._fallback = fallback
+        self._names = tuple(names)
+        self._seen: "dict[tuple, str]" = {}
+        self._lock = threading.Lock()
+
+    def choose(self, **dims: Any) -> str:
+        """The form to run for ``dims``: the measured one, else the fallback's. A failing lookup is logged (throttled to the first failure per size) and the fallback decides.
+
+        An answer that names no registered form (a stale or foreign cache entry) is replaced by the fallback's."""
+        key = tuple(sorted(dims.items()))
+        try:
+            answer = str(self.spec.choose(**dims))
+            source = "measured"
+        except Exception as exc:
+            answer = ""
+            source = "fallback"
+            with self._lock:
+                first = ("failed", *key) not in self._seen
+                self._seen[("failed", *key)] = "x"
+            if first:
+                logger.warning("host_route %s: the tuning lookup failed (%s: %s); the fallback decides", self.name, type(exc).__name__, exc)
+        if answer not in self._names:
+            answer = str(self._fallback(**dims))
+            source = "fallback"
+        with self._lock:
+            changed = self._seen.get(key) != answer
+            self._seen[key] = answer
+        if changed:
+            logger.debug("host_route %s: %s -> %s (%s)", self.name, dict(dims), answer, source)
+        return answer
+
+
+def host_route(
+    name: str,
+    variants: "Mapping[str, Callable[..., Any]]",
+    axes: "Mapping[str, Sequence[Any]]",
+    make_inputs: "Callable[[dict], tuple]",
+    fallback: "Callable[..., str]",
+    *,
+    reference: "Optional[str]" = None,
+    salt: int = 0,
+    equiv_rtol: float = 1e-9,
+    equiv_atol: "Optional[float]" = None,
+    repeats: int = 5,
+    prune_dominated: bool = True,
+    extra_fns: "tuple[Callable[..., Any], ...]" = (),
+) -> HostRoute:
+    """Register the host forms ``variants`` (``{name: fn}``, each called as ``fn(*make_inputs(dims))``) under the cache name ``host_route_<name>`` and return their :class:`HostRoute`.
+
+    Args:
+        name: the operation's name; the kernel-tuning entry is ``host_route_<name>`` (unique across the process).
+        variants: the forms to time, by name. Their source is hashed into the cache entry's code version, so an edit of a form re-tunes.
+        axes: ``{dim: [values]}``, the size grid the sweep measures; ``choose`` is called with the same dim names.
+        make_inputs: ``dims -> args`` that builds the host inputs of one grid cell.
+        fallback: ``fallback(**dims) -> name``, the old threshold rule; read at call time, so a test or an operator changing a module constant takes effect.
+        reference: the form that defines correctness (default: the first of ``variants``); a form that differs from it beyond ``equiv_rtol`` / ``equiv_atol`` is dropped from the cell.
+        salt: bumped by hand for a change the sources do not show; combined here with the CPU layout and the BLAS thread pools (:func:`signature_salt`).
+        equiv_rtol: relative tolerance of the agreement check.
+        equiv_atol: absolute tolerance of the agreement check (default: ``equiv_rtol``).
+        repeats: timed repetitions per form and cell.
+        prune_dominated: skip the cells a form wins by a wide margin on the way up the grid (see ``sweep_backend_grid``).
+        extra_fns: helpers the forms call, hashed with them into the code version.
+    """
+    from pyutilz.dev.benchmarking import sweep_backend_grid
+
+    forms = dict(variants)
+    if len(forms) < 2:
+        raise ValueError(f"host_route {name!r}: at least two forms are needed to choose between")
+    ref = reference if reference is not None else next(iter(forms))
+    if ref not in forms:
+        raise ValueError(f"host_route {name!r}: the reference {ref!r} is not one of {sorted(forms)}")
+    grid = {d: list(v) for d, v in axes.items()}
+    atol = float(equiv_rtol if equiv_atol is None else equiv_atol)
+
+    def _sweep() -> list:
+        """Time the forms over the grid on this machine."""
+        logger.info("host_route %s: sweeping %s over %s (%s)", name, sorted(forms), grid, host_signature())
+        return list(
+            sweep_backend_grid(
+                forms,
+                grid,
+                make_inputs,
+                reference=ref,
+                residencies=("host",),
+                repeats=int(repeats),
+                equiv_atol=atol,
+                equiv_rtol=float(equiv_rtol),
+                prune_dominated=prune_dominated,
+            )
+        )
+
+    spec = kernel_tuner(
+        kernel_name=f"host_route_{name}",
+        variant_fns=tuple(forms.values()),
+        extra_fns=tuple(extra_fns),
+        tuner=_sweep,
+        axes=grid,
+        fallback=fallback,
+        gpu_capable=False,
+        salt=signature_salt(salt),
+        cli_label=f"host_route_{name}",
+    )
+    return HostRoute(name, spec, fallback, tuple(forms))

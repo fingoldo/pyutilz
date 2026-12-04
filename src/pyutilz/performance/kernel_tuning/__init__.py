@@ -13,6 +13,7 @@ Import the public API from here; the implementation lives in the ``cache`` /
 from .benchmark import benchmark_backends, time_backend
 from .cache import KernelTuningCache, cache_path, hw_fingerprint, register_default_cache
 from .code_versioning import compute_code_version
+from .host_routing import HostRoute, host_route
 from .registry import TunerSpec, discover_tuners, get_registry, kernel_tuner, retune_all, tune_spec
 from .remote import RemoteBackend, S3Backend
 from .residency import DEFAULT_SCENARIO, RESIDENCIES, array_location, operands_residency
@@ -24,6 +25,8 @@ __all__ = [
     "register_default_cache",
     "compute_code_version",
     "TunerSpec",
+    "HostRoute",
+    "host_route",
     "kernel_tuner",
     "discover_tuners",
     "retune_all",

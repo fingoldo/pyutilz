@@ -1,0 +1,121 @@
+"""Behaviour of ``pyutilz.performance.kernel_tuning.host_routing``: the forms are registered under ``host_route_<name>``; ``choose`` answers from the measurement and falls back to the caller's rule when the
+lookup fails or names no registered form; the salt follows the CPU layout and the BLAS thread pools; and the sweep over a tiny grid names one of the forms in every region. No test starts a background sweep."""
+
+from __future__ import annotations
+
+import logging
+
+import numpy as np
+import pytest
+
+from pyutilz.performance.kernel_tuning import host_routing as hr
+from pyutilz.performance.kernel_tuning.registry import _REGISTRY
+
+
+@pytest.fixture(autouse=True)
+def _clear_registry():
+    """Each test starts with an empty registry and leaves it empty."""
+    _REGISTRY.clear()
+    yield
+    _REGISTRY.clear()
+
+
+def _small(x):
+    return float(np.sum(x))
+
+
+def _big(x):
+    return float(np.add.reduce(x))
+
+
+def _route(**kw):
+    """A route over two equivalent forms, the fallback rule 'big from 1000 elements'."""
+    return hr.host_route(
+        kw.pop("name", "t"),
+        {"small": _small, "big": _big},
+        {"n": [10, 100]},
+        lambda dims: (np.arange(int(dims["n"]), dtype=np.float64),),
+        lambda n: "big" if int(n) >= 1000 else "small",
+        **kw,
+    )
+
+
+def test_the_forms_are_registered_under_the_route_name():
+    route = _route()
+    assert route.spec.kernel_name == "host_route_t" and route.spec.gpu_capable is False
+    assert "host_route_t" in _REGISTRY and set(route.spec.variant_fns) == {_small, _big}
+
+
+def test_one_form_or_an_unknown_reference_is_refused():
+    with pytest.raises(ValueError, match="at least two"):
+        hr.host_route("one", {"a": _small}, {"n": [1]}, lambda d: (np.zeros(1),), lambda n: "a")
+    with pytest.raises(ValueError, match="reference"):
+        _route(reference="nope")
+
+
+def test_choose_returns_the_measured_form(monkeypatch):
+    route = _route()
+    monkeypatch.setattr(route.spec, "choose", lambda **d: "big")
+    assert route.choose(n=5) == "big"
+
+
+def test_an_answer_naming_no_registered_form_is_replaced_by_the_fallback(monkeypatch):
+    route = _route()
+    monkeypatch.setattr(route.spec, "choose", lambda **d: "mkl")
+    assert route.choose(n=5) == "small" and route.choose(n=5000) == "big"
+
+
+def test_a_failing_lookup_falls_back_and_warns_once_per_size(monkeypatch, caplog):
+    route = _route()
+
+    def boom(**d):
+        raise RuntimeError("cache unreadable")
+
+    monkeypatch.setattr(route.spec, "choose", boom)
+    with caplog.at_level(logging.WARNING, logger=hr.logger.name):
+        assert route.choose(n=5) == "small" and route.choose(n=5) == "small" and route.choose(n=5000) == "big"
+    assert sum("lookup failed" in r.getMessage() for r in caplog.records) == 2  # one per distinct size
+
+
+def test_the_fallback_reads_its_threshold_at_call_time(monkeypatch):
+    limit = {"v": 1000}
+    route = hr.host_route("late", {"small": _small, "big": _big}, {"n": [10]}, lambda d: (np.zeros(3),), lambda n: "big" if n >= limit["v"] else "small")
+    monkeypatch.setattr(route.spec, "choose", lambda **d: "")
+    assert route.choose(n=500) == "small"
+    limit["v"] = 100
+    assert route.choose(n=500) == "big"
+
+
+def test_the_route_taken_is_logged_when_first_seen_and_when_it_changes(monkeypatch, caplog):
+    route = _route()
+    answers = iter(["small", "small", "big"])
+    monkeypatch.setattr(route.spec, "choose", lambda **d: next(answers))
+    with caplog.at_level(logging.DEBUG, logger=hr.logger.name):
+        for _ in range(3):
+            route.choose(n=7)
+    assert sum("host_route t:" in r.getMessage() for r in caplog.records) == 2
+
+
+def test_the_salt_follows_the_cpu_layout_and_the_blas_pools(monkeypatch):
+    base = {"logical": 8, "physical": 4, "libraries": [("blas", "openblas", 4)]}
+    monkeypatch.setattr(hr, "host_signature", lambda: dict(base))
+    a = hr.signature_salt(1)
+    assert a == hr.signature_salt(1) and a != hr.signature_salt(2)
+    monkeypatch.setattr(hr, "host_signature", lambda: dict(base, physical=8))
+    assert hr.signature_salt(1) != a
+    monkeypatch.setattr(hr, "host_signature", lambda: dict(base, libraries=[("blas", "openblas", 8)]))
+    assert hr.signature_salt(1) != a
+    assert 0 <= a < 2**31
+
+
+def test_the_host_signature_reports_the_cpu_counts():
+    sig = hr.host_signature()
+    assert sig["logical"] and set(sig) == {"logical", "physical", "libraries"}
+    assert sig["physical"] is None or sig["physical"] <= sig["logical"]
+
+
+def test_the_sweep_over_a_tiny_grid_names_one_of_the_forms_in_every_region(tmp_path, monkeypatch):
+    monkeypatch.setenv("PYUTILZ_KERNEL_CACHE_DIR", str(tmp_path))
+    route = _route(repeats=2, prune_dominated=False)
+    regions = route.spec.tuner()
+    assert regions and all(r["backend_choice"] in {"small", "big"} for r in regions)
