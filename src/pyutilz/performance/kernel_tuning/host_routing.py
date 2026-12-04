@@ -6,7 +6,7 @@ libraries often one per physical core), the BLAS build and the cache sizes, and 
 measurement exists, or when it fails, the caller's ``fallback`` (the old constant rule) decides.
 
 The sweep is the grid sweep of :func:`pyutilz.dev.benchmarking.sweep_backend_grid` with host-only variants, so every form is timed on the same inputs and a form whose output differs from the
-reference's beyond the tolerances is dropped from the cell. The cache entry is keyed by the machine fingerprint and by the code of the forms; this module adds the logical and physical CPU counts and
+reference's beyond the tolerances is dropped from the cell. The measurement is made by the offline sweep only (``retune_all``, the tuning CLI): ``choose`` never starts a sweep beside the caller's own threads, which would bias the crossover being measured. The cache entry is keyed by the machine fingerprint and by the code of the forms; this module adds the logical and physical CPU counts and
 the thread counts of the BLAS libraries to the salt, so a change of the BLAS thread pool or of the SMT setting re-tunes.
 """
 
@@ -163,6 +163,7 @@ def host_route(
         axes=grid,
         fallback=fallback,
         gpu_capable=False,
+        sweep_at_fit=False,
         salt=signature_salt(salt),
         cli_label=f"host_route_{name}",
     )

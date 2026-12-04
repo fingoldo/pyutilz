@@ -119,3 +119,34 @@ def test_the_sweep_over_a_tiny_grid_names_one_of_the_forms_in_every_region(tmp_p
     route = _route(repeats=2, prune_dominated=False)
     regions = route.spec.tuner()
     assert regions and all(r["backend_choice"] in {"small", "big"} for r in regions)
+
+
+def test_choose_reads_the_stored_measurement_and_starts_no_sweep(monkeypatch):
+    """With a current stored tuning ``choose`` answers from it; on a miss the fallback answers and no background sweep is dispatched."""
+    from pyutilz.performance.kernel_tuning.cache import KernelTuningCache
+    from pyutilz.performance.kernel_tuning.registry import _run_spec_tuning
+
+    route = _route(repeats=2, prune_dominated=False)
+    cache = KernelTuningCache(in_memory=True)
+    monkeypatch.setattr(KernelTuningCache, "load_or_create", classmethod(lambda cls, *a, **k: cache))
+    spawned = []
+    monkeypatch.setattr(KernelTuningCache, "_spawn_async_sweep", lambda self, *a, **k: spawned.append(1))
+    assert route.choose(n=5) == "small" and route.choose(n=5000) == "big"  # empty cache: the fallback rule
+    _run_spec_tuning(cache, route.spec, code_version=route.spec.code_version(), device_id=None, force=False, hooks=None)
+    stored = cache.lookup(route.spec.kernel_name, n=5)["backend_choice"]
+    assert stored in {"small", "big"}
+    route.spec._choice_cache.clear()
+    assert route.choose(n=5) == stored
+    assert spawned == []
+
+
+def test_a_stale_stored_tuning_is_ignored(monkeypatch):
+    """A stored tuning of other code (stale code version) leaves the decision to the fallback."""
+    from pyutilz.performance.kernel_tuning.cache import KernelTuningCache
+    from pyutilz.performance.kernel_tuning.registry import _run_spec_tuning
+
+    route = _route(repeats=2, prune_dominated=False)
+    cache = KernelTuningCache(in_memory=True)
+    monkeypatch.setattr(KernelTuningCache, "load_or_create", classmethod(lambda cls, *a, **k: cache))
+    _run_spec_tuning(cache, route.spec, code_version="some-older-code", device_id=None, force=False, hooks=None)
+    assert route.choose(n=5) == "small" and route.choose(n=5000) == "big"

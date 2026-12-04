@@ -108,6 +108,11 @@ class TunerSpec:
     declared with more than one pair is called as ``tuner(data_in_residency=..., data_out_residency=...)``
     and must time the backends with the data placed that way; a single-pair tuner stays zero-arg."""
 
+    sweep_at_fit: bool = True
+    """Whether ``choose`` may start the background sweep on a cache miss. ``False`` makes ``choose`` a pure read of the stored tuning (the fallback answers on a miss): the entry is measured only
+    by the offline sweep (``retune_all``, the ``mlframe-tune-kernels`` CLI). For host-versus-host routes, whose crossover is the thing measured, a sweep running beside the caller's own
+    threads would bias it."""
+
     _choice_cache: "OrderedDict[tuple, str]" = field(default_factory=OrderedDict, init=False, repr=False, compare=False)
     """Per-spec memo of choose() results, keyed by sorted dims (the dispatch is hot). Bounded LRU
     (see ``_CHOICE_CACHE_MAX_SIZE``) -- regression fix (2026-07-21 audit round 2, LOW): this used
@@ -202,6 +207,8 @@ class TunerSpec:
             from .cache import KernelTuningCache
 
             cache = KernelTuningCache.load_or_create()
+            if not self.sweep_at_fit:
+                return self._read_only_choice(cache, dims, key, fb)
             result = cache.get_or_tune(
                 self.kernel_name, dims=dims, tuner=self.tuner, axes=list(self.axes.keys()),
                 fallback={"backend_choice": fb}, code_version=self.code_version(),
@@ -227,6 +234,21 @@ class TunerSpec:
                 self._choice_cache.popitem(last=False)  # evict least-recently-used
             self._choice_cache[key] = bc
         return bc
+
+    def _read_only_choice(self, cache: Any, dims: dict, key: tuple, fallback: str) -> str:
+        """The decision of an entry with ``sweep_at_fit=False``: the stored region that matches ``dims`` when the stored tuning is current, else ``fallback``. Starts no sweep.
+
+        A settled answer is memoized like ``choose`` does; a miss is not, so the measurement written later by the offline sweep is picked up by the next call."""
+        if cache.code_version_stale(self.kernel_name, self.code_version()):
+            return fallback
+        hit = cache.lookup(self.kernel_name, **dims)
+        cand = hit if isinstance(hit, str) else str((hit or {}).get("backend_choice", ""))
+        if not cand:
+            return fallback
+        if len(self._choice_cache) >= self._CHOICE_CACHE_MAX_SIZE:
+            self._choice_cache.popitem(last=False)
+        self._choice_cache[key] = cand
+        return cand
 
 
 def _bind_scenario(tuner: Callable[..., list], scenario: tuple) -> Callable[[], list]:
