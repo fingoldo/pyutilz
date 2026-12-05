@@ -86,8 +86,9 @@ def test_legacy_monolith_forces_the_full_load(tmp_path, monkeypatch):
     writer._persist_kernel("zeta_kernel", _entry("2026-12-06T00:00:00+00:00"), remote=False)
 
     reader = _cache(tmp_path)
-    reader._kernel_entry("zeta_kernel")
+    entry = reader._kernel_entry("zeta_kernel")
 
+    assert entry["tuned_utc"] == "2026-12-06T00:00:00+00:00" and reader._lazy_entries == {}
     assert reader._loaded is not None, "with a legacy monolith present the per-kernel read is not safe"
 
 
@@ -97,8 +98,9 @@ def test_directory_outside_the_hashed_layout_forces_the_full_load(tmp_path):
     os.makedirs(tmp_path / "legacy_lossy_slug", exist_ok=True)
 
     reader = _cache(tmp_path)
-    reader._kernel_entry("eta_kernel")
+    entry = reader._kernel_entry("eta_kernel")
 
+    assert entry["tuned_utc"] == "2026-12-07T00:00:00+00:00" and reader._lazy_entries == {}
     assert reader._loaded is not None
 
 
@@ -112,7 +114,8 @@ def test_a_remote_store_forces_the_full_load(tmp_path):
 
     reader = _cache(tmp_path)
     reader._remote = _Remote()
-    reader._kernel_entry("theta_kernel")
+    entry = reader._kernel_entry("theta_kernel")
+    assert entry["tuned_utc"] == "2026-12-08T00:00:00+00:00" and reader._lazy_entries == {}
 
     assert reader._loaded is not None
 
