@@ -14,7 +14,7 @@ import os
 import random
 import re
 import time
-from typing import Any, Optional
+from typing import Any, Optional, cast
 
 from ._common import _CacheState, logger
 from .cache_base import (
@@ -383,12 +383,12 @@ class _CachePersistenceMixin(_CacheState):
         """
         loaded = self._loaded
         if loaded is not None:
-            return loaded.get("kernels", {}).get(kernel_name)
+            return cast("Optional[dict]", loaded.get("kernels", {}).get(kernel_name))
         if self._in_memory or self._path is None or self._remote is not None or not self._lazy_layout_ok():
-            return self._ensure_loaded().get("kernels", {}).get(kernel_name)
+            return cast("Optional[dict]", self._ensure_loaded().get("kernels", {}).get(kernel_name))
         with self._lock:
             if kernel_name in self._lazy_entries:
-                return self._lazy_entries[kernel_name]
+                return cast("Optional[dict]", self._lazy_entries[kernel_name])
             found = self._read_kernel_dir_all(_kernel_dir(self._path, kernel_name)).get(kernel_name)
             entry = found[1] if found else None
             self._lazy_entries[kernel_name] = entry
@@ -398,10 +398,10 @@ class _CachePersistenceMixin(_CacheState):
         """True when a per-kernel read sees the whole cache: no legacy monolith and only hashed kernel directories."""
         if self._lazy_layout is None:
             ok = not os.path.isfile(cache_path())
-            if ok and os.path.isdir(self._path):
+            if ok and self._path is not None and os.path.isdir(self._path):
                 ok = all(_HASHED_KERNEL_DIR.search(d.name) for d in os.scandir(self._path) if d.is_dir())
             self._lazy_layout = ok
-        return self._lazy_layout
+        return bool(self._lazy_layout)
 
     def _ensure_loaded(self) -> dict:
         """Return the live cache payload (loaded once per process). On

@@ -150,3 +150,13 @@ def test_a_stale_stored_tuning_is_ignored(monkeypatch):
     monkeypatch.setattr(KernelTuningCache, "load_or_create", classmethod(lambda cls, *a, **k: cache))
     _run_spec_tuning(cache, route.spec, code_version="some-older-code", device_id=None, force=False, hooks=None)
     assert route.choose(n=5) == "small" and route.choose(n=5000) == "big"
+
+
+def test_the_pickled_state_has_no_lock_and_the_restored_route_has_a_fresh_one():
+    """The lock and the log memo stay out of the state; ``__setstate__`` gives a working route back."""
+    route = _route()
+    state = route.__getstate__()
+    assert "_lock" not in state and "_seen" not in state
+    clone = hr.HostRoute.__new__(hr.HostRoute)
+    clone.__setstate__(state)
+    assert clone.name == route.name and clone._seen == {} and clone._lock.acquire(False)

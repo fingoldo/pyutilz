@@ -134,8 +134,8 @@ class KernelTuningCache(_CachePersistenceMixin, _CacheSweepClaimMixin, _CacheTun
         self._lock = threading.RLock()
         self._loaded: Optional[dict] = None  # None until first load() call
         # Per-kernel entries read before the full load (``_kernel_entry``) and whether the layout allows that read.
-        self._lazy_entries: dict = {}
-        self._lazy_layout: Optional[bool] = None
+        self._lazy_entries = {}
+        self._lazy_layout = None
         # Optional shared remote store (PYUTILZ_KERNEL_REMOTE=s3://...). None
         # for in-memory caches or when no remote is configured -> local-only.
         # Annotated explicitly: the two assignments below otherwise join to bare ``object``, which
@@ -423,7 +423,7 @@ class KernelTuningCache(_CachePersistenceMixin, _CacheSweepClaimMixin, _CacheTun
         regions = (entry or {}).get("regions") or []
         if not regions:
             return {"matched": False, "region_index": None, "region": None, "reason": f"no regions for kernel {kernel_name!r}"}
-        constraint_keys = {f"{ax}{suf}" for ax in (entry.get("axes") or []) for suf in _AXIS_SUFFIXES}
+        constraint_keys = {f"{ax}{suf}" for ax in ((entry or {}).get("axes") or []) for suf in _AXIS_SUFFIXES}
         first_reason = None
         for i, region in enumerate(regions):
             ok, why = _region_match_reason(region, dims)

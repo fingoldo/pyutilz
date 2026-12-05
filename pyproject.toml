@@ -77,6 +77,8 @@ dependencies = [
     "numpy>=1.20",
     "joblib>=1.2",
     "portalocker>=2.0",
+    # kernel_tuning.host_routing keys the host-route cache entries by the thread counts of the BLAS libraries (pure Python, no compiled dependency chain; scikit-learn needs it too).
+    "threadpoolctl>=3.0",
     # pyutilz.system.system (the subpackage core/serialization.py's `ensure_dir_exists()` and
     # data/polarslib.py's `clean_ram()` both reach into) eagerly imports ALL SIX of its own
     # submodules in its __init__.py (_common, probing, memory, fsutils, misc, sysinfo) --

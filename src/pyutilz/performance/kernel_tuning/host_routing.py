@@ -69,6 +69,16 @@ class HostRoute:
         self._seen: "dict[tuple, str]" = {}
         self._lock = threading.Lock()
 
+    def __getstate__(self) -> "dict[str, Any]":
+        """Everything but the lock and the log memo (a live lock cannot be pickled; the memo only throttles log lines)."""
+        return {k: v for k, v in self.__dict__.items() if k not in ("_lock", "_seen")}
+
+    def __setstate__(self, state: "dict[str, Any]") -> None:
+        """Restore the saved fields with a fresh lock and an empty memo."""
+        self.__dict__.update(state)
+        self._seen = {}
+        self._lock = threading.Lock()
+
     def choose(self, **dims: Any) -> str:
         """The form to run for ``dims``: the measured one, else the fallback's. A failing lookup is logged (throttled to the first failure per size) and the fallback decides.
 

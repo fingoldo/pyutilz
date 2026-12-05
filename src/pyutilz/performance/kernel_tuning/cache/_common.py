@@ -48,6 +48,8 @@ class _CacheState:
     _remote: Any  # a remote backend instance (see ..remote.get_remote_backend) or None; duck-typed read/write
     _remote_consecutive_failures: int
     _plan_cache: dict
+    _lazy_entries: dict  # per-kernel entries read before the full load
+    _lazy_layout: Optional[bool]  # whether the layout allows that read (None: not checked yet)
 
     if TYPE_CHECKING:  # implemented in the sibling mixins; declared here so cross-module calls type-check
         def _ensure_loaded(self) -> dict:
@@ -104,6 +106,10 @@ class _CacheState:
 
         def _invalidate_plan(self, kernel_name: Optional[str] = ...) -> None:
             """Drops the compiled lookup plan of one kernel, or of all of them when ``kernel_name`` is None."""
+            ...
+
+        def _kernel_entry(self, kernel_name: str) -> Optional[dict]:
+            """The entry of one kernel, reading only that kernel's directory until the full payload is loaded."""
             ...
 
         def _lookup_in_entry(self, kernel_name: str, entry: Optional[dict], dims: dict) -> Optional[dict]:
