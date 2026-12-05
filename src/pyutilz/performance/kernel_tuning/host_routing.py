@@ -79,6 +79,13 @@ class HostRoute:
         self._seen = {}
         self._lock = threading.Lock()
 
+    def _remember(self, key: tuple, value: str) -> bool:
+        """Store ``value`` under ``key`` in the log memo; True when it differs from what was stored (the test and the write under one lock)."""
+        with self._lock:
+            changed = self._seen.get(key) != value
+            self._seen[key] = value
+        return changed
+
     def choose(self, **dims: Any) -> str:
         """The form to run for ``dims``: the measured one, else the fallback's. A failing lookup is logged (throttled to the first failure per size) and the fallback decides.
 
@@ -90,18 +97,12 @@ class HostRoute:
         except Exception as exc:
             answer = ""
             source = "fallback"
-            with self._lock:
-                first = ("failed", *key) not in self._seen
-                self._seen[("failed", *key)] = "x"
-            if first:
+            if self._remember(("failed", *key), "x"):
                 logger.warning("host_route %s: the tuning lookup failed (%s: %s); the fallback decides", self.name, type(exc).__name__, exc)
         if answer not in self._names:
             answer = str(self._fallback(**dims))
             source = "fallback"
-        with self._lock:
-            changed = self._seen.get(key) != answer
-            self._seen[key] = answer
-        if changed:
+        if self._remember(key, answer):
             logger.debug("host_route %s: %s -> %s (%s)", self.name, dict(dims), answer, source)
         return answer
 
