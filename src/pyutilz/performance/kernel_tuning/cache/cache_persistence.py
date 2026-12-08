@@ -10,6 +10,7 @@ import contextlib
 import datetime as _dt
 import glob as _glob
 from pyutilz.core import jsonlib
+from concurrent.futures import ThreadPoolExecutor
 import os
 import random
 import re
@@ -179,8 +180,14 @@ class _CachePersistenceMixin(_CacheState):
         # lossy-slug layout) and one kernel may span two directories (its legacy one plus its current hashed one),
         # so group by the stored name and keep the newest record per kernel across ALL directories.
         best: dict = {}
-        for d in kernel_dirs:
-            for name, (key, entry) in self._read_kernel_dir_all(d.path).items():
+        # The directories are independent small-file reads (stat / open / read release the GIL): a warm host holds about 860, which one thread read in 0.48 s; a pool reads them side by side.
+        if len(kernel_dirs) > 16:
+            with ThreadPoolExecutor(max_workers=min(8, len(kernel_dirs))) as pool:
+                per_dir = list(pool.map(lambda d: self._read_kernel_dir_all(d.path), kernel_dirs))
+        else:
+            per_dir = [self._read_kernel_dir_all(d.path) for d in kernel_dirs]
+        for found in per_dir:
+            for name, (key, entry) in found.items():
                 if name not in best or key > best[name][0]:
                     best[name] = (key, entry)
         for name, (_key, entry) in best.items():
