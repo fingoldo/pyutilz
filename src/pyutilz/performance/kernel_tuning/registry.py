@@ -114,6 +114,9 @@ class TunerSpec:
     threads would bias it."""
 
     _choice_cache: "OrderedDict[tuple, str]" = field(default_factory=OrderedDict, init=False, repr=False, compare=False)
+    # Unsettled answers (no tuned regions yet, or a read-only miss), each with the monotonic time it was resolved: reused for ``_PENDING_TTL_S`` so a kernel called once per column
+    # does not go back to the cache on every call (1000 calls of an untuned kernel were 9.4 thread-seconds of lock waits in one fit), and re-resolved after it so a landed sweep is seen.
+    _pending_cache: "Dict[tuple, tuple]" = field(default_factory=dict, init=False, repr=False, compare=False)
     """Per-spec memo of choose() results, keyed by sorted dims (the dispatch is hot). Bounded LRU
     (see ``_CHOICE_CACHE_MAX_SIZE``) -- regression fix (2026-07-21 audit round 2, LOW): this used
     to be a plain unbounded dict, so a long-running service seeing a continuous stream of
@@ -200,6 +203,9 @@ class TunerSpec:
         if key in self._choice_cache:
             self._choice_cache.move_to_end(key)
             return self._choice_cache[key]
+        pending = self._pending_cache.get(key)
+        if pending is not None and pending[2] == _write_epoch() and time.monotonic() - pending[1] < _PENDING_TTL_S:
+            return pending[0]
         fb = self._fallback_choice(dims)
         bc = fb
         tuned = False
@@ -233,22 +239,44 @@ class TunerSpec:
             if len(self._choice_cache) >= self._CHOICE_CACHE_MAX_SIZE:
                 self._choice_cache.popitem(last=False)  # evict least-recently-used
             self._choice_cache[key] = bc
+            self._pending_cache.pop(key, None)
+        else:
+            self._remember_pending(key, bc)
         return bc
+
+    def _remember_pending(self, key: tuple, choice: str) -> None:
+        """Keep an unsettled answer for ``_PENDING_TTL_S`` (bounded like the settled memo)."""
+        if len(self._pending_cache) >= self._CHOICE_CACHE_MAX_SIZE:
+            self._pending_cache.clear()
+        self._pending_cache[key] = (choice, time.monotonic(), _write_epoch())
 
     def _read_only_choice(self, cache: Any, dims: dict, key: tuple, fallback: str) -> str:
         """The decision of an entry with ``sweep_at_fit=False``: the stored region that matches ``dims`` when the stored tuning is current, else ``fallback``. Starts no sweep.
 
         A settled answer is memoized like ``choose`` does; a miss is not, so the measurement written later by the offline sweep is picked up by the next call."""
         if cache.code_version_stale(self.kernel_name, self.code_version()):
+            self._remember_pending(key, fallback)
             return fallback
         hit = cache.lookup(self.kernel_name, **dims)
         cand = hit if isinstance(hit, str) else str((hit or {}).get("backend_choice", ""))
         if not cand:
+            self._remember_pending(key, fallback)
             return fallback
         if len(self._choice_cache) >= self._CHOICE_CACHE_MAX_SIZE:
             self._choice_cache.popitem(last=False)
         self._choice_cache[key] = cand
         return cand
+
+
+#: Seconds an unsettled backend answer is reused before the cache is asked again (sooner when a tuning is written or evicted in this process).
+_PENDING_TTL_S = 1.0
+
+
+def _write_epoch() -> int:
+    """The cache's count of tuning writes and evictions in this process."""
+    from .cache.cache_class import WRITE_EPOCH
+
+    return WRITE_EPOCH[0]
 
 
 def _bind_scenario(tuner: Callable[..., list], scenario: tuple) -> Callable[[], list]:

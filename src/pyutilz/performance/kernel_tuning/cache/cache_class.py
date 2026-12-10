@@ -96,6 +96,10 @@ def _region_constraints_match(dims: dict, constraints: tuple) -> bool:
     return True
 
 
+#: Count of tuning writes and evictions in this process (bumped by ``_invalidate_plan``); a memoised unsettled backend answer is reused only while it is unchanged.
+WRITE_EPOCH = [0]
+
+
 class KernelTuningCache(_CachePersistenceMixin, _CacheSweepClaimMixin, _CacheTuningMixin):
     """Per-host kernel-tuning cache. Single instance per process is enough;
     the class is thread-safe under a single ``threading.Lock``.
@@ -347,6 +351,7 @@ class KernelTuningCache(_CachePersistenceMixin, _CacheSweepClaimMixin, _CacheTun
         """Drop the compiled lookup plan for one kernel (or all of them when ``kernel_name`` is
         None). Cheap insurance on top of the identity check in ``_lookup_plan``: a mutation made
         IN PLACE on an existing entry keeps its identity, so the writers call this explicitly."""
+        WRITE_EPOCH[0] += 1  # any write or eviction: the registry's short-lived memo of unsettled answers is stale from here
         if kernel_name is None:
             self._plan_cache.clear()
         else:

@@ -28,7 +28,7 @@ import logging
 import os
 from contextlib import contextmanager
 from functools import lru_cache
-from typing import Iterator, Optional
+from typing import Any, Iterator, Optional
 
 from pyutilz.core.pythonlib import is_cuda_available
 from pyutilz.system.system import (
@@ -101,7 +101,7 @@ def _format_uuid(raw: object) -> Optional[str]:
     return None
 
 
-def cuda_runtime_api():
+def cuda_runtime_api() -> Optional[Any]:
     """CuPy's CUDA runtime bindings (the module ``cupy.cuda.runtime`` re-exports) without importing the ``cupy`` package, or None when cupy is not installed.
 
     Importing ``cupy`` runs its ``__init__``, whose duplicate-install check parses the metadata of every installed distribution (1.4 s of a 2.2 s import with about a thousand
@@ -117,13 +117,13 @@ def cuda_runtime_api():
             pass
     try:
         from cupy_backends.cuda.api import runtime
-    except Exception as e:  # no cupy, or a layout without cupy_backends
+    except ImportError as e:  # no cupy, or a layout without cupy_backends
         logger.debug("cupy_backends runtime bindings unavailable (%s)", e)
         try:
             import cupy as cp
 
             return cp.cuda.runtime
-        except Exception as e2:  # no cupy at all
+        except ImportError as e2:  # no cupy at all
             logger.debug("cupy runtime unavailable (%s)", e2)
             return None
     return runtime

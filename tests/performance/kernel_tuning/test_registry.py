@@ -338,3 +338,43 @@ class TestChoiceCacheBoundedLRU:
         assert 1 in cached_ns
         assert 2 not in cached_ns
         assert 3 in cached_ns
+
+
+def test_unsettled_choice_is_reused_briefly_then_re_resolved(monkeypatch, tmp_path):
+    """An untuned kernel's answer is reused for _PENDING_TTL_S (a per-column caller must not hit the cache every call), then asked again so a landed sweep is seen."""
+    from pyutilz.performance.kernel_tuning import registry as reg
+    from pyutilz.performance.kernel_tuning.cache import KernelTuningCache
+
+    monkeypatch.setenv("PYUTILZ_KERNEL_CACHE_DIR", str(tmp_path))
+    spec = kernel_tuner(kernel_name="zzz_pending", variant_fns=(_np,), tuner=lambda: [], axes={"n": [10]}, fallback={"backend_choice": "cpu"})
+    loads = []
+    real = KernelTuningCache.load_or_create
+    monkeypatch.setattr(KernelTuningCache, "load_or_create", classmethod(lambda cls, *a, **k: (loads.append(1), real(*a, **k))[1]))
+    now = [100.0]
+    monkeypatch.setattr(reg.time, "monotonic", lambda: now[0])
+    from pyutilz.performance.kernel_tuning.cache import cache_class
+
+    monkeypatch.setattr(cache_class, "WRITE_EPOCH", [0])  # a fresh write counter, restored after the test
+    assert spec.choose(n=5) == "cpu"
+    first = len(loads)
+    assert first >= 1
+    for _ in range(50):
+        assert spec.choose(n=5) == "cpu"
+    assert len(loads) == first, "inside the TTL the unsettled answer is reused"
+    now[0] += reg._PENDING_TTL_S + 0.01
+    assert spec.choose(n=5) == "cpu"
+    assert len(loads) > first, "after the TTL the cache is asked again"
+
+
+def test_a_tuning_written_in_process_ends_the_unsettled_memo(monkeypatch, tmp_path):
+    """A tuning stored in this process (WRITE_EPOCH moves) is seen on the next call, inside the TTL."""
+    from pyutilz.performance.kernel_tuning import registry as reg
+    from pyutilz.performance.kernel_tuning.cache import cache_class
+
+    monkeypatch.setattr(cache_class, "WRITE_EPOCH", [0])
+    monkeypatch.setattr(reg.time, "monotonic", lambda: 50.0)
+    spec = TunerSpec(kernel_name="zzz_epoch", variant_fns=(_np,), tuner=lambda: [], axes={}, fallback={"backend_choice": "cpu"})
+    spec._remember_pending((), "cpu")
+    assert spec._pending_cache[()][2] == 0
+    cache_class.WRITE_EPOCH[0] += 1
+    assert spec._pending_cache[()][2] != reg._write_epoch()
