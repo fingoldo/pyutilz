@@ -16,7 +16,7 @@ import uuid
 from functools import lru_cache
 from typing import Any, Callable, Dict, List, Optional
 
-from pyutilz.system.gpu_dispatch import gpu_capability_summary
+from pyutilz.system.gpu_dispatch import cuda_runtime_api, gpu_capability_summary
 
 logger = logging.getLogger(__name__)
 
@@ -104,11 +104,38 @@ def _current_device_id() -> int:
     ``device=1`` on a 2-GPU box where the user routed mlframe to a
     non-default device."""
     try:
-        import cupy as cp
-        return int(cp.cuda.runtime.getDevice())
+        rt = cuda_runtime_api()
+        if rt is None:
+            raise ImportError("cupy is not installed")
+        return int(rt.getDevice())
     except Exception as e:
         logger.warning("Current CUDA device probe failed (%s), falling back to device 0", e)
         return 0
+
+
+_CUPY_VERSION_RE = re.compile(r"""^__version__\s*=\s*['"]([^'"]+)['"]""", re.MULTILINE)
+
+
+def _cupy_version() -> Optional[str]:
+    """``cupy.__version__`` without importing cupy: the loaded module's when cupy is already imported, else the value ``cupy/_version.py`` assigns (read as text), else through the import."""
+    import sys as _sys
+
+    mod = _sys.modules.get("cupy")
+    if mod is not None and getattr(mod, "__version__", None) is not None:
+        return str(mod.__version__)
+    try:
+        import importlib.util
+
+        spec = importlib.util.find_spec("cupy")
+        if spec is None or spec.origin is None:
+            return None
+        with open(os.path.join(os.path.dirname(spec.origin), "_version.py"), encoding="utf-8") as f:
+            found = _CUPY_VERSION_RE.search(f.read())
+        if found is not None:
+            return found.group(1)
+    except Exception as e:  # unusual layout: the import answers
+        logger.debug("cupy version not read from cupy/_version.py (%s), importing cupy for it", e)
+    return _safe_version("cupy")
 
 
 @lru_cache(maxsize=16)
@@ -736,18 +763,20 @@ def _build_provenance_cached() -> dict:
         "python_version": "%d.%d" % __import__("sys").version_info[:2],
         "numpy_version": _safe_version("numpy"),
         "numba_version": _safe_version("numba"),
-        "cupy_version": _safe_version("cupy"),
+        "cupy_version": _cupy_version(),
     }
-    # CUDA runtime + driver (if cupy is importable).
+    # CUDA runtime + driver (if cupy is importable), through the runtime bindings so the lookup does not import the cupy package.
     try:
-        import cupy as cp  # type: ignore[import-not-found]  # optional dependency, absent in a minimal install
+        rt = cuda_runtime_api()
+        if rt is None:
+            raise ImportError("cupy is not installed")
         try:
-            prov["cuda_runtime_version"] = int(cp.cuda.runtime.runtimeGetVersion())
+            prov["cuda_runtime_version"] = int(rt.runtimeGetVersion())
         except Exception as e:  # nosec B110 - best-effort provenance field; a missing/failing CUDA runtime query must not break cache save, provenance dict just omits the field
             logger.debug("Could not read cuda_runtime_version for provenance: %s", e)
             pass
         try:
-            prov["cuda_driver_version"] = int(cp.cuda.runtime.driverGetVersion())
+            prov["cuda_driver_version"] = int(rt.driverGetVersion())
         except Exception as e:  # nosec B110 - best-effort provenance field; a missing/failing CUDA driver query must not break cache save, provenance dict just omits the field
             logger.debug("Could not read cuda_driver_version for provenance: %s", e)
             pass

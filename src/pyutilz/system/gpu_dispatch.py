@@ -101,6 +101,34 @@ def _format_uuid(raw: object) -> Optional[str]:
     return None
 
 
+def cuda_runtime_api():
+    """CuPy's CUDA runtime bindings (the module ``cupy.cuda.runtime`` re-exports) without importing the ``cupy`` package, or None when cupy is not installed.
+
+    Importing ``cupy`` runs its ``__init__``, whose duplicate-install check parses the metadata of every installed distribution (1.4 s of a 2.2 s import with about a thousand
+    distributions installed). Device counts, properties, the current device and the runtime and driver versions need only the runtime calls, which
+    ``cupy_backends.cuda.api.runtime`` serves on its own; the CUDA runtime initialises once per process whichever module calls it first."""
+    import sys as _sys
+
+    mod = _sys.modules.get("cupy")
+    if mod is not None:
+        try:
+            return mod.cuda.runtime
+        except AttributeError:  # a stub or a half-imported cupy: the bindings below
+            pass
+    try:
+        from cupy_backends.cuda.api import runtime
+    except Exception as e:  # no cupy, or a layout without cupy_backends
+        logger.debug("cupy_backends runtime bindings unavailable (%s)", e)
+        try:
+            import cupy as cp
+
+            return cp.cuda.runtime
+        except Exception as e2:  # no cupy at all
+            logger.debug("cupy runtime unavailable (%s)", e2)
+            return None
+    return runtime
+
+
 def _cuda_ordinals_by_uuid() -> Optional[dict]:
     """Per-process memoized ``_probe_cuda_ordinals_by_uuid`` (the visible-device set is fixed once CUDA initialises);
     cleared by :func:`reset_cache`."""
@@ -118,11 +146,12 @@ def _probe_cuda_ordinals_by_uuid() -> Optional[dict]:
     """``{uuid (lowercase, "gpu-..."): CUDA ordinal}`` for every device CUDA can see in THIS process, i.e. after
     ``CUDA_VISIBLE_DEVICES`` / ``CUDA_DEVICE_ORDER`` are applied. None when neither cupy nor numba can enumerate."""
     try:
-        import cupy as cp
-
+        rt = cuda_runtime_api()
+        if rt is None:
+            raise ImportError("no cupy CUDA runtime bindings")
         out: dict = {}
-        for i in range(int(cp.cuda.runtime.getDeviceCount())):
-            u = _format_uuid(cp.cuda.runtime.getDeviceProperties(i).get("uuid"))
+        for i in range(int(rt.getDeviceCount())):
+            u = _format_uuid(rt.getDeviceProperties(i).get("uuid"))
             if u is not None:
                 out[u.lower()] = i
         if out:
@@ -332,6 +361,36 @@ def optimal_threads_per_block(
 # Memory guard
 # ---------------------------------------------------------------------------
 
+_RUNTIME_UNAVAILABLE = object()
+
+
+def _free_bytes_via_runtime(device_id: Optional[int]) -> object:
+    """Free bytes of ``device_id`` (the current device if None) from ``cudaMemGetInfo`` through the cupy runtime bindings; ``_RUNTIME_UNAVAILABLE`` when they are not importable,
+    None on a transient failure. Re-raises an invalid-device error (status 101), as :func:`_free_bytes_via_cupy` does."""
+    try:
+        from cupy_backends.cuda.api import runtime as rt
+    except Exception as exc:
+        logger.debug("_free_bytes_via_runtime: cupy_backends not importable: %s: %s", type(exc).__name__, exc)
+        return _RUNTIME_UNAVAILABLE
+    try:
+        if device_id is None:
+            return int(rt.memGetInfo()[0])
+        before = int(rt.getDevice())
+        rt.setDevice(int(device_id))
+        try:
+            return int(rt.memGetInfo()[0])
+        finally:
+            rt.setDevice(before)
+    except rt.CUDARuntimeError as e:
+        if getattr(e, "status", None) == 101:
+            raise
+        logger.debug("runtime memGetInfo error: %s", e)
+        return None
+    except Exception as e:
+        logger.warning("runtime memGetInfo failed: %s", e)
+        return None
+
+
 def _free_bytes_via_cupy(device_id: Optional[int], include_pool: bool = False) -> Optional[int]:
     """Returns free GPU memory in bytes for `device_id` (or the current device if None) via cupy, or None if cupy is unavailable or the query fails transiently.
 
@@ -340,6 +399,13 @@ def _free_bytes_via_cupy(device_id: Optional[int], include_pool: bool = False) -
 
     Re-raises on an invalid-device CUDA error (status 101).
     """
+    import sys as _sys
+
+    if not include_pool and "cupy" not in _sys.modules:
+        # nothing can be pooled before cupy is imported: the runtime bindings answer without the package import (see ``cuda_runtime_api``)
+        got = _free_bytes_via_runtime(device_id)
+        if got is not _RUNTIME_UNAVAILABLE:
+            return got  # type: ignore[return-value]
     try:
         import cupy as cp
         from cupy.cuda.runtime import CUDARuntimeError
