@@ -396,10 +396,17 @@ class _CachePersistenceMixin(_CacheState):
         with self._lock:
             if kernel_name in self._lazy_entries:
                 return cast("Optional[dict]", self._lazy_entries[kernel_name])
-            found = self._read_kernel_dir_all(_kernel_dir(self._path, kernel_name)).get(kernel_name)
-            entry = found[1] if found else None
-            self._lazy_entries[kernel_name] = entry
-            return entry
+        # the directory is read OUTSIDE the lock: the first read also builds the provenance (a CUDA probe, about a second), and a fit's pool threads asking about other kernels
+        # queued behind it; two threads reading the same kernel get the same entry, and the first one published wins
+        from .cache_class import WRITE_EPOCH
+
+        epoch = WRITE_EPOCH[0]
+        found = self._read_kernel_dir_all(_kernel_dir(self._path, kernel_name)).get(kernel_name)
+        entry = found[1] if found else None
+        with self._lock:
+            if WRITE_EPOCH[0] != epoch:  # a tuning was written or evicted during the read: this entry may predate it, so it is returned but not kept
+                return cast("Optional[dict]", self._lazy_entries.get(kernel_name, entry))
+            return cast("Optional[dict]", self._lazy_entries.setdefault(kernel_name, entry))
 
     def _lazy_layout_ok(self) -> bool:
         """True when a per-kernel read sees the whole cache: no legacy monolith and only hashed kernel directories."""

@@ -124,3 +124,57 @@ def test_hashed_directory_name_matches_the_kernel_dir_helper(tmp_path):
     kdir = cache_base._kernel_dir(str(tmp_path), "some kernel/name")
 
     assert cache_persistence_module._HASHED_KERNEL_DIR.search(os.path.basename(kdir))
+
+
+def test_a_slow_kernel_read_does_not_block_another_kernels_lookup(tmp_path, monkeypatch):
+    """The directory read runs outside the cache lock: a lookup of one kernel completes while another kernel's first read (provenance build included) is still blocked."""
+    import threading
+
+    writer = _cache(tmp_path)
+    writer._persist_kernel("slow_kernel", _entry("2026-12-09T00:00:00+00:00"), remote=False)
+    writer._persist_kernel("fast_kernel", _entry("2026-12-10T00:00:00+00:00"), remote=False)
+    reader = _cache(tmp_path)
+    reader._lazy_entries["fast_kernel"] = reader._read_kernel_dir_all(cache_persistence_module._kernel_dir(str(tmp_path), "fast_kernel"))["fast_kernel"][1]
+    real = reader._read_kernel_dir_all
+    started, release = threading.Event(), threading.Event()
+
+    def blocked_read(kdir):
+        started.set()
+        release.wait(30)
+        return real(kdir)
+
+    monkeypatch.setattr(reader, "_read_kernel_dir_all", blocked_read)
+    slow = threading.Thread(target=reader._kernel_entry, args=("slow_kernel",))
+    slow.start()
+    assert started.wait(30)
+    got = []
+    fast = threading.Thread(target=lambda: got.append(reader._kernel_entry("fast_kernel")))
+    fast.start()
+    fast.join(30)
+    finished_while_blocked = not fast.is_alive() and not release.is_set()
+    release.set()
+    slow.join(30)
+    fast.join(30)
+    assert finished_while_blocked, "the lookup waited behind another kernel's read"
+    assert got[0]["tuned_utc"] == "2026-12-10T00:00:00+00:00"
+    assert reader._lazy_entries["slow_kernel"]["tuned_utc"] == "2026-12-09T00:00:00+00:00"
+
+
+def test_an_entry_read_across_a_write_is_not_kept(tmp_path, monkeypatch):
+    """A tuning written while the unlocked read runs moves WRITE_EPOCH: the read's entry is returned but not memoised, so the next lookup reads the new one."""
+    from pyutilz.performance.kernel_tuning.cache import cache_class
+
+    monkeypatch.setattr(cache_class, "WRITE_EPOCH", [0])
+    writer = _cache(tmp_path)
+    writer._persist_kernel("racy_kernel", _entry("2026-12-11T00:00:00+00:00"), remote=False)
+    reader = _cache(tmp_path)
+    real = reader._read_kernel_dir_all
+
+    def read_then_write(kdir):
+        out = real(kdir)
+        cache_class.WRITE_EPOCH[0] += 1
+        return out
+
+    monkeypatch.setattr(reader, "_read_kernel_dir_all", read_then_write)
+    assert reader._kernel_entry("racy_kernel") is not None
+    assert "racy_kernel" not in reader._lazy_entries
