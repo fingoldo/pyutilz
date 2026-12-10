@@ -178,3 +178,17 @@ def test_an_entry_read_across_a_write_is_not_kept(tmp_path, monkeypatch):
     monkeypatch.setattr(reader, "_read_kernel_dir_all", read_then_write)
     assert reader._kernel_entry("racy_kernel") is not None
     assert "racy_kernel" not in reader._lazy_entries
+
+
+def test_has_regions_and_metadata_read_one_kernel_without_full_load(tmp_path):
+    """``has`` / ``get_regions`` / ``get_metadata`` answer from the kernel's own entry: the full scan of every kernel directory (under the lock) is not run."""
+    writer = _cache(tmp_path)
+    tuned = dict(_entry("2026-12-12T00:00:00+00:00"), regions=[{"n_max": 10, "backend_choice": "cpu"}])
+    writer._persist_kernel("delta_kernel", tuned, remote=False)
+    writer._persist_kernel("other_kernel", _entry("2026-12-12T00:00:00+00:00"), remote=False)
+
+    reader = _cache(tmp_path)
+    assert reader.has("delta_kernel") and not reader.has("other_kernel") and not reader.has("never_tuned")
+    assert reader.get_regions("delta_kernel") == [{"n_max": 10, "backend_choice": "cpu"}]
+    assert reader.get_metadata("delta_kernel")["n_regions"] == 1
+    assert reader._loaded is None, "a per-kernel read must not run the full scan"
