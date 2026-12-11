@@ -205,7 +205,7 @@ class TunerSpec:
             return self._choice_cache[key]
         pending = self._pending_cache.get(key)
         if pending is not None and pending[2] == _write_epoch() and time.monotonic() - pending[1] < _PENDING_TTL_S:
-            return pending[0]
+            return str(pending[0])
         fb = self._fallback_choice(dims)
         bc = fb
         tuned = False
