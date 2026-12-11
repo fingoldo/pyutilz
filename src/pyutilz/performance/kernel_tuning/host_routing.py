@@ -137,6 +137,9 @@ def host_route(
         repeats: timed repetitions per form and cell.
         prune_dominated: skip the cells a form wins by a wide margin on the way up the grid (see ``sweep_backend_grid``).
         extra_fns: helpers the forms call, hashed with them into the code version.
+
+    Returns:
+        the :class:`HostRoute` bound to ``host_route_<name>``.
     """
     from pyutilz.dev.benchmarking import sweep_backend_grid
 
