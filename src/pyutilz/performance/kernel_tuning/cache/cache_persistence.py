@@ -68,7 +68,7 @@ class _CachePersistenceMixin(_CacheState):
         with a bounded retry around the rename (D3: Windows AV / share-delete
         without FILE_SHARE_DELETE can make ``os.replace`` transiently raise
         ``OSError`` errno 5/13). Returns True on success, False on persistent
-        failure (degrades silently -- a failed cache write must never break
+        failure (logged at WARNING -- a failed cache write must never break
         dispatch). Each attempt writes a FRESH uniquely-named temp file so a
         concurrent writer never collides on the temp name."""
         os.makedirs(os.path.dirname(final_path), exist_ok=True)
@@ -87,7 +87,8 @@ class _CachePersistenceMixin(_CacheState):
                         os.remove(tmp)
                 if attempt < retries - 1:
                     time.sleep(backoff * (attempt + 1))
-        logger.debug("kernel_tuning_cache: atomic write of %s failed after %d tries: %s", final_path, retries, last_err)
+        # WARNING, not DEBUG: the caller keeps the tuning in memory only, so a lost write reads as "the sweep persisted nothing" on the next start.
+        logger.warning("kernel_tuning_cache: atomic write of %s failed after %d tries: %s", final_path, retries, last_err)
         return False
 
     def _migrate_legacy(self) -> None:
