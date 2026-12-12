@@ -341,6 +341,10 @@ def test_the_closing_quotes_land_where_black_puts_them():
     assert reflow_source(out, width=160, measure="text") == out
     long_one = "    " + '"""' + "w " * 79 + "end.\n    " + '"""'
     assert reflow_source(f"def h():\n{long_one}\n    return 0\n", width=160, measure="text").split("\n")[1].endswith('end."""')
+    raw = reflow_source(
+        'def r():\n    r"""A raw docstring with ``\\\\?\\`` in it that was wrapped\n    over two rows.\n    """\n    return 0\n', width=160, measure="text"
+    )
+    assert raw.split("\n")[1].endswith('over two rows."""'), raw
     black = pytest.importorskip("black")
     assert black.format_str(out, mode=black.Mode(line_length=160)) == out
 

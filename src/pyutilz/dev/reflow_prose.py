@@ -348,7 +348,8 @@ def _black_closing(out: "list[str]", quote: str, width: int) -> "list[str]":
     whatever the length, and in a docstring of several rows quotes glued to a last row that runs past the width go onto a row of their own; so black never
     moves them after a rewrap."""
     first, last = out[0], out[-1].rstrip()
-    text = first.strip()[len(quote) :] if first.lstrip().startswith(quote) else ""
+    opening = re.match(r"\s*[rRuU]?" + re.escape(quote), first)
+    text = first[opening.end() :].strip() if opening else ""
     if len(out) == 2 and last.strip() == quote and text.strip() and not text.rstrip().endswith(('"', "'", "\\")):
         return [first.rstrip() + quote]
     if len(out) > 1 and last.endswith(quote) and last.strip() != quote and len(last) > width:
