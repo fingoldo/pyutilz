@@ -13,6 +13,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `pyutilz.dev.reflow_prose` (`python -m pyutilz.dev.reflow_prose [--check] [--width N] [--measure line|text] PATH...`): rejoins prose comments and docstrings hard-wrapped short to the project width.
+
 - `pyutilz.performance.kernel_tuning.host_route(name, variants, axes, make_inputs, fallback, reference=None, salt=0, equiv_rtol=1e-9)` registers several host implementations of one operation (a parallel njit pass versus a BLAS form, a serial versus a parallel kernel) as the kernel-tuning entry `host_route_<name>`, sweeps them per size cell with `sweep_backend_grid` (host-only, every form checked against the reference) and returns a `HostRoute` whose `choose(**dims)` answers from the measurement and falls back to the caller's rule when the entry is missing, the lookup fails or the answer names no registered form. The salt carries the logical and physical CPU counts and the thread counts of the BLAS libraries (`host_signature`, `signature_salt`), so a change of SMT layout or BLAS pool re-tunes. A module constant tuned on one PC no longer decides the route on another. `TunerSpec.sweep_at_fit=False` (set by `host_route`) makes `choose` a pure read of the stored tuning: no background sweep starts on a miss (the fallback answers), so the crossover is measured only by the offline sweep (`retune_all`, the tuning CLI), never beside the caller's own threads.
 
 - `pyutilz.data.pandaslib.without_constant_columns(df, verbose=False, prewarm_size=10_000)` returns `df` without its constant columns, dropped in one call; `remove_constant_columns` (in place, unchanged behaviour) pays per deleted column, about 7 s of CPU for 1000 columns against 0.05-0.14 s here.
