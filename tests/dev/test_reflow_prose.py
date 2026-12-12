@@ -285,3 +285,28 @@ def test_the_rows_of_a_literal_block_after_a_double_colon_are_kept_row_for_row()
     assert "        python -m pkg.bench --reps 5\n        python -m pkg.bench --fast\n" in out
     assert "    The run takes a minute.\n" in out
     assert reflow_source(out) == out
+
+
+def test_command_lines_under_a_plain_header_stay_on_their_rows_but_prose_naming_a_tool_reflows():
+    """``pip install`` / ``python x.py`` / ``PYTHONPATH=src pytest`` rows are commands and keep their rows; a sentence that starts with a tool's name is prose."""
+    src = _src('''
+        def f(x):
+            """Run the benchmark.
+
+            Run:
+                pip install torchao
+                python bench.py --fast
+                PYTHONPATH=src pytest tests/x.py -q
+
+            nsys on the search shows
+            the sort dominating.
+            """
+            # pytest fixtures that a test never
+            # references in its body.
+            return x
+        ''')
+    out = reflow_source(src)
+    assert "        pip install torchao\n        python bench.py --fast\n        PYTHONPATH=src pytest tests/x.py -q\n" in out
+    assert "    nsys on the search shows the sort dominating.\n" in out
+    assert "    # pytest fixtures that a test never references in its body.\n" in out
+    assert reflow_source(out) == out

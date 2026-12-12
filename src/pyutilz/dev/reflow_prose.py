@@ -34,6 +34,11 @@ _UNDERLINE = re.compile(r"^([-=~^*#+`])\1{2,}\s*$")
 _FIELD = re.compile(r"^[\w*.,\[\] ]+ : \S")  # numpy-style "name : type"
 _MARKER_WORD = re.compile(r"^(?:[-*+\u2022]|\d+[.)]|\([a-z0-9]{1,3}\)|>>>|\.\.)$")
 _RST = re.compile(r"^(\.\. |:\w+:|>>>|\.\.\. )")
+# a shell command line: the tool word with a flag or a path after it, so prose that names a tool ("nsys on the search", "pytest fixtures") stays prose
+_COMMAND = re.compile(
+    r"^(\$ \S|\$env:\w+=|(python3?|py)(\.exe)? (-[mcXuOWBE]\b|\S+\.py\b)|pip3? (install|uninstall) |pytest (-|\S+\.py\b|\S+/)|nsys (profile|stats|export|launch) "
+    r"|ncu -|(git|uv|conda) (add|commit|diff|log|checkout|clone|push|pull|run|install|create|activate) |[A-Z_][A-Z0-9_]*=\S*\s+(python|pytest|\S+\.py\b))"
+)
 _HYPHEN_END = re.compile(r"[A-Za-z]-$")  # a word broken at its hyphen across two lines ("honest-" / "diagnostics")
 _HYPHEN_SPACE = re.compile(r"(?<=[A-Za-z])- (?=[A-Za-z])")
 _NOT_A_WORD_TAIL = frozenset(("and", "or", "nor", "to", "than", "vs", "versus"))  # "pre- and post-processing" keeps its space
@@ -60,7 +65,7 @@ def _is_prose(text: str) -> bool:
     if not text or not text.strip():
         return False
     t = text.strip()
-    if _DIRECTIVE.search(t) or _LIST_ITEM.match(t) or _UNDERLINE.match(t) or _FIELD.match(t) or _RST.match(t):
+    if _DIRECTIVE.search(t) or _LIST_ITEM.match(t) or _UNDERLINE.match(t) or _FIELD.match(t) or _RST.match(t) or _COMMAND.match(t):
         return False
     if t.endswith(("\\", ":")) or "  " in t or "\t" in t or "|" in t:
         return False
