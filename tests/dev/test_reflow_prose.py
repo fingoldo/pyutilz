@@ -335,8 +335,8 @@ def test_the_closing_quotes_land_where_black_puts_them():
         ''')
     out = reflow_source(src, width=160, measure="text")
     assert '    """Short summary that was wrapped over two rows."""\n' in out
-    rows = out.split("\n")
-    assert all(len(r) <= 160 for r in rows if r.rstrip().endswith('"""')), [r for r in rows if len(r) > 160]
+    closing_rows = [r for r in out.split("\n") if r.rstrip().endswith('"""')]
+    assert closing_rows and max(len(r) for r in closing_rows) <= 160, closing_rows
     assert '        """\n        return 1' in out
     assert reflow_source(out, width=160, measure="text") == out
     long_one = "    " + '"""' + "w " * 79 + "end.\n    " + '"""'
