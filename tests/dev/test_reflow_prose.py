@@ -213,3 +213,29 @@ def test_main_reports_a_file_it_leaves_alone(tmp_path, capsys):
     bad.write_text("def f(:\n    # one\n    # two\n", encoding="utf-8")
     assert main([str(bad)]) == 0
     assert f"left alone {bad}: the source does not parse" in capsys.readouterr().err
+
+
+def test_rows_hung_under_a_command_line_are_kept_but_a_field_description_still_reflows():
+    """Rows indented under a non-prose row (a command synopsis wrapped onto option lines) continue it and stay as they are; the description under a numpy field
+    and under a ``Usage:`` header line is not held."""
+    src = _src('''
+        def f(x):
+            """Profile the scene.
+
+            Usage:
+              PYTHONPATH=src python scene.py [--rows N] [--est logreg|lgbm]
+                    [--cv K] [--max-refits M]
+                    [--no-sampler]
+
+            Parameters
+            ----------
+            x : int
+                The rows to
+                profile.
+            """
+            return x
+        ''')
+    out = reflow_source(src)
+    assert "  PYTHONPATH=src python scene.py [--rows N] [--est logreg|lgbm]\n            [--cv K] [--max-refits M]\n            [--no-sampler]\n" in out
+    assert "        The rows to profile.\n" in out
+    assert reflow_source(out) == out

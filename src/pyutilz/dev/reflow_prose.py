@@ -268,6 +268,13 @@ def _docstring_item(items: list, rows: "list[str]", k: int, quote: str, w: int, 
     return j, rows[k:j]
 
 
+def _starts_hold(core: str) -> bool:
+    """Whether a kept non-prose docstring row makes the deeper rows under it its continuation (a command synopsis, wrapped code): not a ``name : type`` field, a
+    header ending in a colon or an underline, whose deeper rows are a description to reflow."""
+    t = core.strip()
+    return bool(t) and not (_FIELD.match(t) or t.endswith(":") or _UNDERLINE.match(t))
+
+
 def _reflow_docstring(rows: "list[str]", width: int, text_only: bool = False) -> "list[str]":
     """Rejoin the prose paragraphs of one docstring given as its source rows (the opening quotes on the first row, the closing ones on the last)."""
     parsed = _docstring_items(rows)
@@ -276,14 +283,24 @@ def _reflow_docstring(rows: "list[str]", width: int, text_only: bool = False) ->
     items, quote = parsed
     out: list = []
     k = 0
+    hold = None  # indentation of a kept non-prose row (a command line, code): the deeper rows under it continue it and are kept too
     while k < len(items):
-        w = _item_marker_width(_core(items, k, quote)) if k > 0 else None
+        core = _core(items, k, quote)
+        if hold is not None and core.strip():
+            if len(items[k][0]) > hold:
+                out.append(rows[k])
+                k += 1
+                continue
+            hold = None
+        w = _item_marker_width(core) if k > 0 else None
         if w is not None:
             k, item_rows = _docstring_item(items, rows, k, quote, w, width, text_only)
             out.extend(item_rows)
             continue
-        if not _is_prose(_core(items, k, quote)) or _underlined(items, k):
+        if not _is_prose(core) or _underlined(items, k):
             out.append(rows[k])
+            if k > 0 and _starts_hold(core):
+                hold = len(items[k][0])
             k += 1
             continue
         j, para, cont_indent = _docstring_paragraph(items, k, quote)
