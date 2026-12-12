@@ -239,3 +239,27 @@ def test_rows_hung_under_a_command_line_are_kept_but_a_field_description_still_r
     assert "  PYTHONPATH=src python scene.py [--rows N] [--est logreg|lgbm]\n            [--cv K] [--max-refits M]\n            [--no-sampler]\n" in out
     assert "        The rows to profile.\n" in out
     assert reflow_source(out) == out
+
+
+def test_a_lowercase_line_ending_in_a_colon_closes_the_paragraph_but_a_header_stays():
+    """``warm, best of 30):`` after a broken sentence is the end of the paragraph and joins it; ``Args:`` is a header and keeps its own line."""
+    src = _src('''
+        def f(x):
+            """Measured here (same-process A/B,
+            warm, best of 30):
+
+              n=1000  1.2x
+
+            Does a thing.
+            Args:
+                x: the input
+            """
+            # the timings were taken
+            # warm, best of 30:
+            return x
+        ''')
+    out = reflow_source(src)
+    assert '    """Measured here (same-process A/B, warm, best of 30):\n' in out
+    assert "    Does a thing.\n    Args:\n" in out
+    assert "    # the timings were taken warm, best of 30:\n" in out
+    assert reflow_source(out) == out

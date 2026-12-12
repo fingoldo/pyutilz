@@ -65,6 +65,13 @@ def _is_prose(text: str) -> bool:
     return not _is_code(t)
 
 
+def _closes_paragraph(text: str) -> bool:
+    """Whether a line that is not prose only because it ends in a colon continues the paragraph above and ends it (``warm, best of 30):`` after a broken
+    sentence); a capitalised one (``Args:``, ``Returns:``) is a header and stays on its own line."""
+    t = text.strip()
+    return len(t) > 1 and t.endswith(":") and t[0].islower() and _is_prose(t[:-1])
+
+
 def _bare_prose(text: str) -> bool:
     """Whether a comment written without the space after ``#`` (``#lookup_table holds ...``) is ordinary prose rather than a marker such as ``#!``, ``#%%``, ``#:``
     or ``#region``; such prose is rejoined and gets the space back."""
@@ -166,13 +173,12 @@ def _reflow_comment_runs(lines: "list[str]", comment_rows: "set[int]", width: in
         j = i + 1
         while j < n and j in comment_rows:
             m2 = re.match(r"^(\s*)#( ?)(.*?)\s*$", lines[j])
-            if (
-                m2 is None
-                or m2.group(1) != indent
-                or not (m2.group(2) or _bare_prose(m2.group(3)))
-                or not _is_prose(m2.group(3))
-                or m2.group(3).startswith(" ")
-            ):
+            if m2 is None or m2.group(1) != indent or not (m2.group(2) or _bare_prose(m2.group(3))) or m2.group(3).startswith(" "):
+                break
+            if not _is_prose(m2.group(3)):
+                if _closes_paragraph(m2.group(3)):
+                    para.append(m2.group(3))
+                    j += 1
                 break
             para.append(m2.group(3))
             j += 1
@@ -235,7 +241,10 @@ def _docstring_paragraph(items: list, k: int, quote: str) -> "tuple[int, list, s
     while j < len(items):
         p2, t2 = items[j]
         core2 = _core(items, j, quote)
-        if not core2.strip() or not _is_prose(core2) or _underlined(items, j):
+        if not core2.strip() or _underlined(items, j):
+            break
+        closing = not _is_prose(core2)
+        if closing and not _closes_paragraph(core2):
             break
         if cont_indent is None:
             if p2 != pre:
@@ -245,7 +254,7 @@ def _docstring_paragraph(items: list, k: int, quote: str) -> "tuple[int, list, s
             break
         para.append(t2)
         j += 1
-        if t2.endswith(quote):
+        if closing or t2.endswith(quote):
             break
     return j, para, cont_indent
 
