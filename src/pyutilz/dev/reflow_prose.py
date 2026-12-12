@@ -338,14 +338,13 @@ def _reflow_docstring(rows: "list[str]", width: int, text_only: bool = False) ->
 
 def _black_closing(out: "list[str]", quote: str, width: int) -> "list[str]":
     """The docstring rows with the closing quotes where black puts them (``width`` is the line length): a lone text row and its quotes on the next row are joined
-    when the line fits, and quotes glued to a last row that runs past the width go onto a row of their own, so black never moves them after a rewrap."""
+    whatever the length, and in a docstring of several rows quotes glued to a last row that runs past the width go onto a row of their own; so black never
+    moves them after a rewrap."""
     first, last = out[0], out[-1].rstrip()
     text = first.strip()[len(quote) :] if first.lstrip().startswith(quote) else ""
     if len(out) == 2 and last.strip() == quote and text.strip() and not text.rstrip().endswith(('"', "'", "\\")):
-        joined = first.rstrip() + quote
-        if len(joined) <= width:
-            return [joined]
-    if last.endswith(quote) and last.strip() != quote and len(last) > width:
+        return [first.rstrip() + quote]
+    if len(out) > 1 and last.endswith(quote) and last.strip() != quote and len(last) > width:
         indent = first[: len(first) - len(first.lstrip())]
         return [*out[:-1], last[: -len(quote)].rstrip(), indent + quote]
     return out

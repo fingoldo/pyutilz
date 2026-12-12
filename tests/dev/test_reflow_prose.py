@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import textwrap
 
+import pytest
+
 from pyutilz.dev.reflow_prose import main, reflow_source
 
 
@@ -325,8 +327,10 @@ def test_the_closing_quotes_land_where_black_puts_them():
 
         class C:
             def g(self):
-                """aaaa aaaa aaaa aaaa aaaa aaaa aaaa aaaa aaaa aaaa aaaa aaaa aaaa aaaa aaaa
-                aaaa aaaa aaaa aaaa aaaa aaaa aaaa aaaa aaaa aaaa aaaa aaaa aaaa aaaa aaaa"""
+                """Summary.
+
+                aaaa aaaa aaaa aaaa aaaa aaaa aaaa aaaa aaaa aaaa aaaa aaaa aaaa aaaa aaaa
+                aaaa aaaa aaaa aaaa aaaa aaaa aaaa aaaa aaaa aaaa aaaa aaaa aaaa aaaa aaaaaa"""
                 return 1
         ''')
     out = reflow_source(src, width=160, measure="text")
@@ -335,3 +339,7 @@ def test_the_closing_quotes_land_where_black_puts_them():
     assert all(len(r) <= 160 for r in rows if r.rstrip().endswith('"""')), [r for r in rows if len(r) > 160]
     assert '        """\n        return 1' in out
     assert reflow_source(out, width=160, measure="text") == out
+    long_one = "    " + '"""' + "w " * 79 + "end.\n    " + '"""'
+    assert reflow_source(f"def h():\n{long_one}\n    return 0\n", width=160, measure="text").split("\n")[1].endswith('end."""')
+    black = pytest.importorskip("black")
+    assert black.format_str(out, mode=black.Mode(line_length=160)) == out
