@@ -110,7 +110,7 @@ def test_main_keeps_crlf_line_endings_and_check_mode_writes_nothing(tmp_path):
     assert main(["--check", str(f)]) == 1
     assert f.read_bytes() == body.encode()
     assert main([str(f)]) == 0
-    assert f.read_bytes() == b"# one short wrapped comment\r\nx = 1\r\n"
+    assert f.read_bytes() == b"# one short wrapped comment\r\nx = 1\r\n"  # audit-exempt: source_text_assertion -- the written file is the tool's output
 
 
 def test_a_comment_without_the_space_after_the_hash_joins_its_paragraph_and_markers_stay():

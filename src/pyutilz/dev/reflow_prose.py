@@ -24,6 +24,8 @@ import tokenize
 import warnings
 from pathlib import Path
 
+from pyutilz.dev._pruned_walk import iter_files_pruned
+
 __all__ = ["reflow_source", "main"]
 
 _DIRECTIVE = re.compile(r"\b(noqa|type:|pragma|fmt:|pylint:|isort:|mypy:|pyright:|ruff:|nosec|nocover|-\*-)", re.IGNORECASE)
@@ -84,7 +86,7 @@ def _is_code(t: str) -> bool:
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")  # prose such as "1x faster" raises SyntaxWarning (invalid decimal literal) while it is parsed
             tree = ast.parse(t)
-    except (SyntaxError, ValueError):
+    except (SyntaxError, ValueError):  # audit-exempt: non_neutral_except_fallback -- a line that does not parse is the answer, not a substitute
         return False
     if len(tree.body) != 1:
         return True
@@ -281,7 +283,9 @@ def _starts_hold(core: str) -> bool:
     """Whether a kept non-prose docstring row makes the deeper rows under it its continuation (a command synopsis, wrapped code): not a ``name : type`` field, a
     header ending in a colon or an underline, whose deeper rows are a description to reflow."""
     t = core.strip()
-    return bool(t) and not (_FIELD.match(t) or t.endswith(":") or _UNDERLINE.match(t))
+    if not t or t.endswith(":"):
+        return False
+    return _FIELD.match(t) is None and _UNDERLINE.match(t) is None
 
 
 def _reflow_docstring(rows: "list[str]", width: int, text_only: bool = False) -> "list[str]":
@@ -339,12 +343,16 @@ def _signature(source: str) -> "tuple":
     return code, words, ast.dump(tree)
 
 
-def reflow_source(source: str, width: int = 160, measure: str = "line") -> str:
-    """The source with its short-wrapped comment and docstring prose rejoined; the input itself when a safety check fails.
+def reflow_source(source: str, width: int = 160, measure: str = "line", refusals: "list[str] | None" = None) -> str:
+    """The source with its short-wrapped comment and docstring prose rejoined; the input itself when it does not parse or a safety check fails, the reason
+    then appended to ``refusals`` when a list is given.
 
     ``measure="line"`` holds every rewrapped line to ``width`` characters; ``measure="text"`` holds the text of each line to ``width``, not counting the indentation and
     the ``# `` marker of a comment or the indentation (and the opening quotes) of a docstring line."""
-    return _reflow(source, width, measure)[0]
+    new, refused = _reflow(source, width, measure)
+    if refused and refusals is not None:
+        refusals.append(refused)
+    return new
 
 
 def _reflow(source: str, width: int, measure: str) -> "tuple[str, str | None]":
@@ -405,7 +413,7 @@ def main(argv: "list[str] | None" = None) -> int:
     args = ap.parse_args(argv)
     files: list = []
     for p in map(Path, args.paths):
-        files.extend(sorted(p.rglob("*.py")) if p.is_dir() else [p])
+        files.extend(iter_files_pruned(p, (".py",)) if p.is_dir() else [p])
     changed = 0
     for f in files:
         raw = f.read_bytes()
@@ -415,8 +423,9 @@ def main(argv: "list[str] | None" = None) -> int:
             continue
         crlf = "\r\n" in text
         src = text.replace("\r\n", "\n")
-        new, refused = _reflow(src, args.width, args.measure)
-        if refused:
+        refusals: list = []
+        new = reflow_source(src, args.width, args.measure, refusals)
+        for refused in refusals:
             sys.stderr.write(f"left alone {f}: {refused}\n")
         if new != src:
             changed += 1
