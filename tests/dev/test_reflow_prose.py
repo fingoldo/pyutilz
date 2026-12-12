@@ -310,3 +310,28 @@ def test_command_lines_under_a_plain_header_stay_on_their_rows_but_prose_naming_
     assert "    nsys on the search shows the sort dominating.\n" in out
     assert "    # pytest fixtures that a test never references in its body.\n" in out
     assert reflow_source(out) == out
+
+
+def test_the_closing_quotes_land_where_black_puts_them():
+    """A docstring rejoined to one text row takes its closing quotes onto that row when the line fits; quotes glued to a last row that runs past the width move
+    onto a row of their own (black's two docstring rules, so black never changes a rewrapped file)."""
+    src = _src('''
+        def f(x):
+            """Short summary that was wrapped
+            over two rows.
+            """
+            return x
+
+
+        class C:
+            def g(self):
+                """aaaa aaaa aaaa aaaa aaaa aaaa aaaa aaaa aaaa aaaa aaaa aaaa aaaa aaaa aaaa
+                aaaa aaaa aaaa aaaa aaaa aaaa aaaa aaaa aaaa aaaa aaaa aaaa aaaa aaaa aaaa"""
+                return 1
+        ''')
+    out = reflow_source(src, width=160, measure="text")
+    assert '    """Short summary that was wrapped over two rows."""\n' in out
+    rows = out.split("\n")
+    assert all(len(r) <= 160 for r in rows if r.rstrip().endswith('"""')), [r for r in rows if len(r) > 160]
+    assert '        """\n        return 1' in out
+    assert reflow_source(out, width=160, measure="text") == out
