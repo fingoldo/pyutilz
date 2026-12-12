@@ -281,8 +281,10 @@ def _docstring_item(items: list, rows: "list[str]", k: int, quote: str, w: int, 
 
 def _starts_hold(core: str) -> bool:
     """Whether a kept non-prose docstring row makes the deeper rows under it its continuation (a command synopsis, wrapped code): not a ``name : type`` field, a
-    header ending in a colon or an underline, whose deeper rows are a description to reflow."""
+    header ending in a colon or an underline, whose deeper rows are a description to reflow; a row ending in ``::`` opens a reST literal block and holds."""
     t = core.strip()
+    if t.endswith("::"):
+        return True
     if not t or t.endswith(":"):
         return False
     return _FIELD.match(t) is None and _UNDERLINE.match(t) is None
@@ -322,6 +324,9 @@ def _reflow_docstring(rows: "list[str]", width: int, text_only: bool = False) ->
             out.extend(filled if len(filled) < len(para) else rows[k:j])
         else:
             out.extend(rows[k:j])
+        if _core(items, j - 1, quote).rstrip().endswith("::"):
+            # a reST literal block follows: its deeper rows are code or commands, kept row for row
+            hold = len(items[k][0]) if k > 0 else len(items[0][0]) - len(items[0][0].lstrip())
         k = j
     return out
 

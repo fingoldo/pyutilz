@@ -263,3 +263,25 @@ def test_a_lowercase_line_ending_in_a_colon_closes_the_paragraph_but_a_header_st
     assert "    Does a thing.\n    Args:\n" in out
     assert "    # the timings were taken warm, best of 30:\n" in out
     assert reflow_source(out) == out
+
+
+def test_the_rows_of_a_literal_block_after_a_double_colon_are_kept_row_for_row():
+    """A ``Usage::`` paragraph opens a reST literal block: the two command lines under it stay on their own rows, and the prose after the block reflows again."""
+    src = _src('''
+        def f(x):
+            """Run the benchmark.
+
+            Usage::
+
+                python -m pkg.bench --reps 5
+                python -m pkg.bench --fast
+
+            The run takes
+            a minute.
+            """
+            return x
+        ''')
+    out = reflow_source(src)
+    assert "        python -m pkg.bench --reps 5\n        python -m pkg.bench --fast\n" in out
+    assert "    The run takes a minute.\n" in out
+    assert reflow_source(out) == out
