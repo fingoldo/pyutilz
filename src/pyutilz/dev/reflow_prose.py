@@ -32,6 +32,8 @@ _DIRECTIVE = re.compile(r"\b(noqa|type:|pragma|fmt:|pylint:|isort:|mypy:|pyright
 _LIST_ITEM = re.compile(r"^(?:[-*+•]\s|\d+[.)]\s|\([a-z0-9]{1,3}\)\s|[a-z][.)]\s)")
 _UNDERLINE = re.compile(r"^([-=~^*#+`])\1{2,}\s*$")
 _FIELD = re.compile(r"^[\w*.,\[\] ]+ : \S")  # numpy-style "name : type"
+# a Google-style docstring item "name: text" / "name (type): text" / "**kwargs: text": joined into one row, the items of an Args section read as one argument
+_GOOGLE_ITEM = re.compile(r"^\*{0,2}[A-Za-z_]\w*(?: ?\([^)]*\))?:(?:\s|$)")
 _MARKER_WORD = re.compile(r"^(?:[-*+\u2022]|\d+[.)]|\([a-z0-9]{1,3}\)|>>>|\.\.)$")
 _RST = re.compile(r"^(\.\. |:\w+:|>>>|\.\.\. )")
 # a shell command line: the tool word with a flag or a path after it, so prose that names a tool ("nsys on the search", "pytest fixtures") stays prose
@@ -70,6 +72,11 @@ def _is_prose(text: str) -> bool:
     if t.endswith(("\\", ":")) or "  " in t or "\t" in t or "|" in t:
         return False
     return not _is_code(t)
+
+
+def _doc_prose(text: str) -> bool:
+    """Whether one docstring row may be joined with its neighbours: prose that is not a Google-style item."""
+    return _is_prose(text) and _GOOGLE_ITEM.match(text.strip()) is None
 
 
 def _closes_paragraph(text: str) -> bool:
@@ -250,7 +257,7 @@ def _docstring_paragraph(items: list, k: int, quote: str) -> "tuple[int, list, s
         core2 = _core(items, j, quote)
         if not core2.strip() or _underlined(items, j):
             break
-        closing = not _is_prose(core2)
+        closing = not _doc_prose(core2)
         if closing and not _closes_paragraph(core2):
             break
         if cont_indent is None:
@@ -273,7 +280,7 @@ def _docstring_item(items: list, rows: "list[str]", k: int, quote: str, w: int, 
     j = k + 1
     while j < len(items) and not para[-1].endswith(quote):
         core = _core(items, j, quote)
-        if items[j][0] != hang or not core.strip() or not _is_prose(core) or _underlined(items, j):
+        if items[j][0] != hang or not core.strip() or not _doc_prose(core) or _underlined(items, j):
             break
         para.append(items[j][1])
         j += 1
@@ -292,7 +299,7 @@ def _starts_hold(core: str) -> bool:
         return True
     if not t or t.endswith(":"):
         return False
-    return _FIELD.match(t) is None and _UNDERLINE.match(t) is None
+    return _FIELD.match(t) is None and _GOOGLE_ITEM.match(t) is None and _UNDERLINE.match(t) is None
 
 
 def _reflow_docstring(rows: "list[str]", width: int, text_only: bool = False) -> "list[str]":
@@ -317,7 +324,7 @@ def _reflow_docstring(rows: "list[str]", width: int, text_only: bool = False) ->
             k, item_rows = _docstring_item(items, rows, k, quote, w, width, text_only)
             out.extend(item_rows)
             continue
-        if not _is_prose(core) or _underlined(items, k):
+        if not _doc_prose(core) or _underlined(items, k):
             out.append(rows[k])
             if k > 0 and _starts_hold(core):
                 hold = len(items[k][0])

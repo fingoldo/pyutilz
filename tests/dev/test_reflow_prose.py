@@ -343,3 +343,24 @@ def test_the_closing_quotes_land_where_black_puts_them():
     assert reflow_source(f"def h():\n{long_one}\n    return 0\n", width=160, measure="text").split("\n")[1].endswith('end."""')
     black = pytest.importorskip("black")
     assert black.format_str(out, mode=black.Mode(line_length=160)) == out
+
+
+def test_google_style_items_keep_their_rows_and_their_descriptions_still_reflow():
+    """Each ``name: text`` row of an ``Args:`` section stays on its own row (joined, the section reads as one argument to pydoclint); the description rows hung
+    under an item are rejoined among themselves."""
+    src = _src('''
+        def f(x, y, **kwargs):
+            """Do a thing.
+
+            Args:
+                x: the first input
+                y (int): the second
+                    input that was
+                    wrapped short.
+                **kwargs: passed on.
+            """
+            return x
+        ''')
+    out = reflow_source(src)
+    assert "        x: the first input\n        y (int): the second\n            input that was wrapped short.\n        **kwargs: passed on.\n" in out
+    assert reflow_source(out) == out
