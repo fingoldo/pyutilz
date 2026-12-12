@@ -368,3 +368,27 @@ def test_google_style_items_keep_their_rows_and_their_descriptions_still_reflow(
     out = reflow_source(src)
     assert "        x: the first input\n        y (int): the second\n            input that was wrapped short.\n        **kwargs: passed on.\n" in out
     assert reflow_source(out) == out
+
+
+def test_a_labelled_note_starts_its_own_paragraph_and_keeps_its_row_above_the_code():
+    """A comment row that opens with a label (``Intentional float64:``, ``FIX:``, a hyphenated ``bench-attempt-rejected (...):``) is not joined into the prose above it:
+    a gate looks for the label on the row just above the code it marks. Its own continuation rows still join it; a lowercase ``word:`` mid-sentence is no label."""
+    src = _src('''
+        def f():
+            # The terms are built from seven temporaries of the
+            # accumulator's size.
+            # Intentional float64: kernel dtype contract (signatures are
+            # float64 by design).
+            x = 1
+            # A sentence that
+            # continues.
+            # bench-attempt-rejected (2026-12-11, 1000 cols): a mask form
+            # was slower.
+            # the gate: a lowercase continuation
+            # joins.
+            return x
+        ''')
+    out = reflow_source(src)
+    assert "    # The terms are built from seven temporaries of the accumulator's size.\n    # Intentional float64: kernel dtype contract (signatures are float64 by design).\n    x = 1\n" in out
+    assert "    # A sentence that continues.\n    # bench-attempt-rejected (2026-12-11, 1000 cols): a mask form was slower. the gate: a lowercase continuation joins.\n" in out
+    assert reflow_source(out) == out

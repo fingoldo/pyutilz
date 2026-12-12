@@ -41,6 +41,9 @@ _COMMAND = re.compile(
     r"^(\$ \S|\$env:\w+=|(python3?|py)(\.exe)? (-[mcXuOWBE]\b|\S+\.py\b)|pip3? (install|uninstall) |pytest (-|\S+\.py\b|\S+/)|nsys (profile|stats|export|launch) "
     r"|ncu -|(git|uv|conda) (add|commit|diff|log|checkout|clone|push|pull|run|install|create|activate) |[A-Z_][A-Z0-9_]*=\S*\s+(python|pytest|\S+\.py\b))"
 )
+# a labelled note ("Intentional float64: ...", "FIX: ...", "bench-attempt-rejected (2026-12-11, ...): ...") starts its own paragraph: a gate that looks for the label next to the code
+# it marks, and the reader, lose it when it is joined into the prose above
+_LABEL = re.compile(r"^(?:[A-Z][\w-]*|[a-z]+(?:-[a-z]+)+)(?: [\w-]+){0,2}(?: \([^()]{0,80}\))?: \S")
 _HYPHEN_END = re.compile(r"[A-Za-z]-$")  # a word broken at its hyphen across two lines ("honest-" / "diagnostics")
 _HYPHEN_SPACE = re.compile(r"(?<=[A-Za-z])- (?=[A-Za-z])")
 _NOT_A_WORD_TAIL = frozenset(("and", "or", "nor", "to", "than", "vs", "versus"))  # "pre- and post-processing" keeps its space
@@ -187,7 +190,7 @@ def _reflow_comment_runs(lines: "list[str]", comment_rows: "set[int]", width: in
         j = i + 1
         while j < n and j in comment_rows:
             m2 = re.match(r"^(\s*)#( ?)(.*?)\s*$", lines[j])
-            if m2 is None or m2.group(1) != indent or not (m2.group(2) or _bare_prose(m2.group(3))) or m2.group(3).startswith(" "):
+            if m2 is None or m2.group(1) != indent or not (m2.group(2) or _bare_prose(m2.group(3))) or m2.group(3).startswith(" ") or _LABEL.match(m2.group(3)):
                 break
             if not _is_prose(m2.group(3)):
                 if _closes_paragraph(m2.group(3)):
