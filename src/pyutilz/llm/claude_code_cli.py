@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import errno
+import hashlib
 import importlib
 import logging
 import os
@@ -464,6 +465,49 @@ def cli_argv(claude_path: str, model: str, effort: str | None, thinking_display:
         # after it there is nothing to swallow.
         "--tools", "",
     ]
+
+
+#: A Windows command line holds at most 32767 characters in all (CreateProcess). The SDK transport puts the system prompt in argv, so a command longer than this many
+#: characters moves it to a file; the margin covers the model, tool and effort flags the SDK adds after the prompt.
+WINDOWS_ARGV_BUDGET = 24_000
+
+
+def cached_system_prompt_file(system: str) -> str:
+    """Path of a file holding ``system`` exactly, named by its SHA-256 and written once.
+
+    The SDK path reuses one system prompt for every call of a run, so a content-addressed file is written the first time and shared afterwards; no caller removes it, which
+    keeps two concurrent calls from deleting each other's prompt. The bytes are the UTF-8 of ``system`` with no newline translation, so the CLI reads the prompt that was hashed and
+    sent. The write goes through a temporary name and ``os.replace``, so a reader never sees half a prompt.
+    """
+    data = system.encode("utf-8")
+    directory = os.path.join(tempfile.gettempdir(), "pyutilz-claude-system")
+    os.makedirs(directory, exist_ok=True)
+    path = os.path.join(directory, hashlib.sha256(data).hexdigest() + ".txt")
+    if os.path.isfile(path) and os.path.getsize(path) == len(data):
+        return path
+    staging = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
+    try:
+        with open(staging, "wb") as handle:
+            handle.write(data)
+        os.replace(staging, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.remove(staging)
+        raise
+    return path
+
+
+def system_prompt_argv_to_file(cmd: list[str]) -> list[str]:
+    """``cmd`` with ``--system-prompt <text>`` replaced by ``--system-prompt-file <path>`` when the command is longer than ``WINDOWS_ARGV_BUDGET`` characters.
+
+    A command within the budget, one without the flag, and one whose flag has no value after it come back unchanged.
+    """
+    if "--system-prompt" not in cmd or sum(len(arg) + 1 for arg in cmd) <= WINDOWS_ARGV_BUDGET:
+        return cmd
+    index = cmd.index("--system-prompt")
+    if index + 1 >= len(cmd):
+        return cmd
+    return [*cmd[:index], "--system-prompt-file", cached_system_prompt_file(cmd[index + 1]), *cmd[index + 2 :]]
 
 
 def write_system_prompt_file(system: str) -> str:
