@@ -346,7 +346,8 @@ def _float_value_order(dct: dict, reverse: bool) -> "Optional[list]":
     except ImportError:  # pragma: no cover - numpy is a dependency of the package; the Python sort is the answer without it
         return None
     float_types = (float, np.floating)
-    if not all(isinstance(v, float_types) for v in dct.values()):
+    # the set of value types answers what isinstance per value did (isinstance(v, T) is issubclass(type(v), T)) at a fifth of the cost: 22 against 114 ms at 500000 values
+    if not all(issubclass(t, float_types) for t in set(map(type, dct.values()))):
         return None  # integers past 2**53, decimals, mixed objects: a float array could reorder them
     vals = np.fromiter(dct.values(), dtype=np.float64, count=len(dct))
     if np.isnan(vals).any():
