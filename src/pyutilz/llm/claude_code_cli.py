@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import errno
+import getpass
 import hashlib
 import importlib
 import logging
@@ -480,11 +481,13 @@ def cached_system_prompt_file(system: str) -> str:
     sent. The write goes through a temporary name and ``os.replace``, so a reader never sees half a prompt.
     """
     data = system.encode("utf-8")
-    directory = os.path.join(tempfile.gettempdir(), "pyutilz-claude-system")
-    os.makedirs(directory, exist_ok=True)
+    directory = os.path.join(tempfile.gettempdir(), f"pyutilz-claude-system-{getpass.getuser()}")
+    os.makedirs(directory, mode=0o700, exist_ok=True)
     path = os.path.join(directory, hashlib.sha256(data).hexdigest() + ".txt")
-    if os.path.isfile(path) and os.path.getsize(path) == len(data):
-        return path
+    if os.path.isfile(path):
+        with open(path, "rb") as existing:
+            if existing.read() == data:
+                return path
     staging = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
     try:
         with open(staging, "wb") as handle:

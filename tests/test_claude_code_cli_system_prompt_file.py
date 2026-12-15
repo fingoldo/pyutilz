@@ -65,3 +65,13 @@ class TestPatchedBuilderOnWindows:
         monkeypatch.setattr(sys, "platform", "linux")
         out = ccp._patched_build(SimpleNamespace(_is_streaming=True))
         assert "--system-prompt" in out and "--system-prompt-file" not in out
+
+
+def test_a_file_of_the_same_name_with_other_content_is_replaced_not_trusted() -> None:
+    text = "planted-check " * 40
+    path = cached_system_prompt_file(text)
+    with open(path, "wb") as handle:
+        handle.write(b"x" * len(text.encode("utf-8")))
+    again = cached_system_prompt_file(text)
+    with open(again, "rb") as handle:
+        assert handle.read() == text.encode("utf-8")
