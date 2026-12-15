@@ -7,10 +7,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Fixed
-
-- `ClaudeCodeProvider` (SDK path) on Windows: a system prompt that pushed the `claude` command line past the 32,767-character CreateProcess limit failed with `WinError 206`; above 24,000 characters the prompt now goes through a content-addressed `--system-prompt-file` (`claude_code_cli.system_prompt_argv_to_file`, `cached_system_prompt_file`).
-
 ### Behaviour change
 
 - `pyutilz.dev.meta_test_utils` is gone and so are its 13 lazy re-exports on `pyutilz.dev` (`assert_fields_roundtrip`, `capture_module_surface`, `clear_repo_scan_caches`, `consumer_corpus`, `count_user_deferred_entries`, `enumerate_test_files`, `findings_ratchet`, `optional_scalar_fields`, `public_top_level_symbols`, `safe_import`, `snake_case_variants_of`, `strip_lineno`, `unbacked_audit_dispositions`). The module moved to `py_ci_shared.meta_test_utils` (py-ci-shared owns the gates and meta-test tooling); import it from there. No shim is left. py-ci-shared stays a development-time dependency found through `PY_CI_SHARED_DIR`, not a declared one. `dev._pruned_walk` stays because `persistence_sweep` needs a pruned walk at import time without py-ci-shared.
@@ -67,6 +63,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `ClaudeCodeProvider` (SDK path) on Windows: a system prompt that pushed the `claude` command line past the 32,767-character CreateProcess limit failed with `WinError 206`; above 24,000 characters the prompt now goes through a content-addressed `--system-prompt-file` (`claude_code_cli.system_prompt_argv_to_file`, `cached_system_prompt_file`).
 - `KernelTuningCache`: when a tuning file cannot be written (the rename fails three times), the warning now names the path and the `OSError`. Before, this was logged at debug level, so an offline `ensure` run reported a sweep that "persisted 0 regions" with no cause shown.
 - `kernel_tuning`: offline tuning (`tune_spec` / `retune_all` / the `refresh` CLIs) no longer dies with `TypeError: fallback() missing ... 'n_samples'` when a sweep persists nothing. `_run_spec_tuning` handed the spec's fallback - a callable OF the dims - to `get_or_tune` with `dims={}` and ignored its value, so any empty sweep called it bare. It now passes no fallback. And a sweep that RAISES is reported at WARNING (`the sweep for <kernel> raised <Type>: <msg>`): it was swallowed at DEBUG, which made it indistinguishable from a sweep that found nothing - both persisted zero regions with no explanation. The old tests used a dict fallback and so never exercised the callable one.
 - `kernel_tuning.registry._group_gpus_by_model` (and so `retune_all` / `mlframe-tune-kernels refresh-all`) read `GPUtil.GPU.compute_capability`, an attribute GPUtil never had, so the call raised `AttributeError` on any real host; the old test hid it by giving its fake GPU objects that attribute. The capability now comes from CUDA (`_gpu_compute_capability`: cupy, then numba), and the tests use fakes with only the attributes `GPUtil.GPU` really has.
