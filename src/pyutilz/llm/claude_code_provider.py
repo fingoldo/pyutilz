@@ -639,9 +639,7 @@ class ClaudeCodeProvider(_reasoning.ReasoningCaptureMixin, LLMProvider):
         # away the prompt cache: the system prompt is the prefix that gets cached, and two
         # identical CLI invocations measured 14813 cache-creation tokens then 14813
         # cache-read, $0.14824 then $0.00752. The threshold reads like a workaround for the
-        # 32767-character command-line limit the CLI path hit as WinError 206. The SDK does build one
-        # (it puts the system prompt in argv as ``--system-prompt <text>``): a 32197-character prompt failed with WinError 206 on
-        # 2026-12-15, so ``_patched_build`` moves a long one to ``--system-prompt-file`` on Windows, which keeps the prompt prefix identical.
+        # 32767-character command-line limit (WinError 206); the SDK puts the system prompt in argv too, so ``_patched_build`` moves a long one to a file on Windows.
 
         opts = ClaudeCodeOptions(
             model=self.model,
