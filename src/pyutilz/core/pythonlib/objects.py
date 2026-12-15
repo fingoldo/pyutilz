@@ -352,7 +352,8 @@ def _float_value_order(dct: dict, reverse: bool) -> "Optional[list]":
     vals = np.fromiter(dct.values(), dtype=np.float64, count=len(dct))
     if np.isnan(vals).any():
         return None  # the Python sort places NaN by its comparisons; the array sort would put it last
-    return np.argsort(-vals if reverse else vals, kind="stable").tolist()
+    order: list = np.argsort(-vals if reverse else vals, kind="stable").tolist()
+    return order
 
 
 def sort_dict_by_key(dct: dict, reverse: bool = False) -> dict:
