@@ -25,6 +25,29 @@ logger = logging.getLogger(__name__)
 __all__ = ["HostRoute", "host_route", "host_signature", "signature_salt"]
 
 
+_CONTROLLER_LOCK = threading.Lock()
+_CONTROLLER: "list[Any]" = [None, -1]  # the threadpoolctl controller, and the count of loaded extension modules it was built at
+
+
+def _extension_module_count() -> int:
+    """The number of imported extension modules (a ``.pyd`` / ``.so`` file): a BLAS or OpenMP library is loaded with one, so a new library comes with a new count."""
+    import sys
+
+    return sum(1 for m in list(sys.modules.values()) if str(getattr(m, "__file__", None) or "").endswith((".pyd", ".so")))
+
+
+def _threadpool_controller() -> Any:
+    """A ``threadpoolctl.ThreadpoolController`` of the libraries loaded now. Building one enumerates every loaded library (50 to 110 ms on Windows, once per routed module import before), so it is
+    kept and rebuilt only when an extension module was imported since; its ``info()`` reads the live thread counts (20 us), so a changed pool size is still seen."""
+    from threadpoolctl import ThreadpoolController
+
+    count = _extension_module_count()
+    with _CONTROLLER_LOCK:
+        if _CONTROLLER[0] is None or _CONTROLLER[1] != count:
+            _CONTROLLER[0], _CONTROLLER[1] = ThreadpoolController(), count
+        return _CONTROLLER[0]
+
+
 def host_signature() -> "dict[str, Any]":
     """The facts of this machine the crossover of two host forms depends on: logical and physical CPU counts, and the thread count of every BLAS / OpenMP library loaded.
 
@@ -41,9 +64,7 @@ def host_signature() -> "dict[str, Any]":
         logger.debug("host_signature: physical core count unavailable (%s: %s)", type(exc).__name__, exc)
     libraries: "list[tuple[str, str, int]]" = []
     try:
-        from threadpoolctl import threadpool_info
-
-        libraries = sorted((str(i.get("user_api")), str(i.get("internal_api")), int(i.get("num_threads", 0))) for i in threadpool_info())
+        libraries = sorted((str(i.get("user_api")), str(i.get("internal_api")), int(i.get("num_threads", 0))) for i in _threadpool_controller().info())
     except Exception as exc:  # threadpoolctl missing or failing: the BLAS pool is then not in the key
         logger.debug("host_signature: BLAS thread pools unavailable (%s: %s)", type(exc).__name__, exc)
     return {"logical": logical, "physical": physical, "libraries": libraries}
