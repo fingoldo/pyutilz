@@ -115,3 +115,26 @@ def test_tune_spec_tunes_every_scenario(monkeypatch):
     spec = _spec([("host", "host"), ("host", "device"), ("device", "device")], name="multi")
     assert reg.tune_spec(spec, force=False) == 6
     assert ran == ["multi", "multi__host_device", "multi__device_device"]
+
+
+def test_scenario_specs_never_exposes_a_partly_built_memo(monkeypatch):
+    """A second caller arriving while the first is still building the scenario specs (here: re-entered from inside the build, after the first scenario is made) gets every scenario,
+    and both callers end up with the same spec objects (one published memo)."""
+    spec = _spec([("host", "host"), ("host", "device"), ("device", "host"), ("device", "device")])
+    real = reg.replace
+    calls = {"n": 0}
+    inner: list = []
+
+    def racing_replace(obj, **kw):
+        """Build as production does; on the second scenario, let another caller ask for the specs."""
+        calls["n"] += 1
+        if calls["n"] == 2:
+            inner.extend(obj.scenario_specs())
+        return real(obj, **kw)
+
+    monkeypatch.setattr(reg, "replace", racing_replace)
+    outer = spec.scenario_specs()
+    assert len(inner) == 4 and len(outer) == 4
+    assert [tuple(s.residencies[0]) for s in outer] == [("host", "host"), ("host", "device"), ("device", "host"), ("device", "device")]
+    assert all(a is b for a, b in zip(inner, outer))
+    assert spec.choose(n_samples=1000, data_in_residency="device") == "fallback"

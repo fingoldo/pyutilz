@@ -161,17 +161,21 @@ class TunerSpec:
         declared = normalize_scenarios(self.residencies)
         if declared == (DEFAULT_SCENARIO,):
             return [self]
-        memo = self.__dict__.setdefault("_scenario_specs", {})
-        if not memo:
+        memo = self.__dict__.get("_scenario_specs")
+        if memo is None:
+            # built whole, then published by one setdefault: filling a shared dict in place let another thread see it non-empty and read a scenario not yet inserted (KeyError ('device',
+            # 'host') from a dispatcher called from a thread pool). Two threads that both build keep the first published dict, so the decision memos stay on one set of objects.
+            built = {}
             for sc in declared:
                 suffix = scenario_suffix(sc)
-                memo[sc] = replace(
+                built[sc] = replace(
                     self,
                     kernel_name=self.kernel_name + suffix,
                     tuner=_bind_scenario(self.tuner, sc),
                     cli_label=(self.cli_label or self.kernel_name) + suffix,
                     residencies=(sc,),
                 )
+            memo = self.__dict__.setdefault("_scenario_specs", built)
         return [memo[sc] for sc in declared]
 
     def choose(self, **dims) -> str:
