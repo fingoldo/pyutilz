@@ -20,13 +20,14 @@ def small_frame():
 
 
 def _orc_can_write(frame, tmp_name="probe.orc"):
-    """Whether this interpreter's pyarrow can write ORC at all: on Windows it needs an IANA time-zone database
+    """Whether this interpreter's pyarrow can round-trip ORC at all: on Windows it needs an IANA time-zone database
     ("Time zone file ... does not exist"), which the python 3.8 leg does not have; the sweep then logs and skips the row."""
     import tempfile
 
     try:
         with tempfile.TemporaryDirectory() as folder:
             frame.to_orc(f"{folder}/{tmp_name}")
+            pd.read_orc(f"{folder}/{tmp_name}")  # the tz database is resolved on READ too, which is where the sweep died
     except Exception:  # any failure to write is the environment lacking ORC support
         return False
     return True
