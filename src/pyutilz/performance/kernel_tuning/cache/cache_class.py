@@ -96,6 +96,10 @@ def _region_constraints_match(dims: dict, constraints: tuple) -> bool:
     return True
 
 
+#: Count of tuning writes and evictions in this process (bumped by ``_invalidate_plan``); a memoised unsettled backend answer is reused only while it is unchanged.
+WRITE_EPOCH = [0]
+
+
 class KernelTuningCache(_CachePersistenceMixin, _CacheSweepClaimMixin, _CacheTuningMixin):
     """Per-host kernel-tuning cache. Single instance per process is enough;
     the class is thread-safe under a single ``threading.Lock``.
@@ -238,14 +242,13 @@ class KernelTuningCache(_CachePersistenceMixin, _CacheSweepClaimMixin, _CacheTun
             self._persist_kernel(kernel_name, entry)
 
     def has(self, kernel_name: str) -> bool:
-        """True iff a tuning for ``kernel_name`` is present on disk."""
-        data = self._ensure_loaded()
-        return bool(data.get("kernels", {}).get(kernel_name, {}).get("regions"))
+        """True iff a tuning for ``kernel_name`` is present on disk. Reads that kernel's entry only (``_kernel_entry``): a full load scans every kernel directory under the
+        cache lock (1.2 s with about 280 kernels), which a per-spec status walk at fit start made every lookup of the fit wait for."""
+        return bool((self._kernel_entry(kernel_name) or {}).get("regions"))
 
     def get_regions(self, kernel_name: str) -> Optional[list[dict]]:
-        """Raw region list for ``kernel_name`` or None on miss."""
-        data = self._ensure_loaded()
-        entry = data.get("kernels", {}).get(kernel_name)
+        """Raw region list for ``kernel_name`` or None on miss (that kernel's entry only, see :meth:`has`)."""
+        entry = self._kernel_entry(kernel_name)
         if entry and entry.get("regions"):
             return list(entry["regions"])
         return None
@@ -347,6 +350,7 @@ class KernelTuningCache(_CachePersistenceMixin, _CacheSweepClaimMixin, _CacheTun
         """Drop the compiled lookup plan for one kernel (or all of them when ``kernel_name`` is
         None). Cheap insurance on top of the identity check in ``_lookup_plan``: a mutation made
         IN PLACE on an existing entry keeps its identity, so the writers call this explicitly."""
+        WRITE_EPOCH[0] += 1  # any write or eviction: the registry's short-lived memo of unsettled answers is stale from here
         if kernel_name is None:
             self._plan_cache.clear()
         else:
@@ -363,9 +367,8 @@ class KernelTuningCache(_CachePersistenceMixin, _CacheSweepClaimMixin, _CacheTun
 
     def get_metadata(self, kernel_name: str) -> Optional[dict]:
         """``{code_version, salt, tuned_utc, age_seconds, n_regions}`` for a
-        tuned kernel, else None. ``age_seconds`` = wall-age since the tuning."""
-        data = self._ensure_loaded()
-        entry = data.get("kernels", {}).get(kernel_name)
+        tuned kernel, else None. ``age_seconds`` = wall-age since the tuning. Reads that kernel's entry only, see :meth:`has`."""
+        entry = self._kernel_entry(kernel_name)
         if not entry:
             return None
         meta = {

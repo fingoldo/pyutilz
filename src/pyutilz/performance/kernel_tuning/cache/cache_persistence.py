@@ -10,6 +10,7 @@ import contextlib
 import datetime as _dt
 import glob as _glob
 from pyutilz.core import jsonlib
+from concurrent.futures import ThreadPoolExecutor
 import os
 import random
 import re
@@ -67,7 +68,7 @@ class _CachePersistenceMixin(_CacheState):
         with a bounded retry around the rename (D3: Windows AV / share-delete
         without FILE_SHARE_DELETE can make ``os.replace`` transiently raise
         ``OSError`` errno 5/13). Returns True on success, False on persistent
-        failure (degrades silently -- a failed cache write must never break
+        failure (logged at WARNING -- a failed cache write must never break
         dispatch). Each attempt writes a FRESH uniquely-named temp file so a
         concurrent writer never collides on the temp name."""
         os.makedirs(os.path.dirname(final_path), exist_ok=True)
@@ -86,7 +87,8 @@ class _CachePersistenceMixin(_CacheState):
                         os.remove(tmp)
                 if attempt < retries - 1:
                     time.sleep(backoff * (attempt + 1))
-        logger.debug("kernel_tuning_cache: atomic write of %s failed after %d tries: %s", final_path, retries, last_err)
+        # WARNING, not DEBUG: the caller keeps the tuning in memory only, so a lost write reads as "the sweep persisted nothing" on the next start.
+        logger.warning("kernel_tuning_cache: atomic write of %s failed after %d tries: %s", final_path, retries, last_err)
         return False
 
     def _migrate_legacy(self) -> None:
@@ -179,8 +181,14 @@ class _CachePersistenceMixin(_CacheState):
         # lossy-slug layout) and one kernel may span two directories (its legacy one plus its current hashed one),
         # so group by the stored name and keep the newest record per kernel across ALL directories.
         best: dict = {}
-        for d in kernel_dirs:
-            for name, (key, entry) in self._read_kernel_dir_all(d.path).items():
+        # The directories are independent small-file reads (stat / open / read release the GIL): a warm host holds about 860, which one thread read in 0.48 s; a pool reads them side by side.
+        if len(kernel_dirs) > 16:
+            with ThreadPoolExecutor(max_workers=min(8, len(kernel_dirs))) as pool:
+                per_dir = list(pool.map(lambda d: self._read_kernel_dir_all(d.path), kernel_dirs))
+        else:
+            per_dir = [self._read_kernel_dir_all(d.path) for d in kernel_dirs]
+        for found in per_dir:
+            for name, (key, entry) in found.items():
                 if name not in best or key > best[name][0]:
                     best[name] = (key, entry)
         for name, (_key, entry) in best.items():
@@ -389,10 +397,17 @@ class _CachePersistenceMixin(_CacheState):
         with self._lock:
             if kernel_name in self._lazy_entries:
                 return cast("Optional[dict]", self._lazy_entries[kernel_name])
-            found = self._read_kernel_dir_all(_kernel_dir(self._path, kernel_name)).get(kernel_name)
-            entry = found[1] if found else None
-            self._lazy_entries[kernel_name] = entry
-            return entry
+        # the directory is read OUTSIDE the lock: the first read also builds the provenance (a CUDA probe, about a second), and a fit's pool threads asking about other kernels
+        # queued behind it; two threads reading the same kernel get the same entry, and the first one published wins
+        from .cache_class import WRITE_EPOCH
+
+        epoch = WRITE_EPOCH[0]
+        found = self._read_kernel_dir_all(_kernel_dir(self._path, kernel_name)).get(kernel_name)
+        entry = found[1] if found else None
+        with self._lock:
+            if WRITE_EPOCH[0] != epoch:  # a tuning was written or evicted during the read: this entry may predate it, so it is returned but not kept
+                return cast("Optional[dict]", self._lazy_entries.get(kernel_name, entry))
+            return cast("Optional[dict]", self._lazy_entries.setdefault(kernel_name, entry))
 
     def _lazy_layout_ok(self) -> bool:
         """True when a per-kernel read sees the whole cache: no legacy monolith and only hashed kernel directories."""

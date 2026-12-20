@@ -330,3 +330,40 @@ class TestGetAttrNoneIdentity:
 
     def test_a_none_value_is_replaced_by_the_default(self):
         assert ob.get_attr({"a": None}, "a", default_value=7) == 7
+
+
+class TestSortDictByValueLarge:
+    """A large dict of floats takes the array sort: the order and the value objects equal the Python sort's, ties and reverse included; other values keep the Python sort."""
+
+    @staticmethod
+    def _python_sort(d, reverse=False):
+        return {k: v for k, v in sorted(d.items(), key=lambda item: item[1], reverse=reverse)}
+
+    def test_large_float_dict_matches_the_python_sort(self, monkeypatch):
+        np = pytest.importorskip("numpy")
+        rng = np.random.default_rng(0)
+        d = {}
+        for i in range(5000):
+            r = int(rng.integers(0, 4))
+            v = round(float(rng.random()), 2)  # many ties
+            d[("k", i)] = v if r == 0 else (np.float32(v) if r == 1 else (np.float64(v) if r == 2 else -0.0 if i % 7 == 0 else 0.0))
+        calls = []
+        real = ob._float_value_order
+        monkeypatch.setattr(ob, "_float_value_order", lambda dct, rev: calls.append(rev) or real(dct, rev))
+        for reverse in (False, True):
+            got, want = ob.sort_dict_by_value(d, reverse=reverse), self._python_sort(d, reverse)
+            assert list(got.items()) == list(want.items())
+            assert all(a is b for a, b in zip(got.values(), want.values()))
+        assert calls == [False, True]
+
+    def test_nan_integers_and_objects_keep_the_python_sort(self):
+        pytest.importorskip("numpy")
+        big = 2**60
+        cases = [
+            {i: (float("nan") if i % 11 == 0 else float(i % 5)) for i in range(3000)},
+            {i: big + (i % 3) for i in range(3000)},
+            {i: str(i % 9) for i in range(3000)},
+        ]
+        for d in cases:
+            assert ob._float_value_order(d, False) is None
+            assert list(ob.sort_dict_by_value(d)) == list(self._python_sort(d))

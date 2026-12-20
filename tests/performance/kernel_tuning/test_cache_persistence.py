@@ -55,6 +55,16 @@ class TestAtomicWrite:
         assert not target.exists()
         assert list(tmp_path.iterdir()) == []
 
+    def test_a_persistent_failure_is_logged_at_warning(self, tmp_path, monkeypatch, caplog):
+        def _always_fails(src, dst):
+            raise OSError(5, "share violation")
+
+        monkeypatch.setattr(os, "replace", _always_fails)
+        with caplog.at_level("WARNING", logger="pyutilz.performance.kernel_tuning.cache.cache_persistence"):
+            assert _CachePersistenceMixin._atomic_write_json(str(tmp_path / "k.json"), {"a": 1}, retries=2, backoff=0.0) is False
+        warned = [r for r in caplog.records if r.levelname == "WARNING" and "atomic write" in r.getMessage()]
+        assert len(warned) == 1 and "share violation" in warned[0].getMessage()
+
 
 class TestRecencyKey:
     def test_the_tuning_time_decides_before_the_mtime(self, tmp_path):

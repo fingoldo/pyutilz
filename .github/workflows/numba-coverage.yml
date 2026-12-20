@@ -152,7 +152,7 @@ jobs:
           if-no-files-found: ignore
 
       - name: Upload coverage to Codecov (numba-disabled flag)
-        uses: fingoldo/py-ci-shared/.github/actions/upload-codecov@4d9393c31261d5fb179710a7fa12dd831d4b4fc7  # v1.23.22  # pragma: allowlist secret
+        uses: fingoldo/py-ci-shared/.github/actions/upload-codecov@5601d414e0c919a6a25ffde050eee9a7882b265a  # v1.23.24  # pragma: allowlist secret
         if: success()
         # The codecov CLI's coverage plugin re-runs `coverage xml` when it finds a .coverage data file, and
         # without this it reads pyproject's whole-suite fail_under=85 and logs a spurious "Coverage failure:

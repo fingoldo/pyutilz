@@ -321,9 +321,39 @@ def list_is_non_decreasing(lst: Sequence) -> bool:
     return _every_adjacent_pair(lst, operator.le)
 
 
+#: Below this many items the Python sort is as fast as the array sort (the array setup is not paid back).
+_SORT_BY_VALUE_ARRAY_MIN_ITEMS = 2048
+
+
 def sort_dict_by_value(dct: dict, reverse: bool = False) -> dict:
-    """Returns a new dict with `dct`'s items sorted by value."""
+    """Returns a new dict with `dct`'s items sorted by value (a stable sort: equal values keep their insertion order, also with ``reverse``).
+
+    A large dict of float values (Python or numpy floats, no NaN) is ordered by a stable numpy argsort of the values instead of a Python sort with a key function: the same
+    order and the same value objects, 0.56 -> 0.45 s at 500000 float values and 5.0 -> 0.46 s when Python and numpy floats are mixed (each comparison of the two is slow).
+    """
+    if len(dct) >= _SORT_BY_VALUE_ARRAY_MIN_ITEMS:
+        order = _float_value_order(dct, reverse)
+        if order is not None:
+            items = list(dct.items())
+            return dict(operator.itemgetter(*order)(items))
     return {k: v for k, v in sorted(dct.items(), key=lambda item: item[1], reverse=reverse)}
+
+
+def _float_value_order(dct: dict, reverse: bool) -> "Optional[list]":
+    """Positions of ``dct``'s items in the order a stable sort by value gives, or ``None`` when a value is not a float or is NaN (the Python sort then decides)."""
+    try:
+        import numpy as np
+    except ImportError:  # pragma: no cover - numpy is a dependency of the package; the Python sort is the answer without it
+        return None
+    float_types = (float, np.floating)
+    # the set of value types answers what isinstance per value did (isinstance(v, T) is issubclass(type(v), T)) at a fifth of the cost: 22 against 114 ms at 500000 values
+    if not all(issubclass(t, float_types) for t in set(map(type, dct.values()))):
+        return None  # integers past 2**53, decimals, mixed objects: a float array could reorder them
+    vals = np.fromiter(dct.values(), dtype=np.float64, count=len(dct))
+    if np.isnan(vals).any():
+        return None  # the Python sort places NaN by its comparisons; the array sort would put it last
+    order: list = np.argsort(-vals if reverse else vals, kind="stable").tolist()
+    return order
 
 
 def sort_dict_by_key(dct: dict, reverse: bool = False) -> dict:

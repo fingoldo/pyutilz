@@ -185,7 +185,7 @@ repos:
   # same policy as mlframe. numpy pinned <2.5: 2.5+'s bundled .pyi stubs use PEP 695
   # `type` statements that mypy rejects under python_version="3.10".
   - repo: https://github.com/pre-commit/mirrors-mypy
-    rev: v2.4.0
+    rev: v2.4.1
     hooks:
       - id: mypy
         files: '^src/pyutilz/(dev/code_audit|stats)/'
@@ -296,13 +296,13 @@ repos:
   # run on demand: `pre-commit run --hook-stage manual mypy-full-manual`.
   # rev is the same full SHA as every workflow `uses:` ref and requirements-dev.txt, so a hook run and CI execute one release.
   - repo: https://github.com/fingoldo/py-ci-shared
-    rev: 4d9393c31261d5fb179710a7fa12dd831d4b4fc7  # v1.23.22  # pragma: allowlist secret
+    rev: 5601d414e0c919a6a25ffde050eee9a7882b265a  # v1.23.24  # pragma: allowlist secret
     hooks:
       - id: mypy-full-manual
         args: ['src/pyutilz']
 
   # Whole-project mypy, BLOCKING, runs on every commit. Flipped 2026-07-13: `mypy src/pyutilz`
-  # verified clean (0 errors; 190 source files as of 2026-12-05), and CI's mypy-full.yml is a
+  # verified clean (0 errors; 191 source files as of 2026-12-12), and CI's mypy-full.yml is a
   # real blocking gate too (matching mlframe's posture) -- this hook mirrors it exactly, same
   # pattern as black-filtered-blocking above. That parity is genuine only since 2026-09-03: CI
   # ran a bare `mypy` through py-ci-shared's reusable workflow until then, i.e. the merge gate

@@ -156,17 +156,17 @@ _LAZY_NAMES = frozenset({"njit", "integer_digits"})
 def __getattr__(name: str) -> Any:
     """``njit`` and ``integer_digits`` need numba, which costs about 1.8 s of CPU to import; they are bound on first use."""
     if name == "njit":
-        from ._common import njit
+        from ._common import njit as _njit
 
-        resolved: Any = njit
+        bound: Any = _njit
     elif name == "integer_digits":
-        from .numerics import integer_digits
+        from .numerics import integer_digits as _integer_digits
 
-        resolved = integer_digits
+        bound = _integer_digits
     else:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-    globals()[name] = resolved
-    return resolved
+    globals()[name] = bound
+    return bound
 
 
 def __dir__() -> list:

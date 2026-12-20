@@ -11,6 +11,7 @@ import asyncio
 import logging
 import os
 import shutil
+import sys
 import subprocess  # nosec B404 - only used to spawn the trusted `claude` CLI (resolved via shutil.which / fixed install paths, never a user-supplied path), always with shell=False
 import tempfile
 import random
@@ -60,6 +61,7 @@ from pyutilz.llm.claude_code_cli import (  # re-export, placed after the logger 
     flag_rejected,
     run_cli,
     usage_int,
+    system_prompt_argv_to_file,
     write_system_prompt_file,
 )
 
@@ -112,6 +114,8 @@ try:
                     cmd = [*cmd[:idx], "--print", "-"]
                 except ValueError:
                     pass
+            if sys.platform == "win32":
+                cmd = system_prompt_argv_to_file(cmd)
             return cmd
         _sc.SubprocessCLITransport._build_command = _patched_build  # type: ignore[method-assign]
 
@@ -635,8 +639,7 @@ class ClaudeCodeProvider(_reasoning.ReasoningCaptureMixin, LLMProvider):
         # away the prompt cache: the system prompt is the prefix that gets cached, and two
         # identical CLI invocations measured 14813 cache-creation tokens then 14813
         # cache-read, $0.14824 then $0.00752. The threshold reads like a workaround for the
-        # 32767-character command-line limit the CLI path hit as WinError 206, but the SDK
-        # builds no command line: it passes the system prompt through its options object.
+        # 32767-character command-line limit (WinError 206); the SDK puts the system prompt in argv too, so ``_patched_build`` moves a long one to a file on Windows.
 
         opts = ClaudeCodeOptions(
             model=self.model,
