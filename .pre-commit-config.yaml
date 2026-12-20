@@ -296,7 +296,7 @@ repos:
   # run on demand: `pre-commit run --hook-stage manual mypy-full-manual`.
   # rev is the same full SHA as every workflow `uses:` ref and requirements-dev.txt, so a hook run and CI execute one release.
   - repo: https://github.com/fingoldo/py-ci-shared
-    rev: 5601d414e0c919a6a25ffde050eee9a7882b265a  # v1.23.24  # pragma: allowlist secret
+    rev: 8939f86b175a847d9d0fbb845171373b7fb7dbcb  # v1.23.26  # pragma: allowlist secret
     hooks:
       - id: mypy-full-manual
         args: ['src/pyutilz']
