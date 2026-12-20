@@ -345,10 +345,14 @@ def _float_value_order(dct: dict, reverse: bool) -> "Optional[list]":
         import numpy as np
     except ImportError:  # pragma: no cover - numpy is a dependency of the package; the Python sort is the answer without it
         return None
-    float_types = (float, np.floating)
     # the set of value types answers what isinstance per value did (isinstance(v, T) is issubclass(type(v), T)) at a fifth of the cost: 22 against 114 ms at 500000 values
-    if not all(issubclass(t, float_types) for t in set(map(type, dct.values()))):
+    types = set(map(type, dct.values()))
+    if not all(issubclass(t, np.floating) or issubclass(t, float) for t in types):
         return None  # integers past 2**53, decimals, mixed objects: a float array could reorder them
+    if not all(issubclass(t, float) for t in types) and (len(types) > 1 or np.dtype(next(iter(types))).itemsize > 8):
+        # float and np.float64 convert to float64 exactly. A narrower numpy float next to another type is compared by Python at the NARROWER width
+        # (np.float32(0.01) == 0.01 holds under NEP 50) while the float64 array keeps them apart, so the orders differ; a float wider than float64 loses bits in the cast
+        return None
     vals = np.fromiter(dct.values(), dtype=np.float64, count=len(dct))
     if np.isnan(vals).any():
         return None  # the Python sort places NaN by its comparisons; the array sort would put it last

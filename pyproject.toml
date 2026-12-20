@@ -668,6 +668,7 @@ DEP002 = [
 # .bin-only branch that actually needs it (still unguarded there, since that branch always did
 # require catboost -- the bug was the import's SCOPE, not the absence of a try/except).
 DEP001 = [
+    "cupy_backends",  # system/gpu_dispatch.py -- the CUDA runtime bindings shipped inside cupy, imported behind an ImportError guard; absent where cupy is not installed (DEP003 below covers the envs where it is)
     "catboost",  # core/pythonlib.py load_file() -- lazy-imported only for the .bin/CatBoost branch
     "IPython",  # core/pythonlib.py is_jupyter_notebook(), data/pandaslib/_common.py, dev/notebook_init.py -- notebook-only
     "nvidia",  # core/pythonlib.py -- CUDA_HOME discovery from the nvidia pip package, guarded

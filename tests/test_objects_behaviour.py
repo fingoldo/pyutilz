@@ -356,6 +356,16 @@ class TestSortDictByValueLarge:
             assert all(a is b for a, b in zip(got.values(), want.values()))
         assert calls == [False, True]
 
+    def test_the_array_order_is_used_only_where_it_equals_the_python_order(self):
+        np = pytest.importorskip("numpy")
+        f32, f64 = np.float32, np.float64
+        # float and np.float64 convert to float64 exactly; one narrower numpy float type alone sorts the same in either path
+        assert ob._float_value_order({1: 0.5, 2: f64(0.1), 3: 0.1}, False) == [1, 2, 0]
+        assert ob._float_value_order({1: f32(0.5), 2: f32(0.1)}, True) == [0, 1]
+        # np.float32(0.01) == 0.01 under NEP 50, but the float64 array tells them apart: the Python sort decides
+        assert ob._float_value_order({1: f32(0.01), 2: 0.01}, False) is None
+        assert ob._float_value_order({1: f32(0.01), 2: f64(0.01)}, False) is None
+
     def test_nan_integers_and_objects_keep_the_python_sort(self):
         pytest.importorskip("numpy")
         big = 2**60
