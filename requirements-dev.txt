@@ -26,7 +26,7 @@ py-ci-shared[api] @ git+https://github.com/fingoldo/py-ci-shared@8939f86b175a847
 # 3.8.13 loads it and the suite runs green on it, with numpy held below 2.4 (2.4 reaches the same tokenizer path).
 # Marked for Python >=3.10, matching the nlp extra in pyproject.toml: spacy 3.8 pulls thinc>=8.3.12, which needs Python >=3.10,
 # so on the 3.9 legs the resolver has no solution. The 3.8 and 3.9 legs run without the spacy tests.
-spacy==3.8.18 ; python_version >= '3.10'
+spacy==3.8.21 ; python_version >= '3.10'
 # Windows on 3.15 has no MSVC numpy 2.3 wheel: the cap would resolve to numpy's experimental MINGW-W64 build, which segfaults on import
 # (the `Download nltk punkt_tab data` step died with exit 139). That leg takes numpy 2.5 and skips the spaCy model tests (tests/spacy_gate_support.py).
 numpy<2.4 ; python_version >= '3.9' and (python_version < '3.15' or sys_platform != 'win32')
