@@ -26,7 +26,10 @@ import threading
 
 logger = logging.getLogger(__name__)
 
-__all__ = ["block_size_for", "device_props", "fill_grid_1d", "fixed_shared_block_size", "launch_1d", "launch_device_id", "occupancy_block_candidates"]
+__all__ = [
+    "block_size_for", "device_props", "fill_grid_1d", "fixed_shared_block_size", "launch_1d", "launch_device_id", "numba_opt_in_dynamic_shared", "occupancy_block_candidates",
+    "opt_in_dynamic_shared", "shared_bytes_per_block",
+]
 
 # Device-property cache: the properties of ONE device, the one whose id is ``_DEV_PROPS_ID`` (None = the id was not
 # recorded, e.g. a test that sets ``_DEV_PROPS`` directly). A different current device re-queries, so a host with
@@ -162,6 +165,60 @@ def opt_in_dynamic_shared(kernel: object, dyn_smem: int) -> bool:
     except Exception as e:
         logger.warning("raising the dynamic shared memory of a kernel to %d bytes failed: %s", int(dyn_smem), e)
         return False
+
+
+class _NumbaCufunc:
+    """A compiled numba CUDA kernel seen as the attributes :func:`opt_in_dynamic_shared` reads and sets: its static shared memory and its dynamic shared-memory cap.
+
+    numba has no API for ``CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES``; the attribute is set through cupy's driver binding on numba's function handle (both
+    libraries run in the device's primary context)."""
+
+    _MAX_DYNAMIC_SHARED_SIZE_BYTES = 8  # CUfunction_attribute enum value
+
+    def __init__(self, cufunc: object) -> None:
+        self._cufunc = cufunc
+        handle = getattr(cufunc, "handle")
+        self._handle = int(getattr(handle, "value", handle) or 0)
+
+    @property
+    def shared_size_bytes(self) -> int:
+        """Static shared memory of the kernel, as numba reports it."""
+        return int(getattr(getattr(self._cufunc, "attrs", None), "shared", 0) or 0)
+
+    @property
+    def max_dynamic_shared_size_bytes(self) -> int:
+        """The kernel's current dynamic shared-memory cap."""
+        import cupy as cp
+
+        return int(cp.cuda.driver.funcGetAttribute(self._MAX_DYNAMIC_SHARED_SIZE_BYTES, self._handle))
+
+    @max_dynamic_shared_size_bytes.setter
+    def max_dynamic_shared_size_bytes(self, value: int) -> None:
+        import cupy as cp
+
+        cp.cuda.driver.funcSetAttribute(self._handle, self._MAX_DYNAMIC_SHARED_SIZE_BYTES, int(value))
+
+
+def numba_opt_in_dynamic_shared(dispatcher: object, dyn_smem: int) -> bool:
+    """:func:`opt_in_dynamic_shared` for a numba ``@cuda.jit`` kernel: every overload compiled so far may launch with ``dyn_smem`` bytes of dynamic shared memory.
+
+    Give the kernel an explicit signature (or launch it once) first: an overload compiled after this call starts at the 48 KB default again. False when no overload
+    is compiled yet and ``dyn_smem`` needs more than the default, when the device cannot give it, or when the driver refuses (logged)."""
+    props = device_props()
+    if not props:
+        return False
+    overloads = list(getattr(dispatcher, "overloads", {}).values())
+    if not overloads:
+        return int(dyn_smem) <= int(props["shared_per_block"])
+    for kern in overloads:
+        try:
+            func = _NumbaCufunc(kern._codelibrary.get_cufunc())
+        except Exception as e:
+            logger.warning("reading the compiled function of a numba kernel failed: %s", e)
+            return False
+        if not opt_in_dynamic_shared(func, dyn_smem):
+            return False
+    return True
 
 
 def _max_active_blocks_per_sm(block: int, regs_per_thread: int, static_smem: int, dyn_smem: int, props: dict) -> int:
