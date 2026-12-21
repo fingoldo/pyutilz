@@ -95,3 +95,11 @@ def test_device_fill_blocks_follows_the_occupancy(monkeypatch):
     assert hw.device_fill_blocks(_Raw(), 256, dyn_smem=24 * 1024) == 24
     monkeypatch.setattr(hw, "device_props", lambda: {})
     assert hw.device_fill_blocks(_Raw(), 256) == 0
+
+
+def test_device_resident_threads_is_the_thread_capacity(monkeypatch):
+    """SM count times threads an SM holds; 0 without device information."""
+    monkeypatch.setattr(hw, "device_props", lambda: {"sm_count": 6, "max_threads_per_sm": 2048})
+    assert hw.device_resident_threads() == 12288
+    monkeypatch.setattr(hw, "device_props", lambda: {})
+    assert hw.device_resident_threads() == 0

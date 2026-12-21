@@ -27,7 +27,7 @@ import threading
 logger = logging.getLogger(__name__)
 
 __all__ = [
-    "block_size_for", "device_fill_blocks", "device_props", "fill_grid_1d", "fixed_shared_block_size", "launch_1d", "launch_device_id", "numba_opt_in_dynamic_shared", "occupancy_block_candidates",
+    "block_size_for", "device_fill_blocks", "device_props", "device_resident_threads", "fill_grid_1d", "fixed_shared_block_size", "launch_1d", "launch_device_id", "numba_opt_in_dynamic_shared", "occupancy_block_candidates",
     "opt_in_dynamic_shared", "shared_bytes_per_block",
 ]
 
@@ -307,6 +307,15 @@ def fill_grid_1d(n_work: int, block: int, *, regs_per_thread: int = 32, static_s
     mab = _max_active_blocks_per_sm(block, regs_per_thread, static_smem, dyn_smem, props)
     fill = props["sm_count"] * max(mab, 1)
     return int(max(1, cover, fill))
+
+
+def device_resident_threads() -> int:
+    """Threads the CURRENT device holds resident at once: SM count times the threads one SM holds (12288 on a 6-SM Pascal card). The capacity a grid-stride launch
+    sizes its grid against (``waves * device_resident_threads() // block``) in place of a blocks-per-SM constant; 0 without device information."""
+    props = device_props()
+    if not props:
+        return 0
+    return int(props["sm_count"]) * int(props["max_threads_per_sm"])
 
 
 def device_fill_blocks(kernel: object, block: int, *, dyn_smem: int = 0) -> int:
