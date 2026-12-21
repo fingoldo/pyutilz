@@ -75,3 +75,23 @@ def test_a_real_numba_kernel_reports_its_cap():
     func = hw._NumbaCufunc(next(iter(k.overloads.values()))._codelibrary.get_cufunc())
     assert func.max_dynamic_shared_size_bytes > 0
     assert hw.numba_opt_in_dynamic_shared(k, 4096)
+
+
+class _Raw:
+    """A cupy RawKernel stand-in with its compiled resources."""
+
+    num_regs = 32
+    shared_size_bytes = 0
+
+
+def test_device_fill_blocks_follows_the_occupancy(monkeypatch):
+    """6 SMs of 2048 threads and 32 blocks hold 8 blocks of 256 threads each at 32 registers: 48 blocks fill the card; a 24 KB dynamic table halves that."""
+    props = {
+        "sm_count": 6, "max_threads_per_block": 1024, "max_threads_per_sm": 2048, "max_blocks_per_sm": 32, "warp": 32, "shared_per_block": 49152,
+        "shared_per_block_optin": 49152, "regs_per_block": 65536, "regs_per_sm": 65536, "shared_per_sm": 98304, "reserved_shared_per_block": 0, "reg_alloc_unit": 256,
+    }
+    monkeypatch.setattr(hw, "device_props", lambda: props)
+    assert hw.device_fill_blocks(_Raw(), 256) == 48
+    assert hw.device_fill_blocks(_Raw(), 256, dyn_smem=24 * 1024) == 24
+    monkeypatch.setattr(hw, "device_props", lambda: {})
+    assert hw.device_fill_blocks(_Raw(), 256) == 0

@@ -27,7 +27,7 @@ import threading
 logger = logging.getLogger(__name__)
 
 __all__ = [
-    "block_size_for", "device_props", "fill_grid_1d", "fixed_shared_block_size", "launch_1d", "launch_device_id", "numba_opt_in_dynamic_shared", "occupancy_block_candidates",
+    "block_size_for", "device_fill_blocks", "device_props", "fill_grid_1d", "fixed_shared_block_size", "launch_1d", "launch_device_id", "numba_opt_in_dynamic_shared", "occupancy_block_candidates",
     "opt_in_dynamic_shared", "shared_bytes_per_block",
 ]
 
@@ -307,6 +307,17 @@ def fill_grid_1d(n_work: int, block: int, *, regs_per_thread: int = 32, static_s
     mab = _max_active_blocks_per_sm(block, regs_per_thread, static_smem, dyn_smem, props)
     fill = props["sm_count"] * max(mab, 1)
     return int(max(1, cover, fill))
+
+
+def device_fill_blocks(kernel: object, block: int, *, dyn_smem: int = 0) -> int:
+    """Blocks of ``block`` threads that ``kernel`` keeps resident on the whole CURRENT device at once: SM count times the blocks one SM holds by the occupancy
+    formula (the kernel's own registers and static shared memory, plus ``dyn_smem``). What "fill the device" means for a grid-stride or row-chunked launch, in
+    place of a blocks-per-SM constant tuned on one card. 0 without device information (the caller keeps its own sizing and says so)."""
+    props = device_props()
+    if not props or int(block) <= 0:
+        return 0
+    regs, static = _kernel_resources(kernel)
+    return int(props["sm_count"]) * max(1, _max_active_blocks_per_sm(int(block), regs, static, int(dyn_smem), props))
 
 
 def fixed_shared_block_size(
