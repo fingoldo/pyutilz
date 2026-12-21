@@ -34,6 +34,9 @@ __all__ = ["block_size_for", "device_props", "fill_grid_1d", "fixed_shared_block
 _DEV_PROPS: "dict | None" = None
 _DEV_PROPS_ID: "int | None" = None
 _DEV_PROPS_LOCK = threading.Lock()
+# ``_DEV_PROPS_ID`` after a probe that could not even read the device id: the empty result then stands only while no device is readable, and the
+# first readable device re-queries (a probe during a CUDA hiccup, or under a cupy stand-in, must not blank the limits for the rest of the process).
+_NO_DEVICE_ID = -1
 
 
 _DEVICE_ERROR_LOGGED = False
@@ -66,12 +69,22 @@ def device_props() -> dict:
     treat an empty dict as 'no HW info' and fall back to their historical default / KTC sweep."""
     global _DEV_PROPS
     cur = _cupy_device_id()
-    if _DEV_PROPS is not None and (_DEV_PROPS_ID is None or cur is None or _DEV_PROPS_ID == cur):  # fast path, no lock
-        return _DEV_PROPS
+    if _cached_props_serve(cur):  # fast path, no lock
+        return _DEV_PROPS  # type: ignore[return-value]
     with _DEV_PROPS_LOCK:
-        if _DEV_PROPS is not None and (_DEV_PROPS_ID is None or cur is None or _DEV_PROPS_ID == cur):  # re-check under the lock
-            return _DEV_PROPS
+        if _cached_props_serve(cur):  # re-check under the lock
+            return _DEV_PROPS  # type: ignore[return-value]
         return _device_props_uncached()
+
+
+def _cached_props_serve(cur: "int | None") -> bool:
+    """Whether the cached properties answer for current device ``cur``: same device, an unrecorded id, or no readable device now; a cache left by a
+    probe that read no device id gives way to the first readable device."""
+    if _DEV_PROPS is None:
+        return False
+    if _DEV_PROPS_ID == _NO_DEVICE_ID:
+        return cur is None
+    return _DEV_PROPS_ID is None or cur is None or _DEV_PROPS_ID == cur
 
 
 def _device_props_uncached() -> dict:
@@ -116,7 +129,7 @@ def _device_props_uncached() -> dict:
         logger.warning("device-property probe failed: %s", e)
         props = {}
     _DEV_PROPS = props
-    _DEV_PROPS_ID = dev_id
+    _DEV_PROPS_ID = _NO_DEVICE_ID if dev_id is None else dev_id
     return props
 
 
