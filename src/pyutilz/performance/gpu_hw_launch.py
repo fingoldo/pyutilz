@@ -85,18 +85,21 @@ def _device_props_uncached() -> dict:
         dev = cp.cuda.Device()
         dev_id = int(dev.id)
         a = dev.attributes
+        # every limit comes from the driver: a missing attribute raises into the handler below, which reports "no HW info" rather than another card's numbers
         props = {
-            "sm_count": int(a.get("MultiProcessorCount", 0)) or 0,
-            "max_threads_per_block": int(a.get("MaxThreadsPerBlock", 1024)) or 1024,
-            "max_threads_per_sm": int(a.get("MaxThreadsPerMultiProcessor", 2048)) or 2048,
-            "max_blocks_per_sm": int(a.get("MaxBlocksPerMultiprocessor", 16)) or 16,
-            "warp": int(a.get("WarpSize", 32)) or 32,
-            "shared_per_block": int(a.get("MaxSharedMemoryPerBlock", 48 * 1024)) or 48 * 1024,
-            "regs_per_block": int(a.get("MaxRegistersPerBlock", 65536)) or 65536,
+            "sm_count": int(a["MultiProcessorCount"]),
+            "max_threads_per_block": int(a["MaxThreadsPerBlock"]),
+            "max_threads_per_sm": int(a["MaxThreadsPerMultiProcessor"]),
+            "max_blocks_per_sm": int(a["MaxBlocksPerMultiprocessor"]),
+            "warp": int(a["WarpSize"]),
+            # static shared memory of a block is capped here (48 KB on every card so far); dynamic shared memory may go up to the opt-in limit
+            "shared_per_block": int(a["MaxSharedMemoryPerBlock"]),  # hw-ok: the static cap, read from the driver; the opt-in limit is read next
+            "shared_per_block_optin": max(int(a.get("MaxSharedMemoryPerBlockOptin", 0)), int(a["MaxSharedMemoryPerBlock"])),  # hw-ok: the larger of the two driver limits
+            "regs_per_block": int(a["MaxRegistersPerBlock"]),
             # shared memory the driver reserves per block on top of the kernel's own (1 KB from cc 8.x on, 0 on Pascal) and the L2 size
             "reserved_shared_per_block": int(a.get("ReservedSharedMemoryPerBlock", 0)) or 0,
             "l2_bytes": int(a.get("L2CacheSize", 0)) or 0,
-            # registers are handed out per warp in units of 256 on every architecture from Kepler to Hopper
+            # registers are handed out per warp in units of 256 on every architecture from Kepler to Hopper (no driver attribute reports it)
             "reg_alloc_unit": 256,
         }
         # Per-SM register / shared budgets (occupancy is limited per-SM, not per-block). getDeviceProperties
@@ -117,6 +120,37 @@ def _device_props_uncached() -> dict:
     return props
 
 
+def shared_bytes_per_block(static_smem: int = 0) -> int:
+    """Dynamic shared memory one block of a kernel with ``static_smem`` static bytes may ask for on the CURRENT device: the opt-in limit less the static part.
+
+    0 without device information, so a caller sizes nothing from a guess. A request above the non-opt-in limit needs :func:`opt_in_dynamic_shared` on the kernel before the launch.
+    """
+    props = device_props()
+    if not props:
+        return 0
+    return max(0, int(props.get("shared_per_block_optin", props["shared_per_block"])) - int(static_smem))
+
+
+def opt_in_dynamic_shared(kernel: object, dyn_smem: int) -> bool:
+    """Let ``kernel`` (a cupy ``RawKernel`` / module function) launch with ``dyn_smem`` bytes of dynamic shared memory: above the non-opt-in limit the kernel's
+    ``max_dynamic_shared_size_bytes`` must be raised first (sm_70 and newer). True when the launch may ask for ``dyn_smem``; False when the device cannot give it."""
+    props = device_props()
+    if not props:
+        return False
+    need = int(dyn_smem) + _kernel_static_shared(kernel)
+    if need <= props["shared_per_block"]:
+        return True
+    if need > props.get("shared_per_block_optin", props["shared_per_block"]):
+        return False
+    try:
+        if int(getattr(kernel, "max_dynamic_shared_size_bytes", 0)) < int(dyn_smem):
+            kernel.max_dynamic_shared_size_bytes = int(dyn_smem)
+        return True
+    except Exception as e:
+        logger.warning("raising the dynamic shared memory of a kernel to %d bytes failed: %s", int(dyn_smem), e)
+        return False
+
+
 def _max_active_blocks_per_sm(block: int, regs_per_thread: int, static_smem: int, dyn_smem: int, props: dict) -> int:
     """Analytic max active blocks/SM for a candidate ``block`` given the kernel's per-thread register use and
     its static+dynamic shared bytes - min over the warp-, register-, shared-, and block-count SM limits
@@ -126,7 +160,9 @@ def _max_active_blocks_per_sm(block: int, regs_per_thread: int, static_smem: int
     if block <= 0 or block > props["max_threads_per_block"]:
         return 0
     smem_per_block = static_smem + dyn_smem
-    if smem_per_block > props["shared_per_block"]:
+    # static shared memory is capped at the non-opt-in limit; static plus dynamic at the opt-in one (the launch must then raise the kernel's
+    # max_dynamic_shared_size_bytes, see :func:`opt_in_dynamic_shared`)
+    if static_smem > props["shared_per_block"] or smem_per_block > props.get("shared_per_block_optin", props["shared_per_block"]):
         return 0
     # warp / thread limit
     warps_per_block = (block + warp - 1) // warp
