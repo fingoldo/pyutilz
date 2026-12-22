@@ -242,10 +242,13 @@ class _ThinkingCapture:
     def __init__(self) -> None:
         self._blocks: list[str] = []
         self._deltas: list[str] = []
+        #: The model id of the last ``assistant`` event: the one that wrote the answer, also after the CLI's own fallback.
+        self.model: str | None = None
 
     def observe(self, event: dict) -> None:
         """Take what this event carries: an ``assistant`` event its thinking blocks, any other its thinking delta."""
         if event.get("type") == "assistant":
+            self.model = (event.get("message") or {}).get("model") or self.model
             block = thinking_text_of(event)
             if block:
                 self._blocks.append(block)
@@ -335,6 +338,7 @@ def _consume_cli_stream(
         # of this four-tuple keeps working; `_CliResultMessage` exposes it to the provider.
         result_event["thinking_blocks"] = thinking_blocks
         result_event["thinking_text"] = capture.text()
+        result_event["served_model"] = capture.model
     return result_text, error_text, False, result_event
 
 
@@ -368,7 +372,7 @@ class _CliResultMessage:
     ``generate()`` reading the same four fields out of a dict.
     """
 
-    __slots__ = ("duration_ms", "num_turns", "session_id", "thinking_text", "total_cost_usd", "usage")
+    __slots__ = ("duration_ms", "num_turns", "served_model", "session_id", "thinking_text", "total_cost_usd", "usage")
 
     def __init__(self, event: dict) -> None:
         raw = event.get("usage") or {}
@@ -383,6 +387,7 @@ class _CliResultMessage:
         self.session_id = event.get("session_id")
         self.num_turns = event.get("num_turns")
         self.duration_ms = event.get("duration_ms")
+        self.served_model = event.get("served_model")
         text = event.get("thinking_text")
         self.thinking_text: str | None = text if isinstance(text, str) and text else None
 
@@ -468,11 +473,6 @@ def cli_argv(claude_path: str, model: str, effort: str | None, thinking_display:
     ]
 
 
-#: A Windows command line holds at most 32767 characters in all (CreateProcess). The SDK transport puts the system prompt in argv, so a command longer than this many
-#: characters moves it to a file; the margin covers the model, tool and effort flags the SDK adds after the prompt.
-WINDOWS_ARGV_BUDGET = 24_000
-
-
 def cached_system_prompt_file(system: str) -> str:
     """Path of a file holding ``system`` exactly, named by its SHA-256 and written once.
 
@@ -501,14 +501,16 @@ def cached_system_prompt_file(system: str) -> str:
 
 
 def system_prompt_argv_to_file(cmd: list[str]) -> list[str]:
-    """``cmd`` with ``--system-prompt <text>`` replaced by ``--system-prompt-file <path>`` when the command is longer than ``WINDOWS_ARGV_BUDGET`` characters.
+    """``cmd`` with ``--system-prompt <text>`` replaced by ``--system-prompt-file <path>``, whatever the length of the text and the platform.
 
-    A command within the budget, one without the flag, and one whose flag has no value after it come back unchanged.
+    An npm install on Windows is started through ``claude.cmd``: cmd.exe ends the command at the first newline of the text, so every later flag (the model, the
+    disabled tools, the MCP restriction) is lost, and it runs what follows an ``&`` or ``|`` as a command. One argument is also limited in length: 8191
+    characters in cmd.exe, 32767 in CreateProcess, 128 KiB on Linux. A command without the flag, or with no text after it, comes back unchanged.
     """
-    if "--system-prompt" not in cmd or sum(len(arg) + 1 for arg in cmd) <= WINDOWS_ARGV_BUDGET:
+    if "--system-prompt" not in cmd:
         return cmd
     index = cmd.index("--system-prompt")
-    if index + 1 >= len(cmd):
+    if index + 1 >= len(cmd) or not cmd[index + 1]:
         return cmd
     return [*cmd[:index], "--system-prompt-file", cached_system_prompt_file(cmd[index + 1]), *cmd[index + 2 :]]
 

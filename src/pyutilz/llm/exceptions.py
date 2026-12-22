@@ -90,6 +90,14 @@ class LLMUnparseableResponseError(LLMProviderError):
         self.body_excerpt = body_excerpt
 
 
+class ClaudeCodeModelMismatchError(LLMProviderError, RuntimeError):
+    """Raised when a Claude Code session answers with another model than the one requested.
+
+    Two known causes: the ``--model`` flag never reached the CLI, and the CLI's own fallback after a safety refusal. In both the text is another model's
+    answer, so it is not returned under the requested model's name. A ``RuntimeError`` for the same reason as :class:`ClaudeCodeToolUseError`: not retried.
+    """
+
+
 class ClaudeCodeToolUseError(LLMProviderError, RuntimeError):
     """Raised when a Claude Code session emits a tool-use block despite tools being disabled.
 

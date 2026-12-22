@@ -29,6 +29,7 @@ _REEXPORTS = {
 
 from pyutilz.llm.exceptions import (
     LLMProviderError,
+    ClaudeCodeModelMismatchError,
     ClaudeCodeToolUseError,
     JSONParsingError,
     LLMRefusalError,
@@ -106,6 +107,7 @@ __all__ = [
     "ClaudeCodeProvider",
     "get_llm_provider",
     "LLMProviderError",
+    "ClaudeCodeModelMismatchError",
     "ClaudeCodeToolUseError",
     "JSONParsingError",
     "LLMRefusalError",

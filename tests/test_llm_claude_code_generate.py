@@ -389,7 +389,7 @@ class TestTheReasoningSummaryReachesThePublicApi:
 
     def test_the_flag_is_sent_by_default_and_the_summary_is_served(self):
         transcript = _THINKING_FIXTURE.read_text(encoding="utf-8")
-        p = _provider()
+        p = ClaudeCodeProvider(model="claude-sonnet-5-5")  # the model that wrote the recorded transcript
 
         answer, argvs, reasoning = _drive(p, [_ScriptedProc(0, transcript, "")])
 
@@ -399,7 +399,7 @@ class TestTheReasoningSummaryReachesThePublicApi:
 
     def test_none_sends_no_flag_and_serves_no_reasoning(self):
         transcript = _withheld_transcript()
-        p = ClaudeCodeProvider(thinking_display=None)
+        p = ClaudeCodeProvider(model="claude-sonnet-5-5", thinking_display=None)
 
         _answer, argvs, reasoning = _drive(p, [_ScriptedProc(0, transcript, "")])
 
@@ -411,7 +411,7 @@ class TestTheReasoningSummaryReachesThePublicApi:
             ClaudeCodeProvider(thinking_display="full")
 
     def test_a_cli_that_rejects_the_flag_is_asked_again_without_it_and_remembered(self):
-        p = _provider()
+        p = ClaudeCodeProvider(model="claude-sonnet-5-5")  # the model that wrote the recorded transcript
         rejected = _ScriptedProc(1, "", "error: unknown option '--thinking-display'\n")
 
         answer, argvs, reasoning = _drive(p, [rejected, _ScriptedProc(0, _withheld_transcript(), "")])

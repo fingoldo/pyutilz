@@ -11,7 +11,6 @@ import asyncio
 import logging
 import os
 import shutil
-import sys
 import subprocess  # nosec B404 - only used to spawn the trusted `claude` CLI (resolved via shutil.which / fixed install paths, never a user-supplied path), always with shell=False
 import tempfile
 import random
@@ -38,7 +37,7 @@ logger = logging.getLogger(__name__)
 # Carved out 2026-09-07 (see claude_code_cli's docstring); re-exported here so existing importers
 # of these names keep working.
 from pyutilz.llm.claude_code_cli import usage_thinking_tokens
-from pyutilz.llm._claude_code_guards import _assert_argv_shell_safe, _check_attempt_budget, _strip_json_fence
+from pyutilz.llm._claude_code_guards import _assert_argv_shell_safe, _assert_batch_launcher_safe, _assert_model_served, _check_attempt_budget, _strip_json_fence
 from pyutilz.llm.claude_code_cli import (  # re-export, placed after the logger it shares
     DEFAULT_THINKING_DISPLAY,
     MAX_TIMEOUT_RETRIES,
@@ -114,8 +113,8 @@ try:
                     cmd = [*cmd[:idx], "--print", "-"]
                 except ValueError:
                     pass
-            if sys.platform == "win32":
-                cmd = system_prompt_argv_to_file(cmd)
+            cmd = system_prompt_argv_to_file(cmd)
+            _assert_batch_launcher_safe(cmd)
             return cmd
         _sc.SubprocessCLITransport._build_command = _patched_build  # type: ignore[method-assign]
 
@@ -618,11 +617,11 @@ class ClaudeCodeProvider(_reasoning.ReasoningCaptureMixin, LLMProvider):
                         raise RuntimeError(f"Claude Code reported an error: {msg.result or msg.subtype}")
                     if isinstance(msg.result, str) and msg.result:
                         result_text = msg.result
-                    # Capture the real usage / cost / session metadata
-                    # from the SDK rather than inferring with tiktoken
+                    # Capture the real usage / cost / session metadata from the SDK rather than inferring with tiktoken
                     # against a wrong tokenizer.
                     self._last_result_message = msg
                 elif msg_type == "AssistantMessage":
+                    _assert_model_served(self.model, getattr(msg, "model", None))
                     text = self._assistant_message_text(msg)
                     if text is not None:
                         if result_text is None:
@@ -639,7 +638,7 @@ class ClaudeCodeProvider(_reasoning.ReasoningCaptureMixin, LLMProvider):
         # away the prompt cache: the system prompt is the prefix that gets cached, and two
         # identical CLI invocations measured 14813 cache-creation tokens then 14813
         # cache-read, $0.14824 then $0.00752. The threshold reads like a workaround for the
-        # 32767-character command-line limit (WinError 206); the SDK puts the system prompt in argv too, so ``_patched_build`` moves a long one to a file on Windows.
+        # 32767-character command-line limit (WinError 206); the SDK puts the system prompt in argv too, so ``_patched_build`` moves it to a file.
 
         opts = ClaudeCodeOptions(
             model=self.model,
@@ -802,6 +801,7 @@ class ClaudeCodeProvider(_reasoning.ReasoningCaptureMixin, LLMProvider):
                     # The reasoning summary the CLI put in its thinking blocks (empty unless ``--thinking-display`` was sent), served as
                     # ``last_reasoning_text`` like every other provider's reasoning.
                     self._reasoning_fragments = _reasoning.collect([], self._last_result_message.thinking_text)
+                    _assert_model_served(self.model, self._last_result_message.served_model)
             except RuntimeError as exc:
                 # An older CLI that does not know ``--thinking-display`` exits with "unknown option" and no result event, which ``run_cli`` reports
                 # as "produced no result. stderr: ..."; that, and only that, is repeated without the flag.
