@@ -2,18 +2,38 @@
 
 __all__ = [
     "block_size_for",
+    "device_fill_blocks",
     "device_props",
+    "device_resident_threads",
     "fill_grid_1d",
     "fixed_shared_block_size",
     "gpu_hw_launch",
     "kernel_tuning",
     "launch_1d",
     "launch_device_id",
+    "numba_launchable_with_shared",
+    "numba_opt_in_dynamic_shared",
     "occupancy_block_candidates",
+    "opt_in_dynamic_shared",
+    "shared_bytes_per_block",
 ]
 
 _GPU_HW_LAUNCH_NAMES = frozenset(
-    {"block_size_for", "device_props", "fill_grid_1d", "fixed_shared_block_size", "launch_1d", "launch_device_id", "occupancy_block_candidates"}
+    {
+        "block_size_for",
+        "device_fill_blocks",
+        "device_props",
+        "device_resident_threads",
+        "fill_grid_1d",
+        "fixed_shared_block_size",
+        "launch_1d",
+        "launch_device_id",
+        "numba_launchable_with_shared",
+        "numba_opt_in_dynamic_shared",
+        "occupancy_block_candidates",
+        "opt_in_dynamic_shared",
+        "shared_bytes_per_block",
+    }
 )
 
 
