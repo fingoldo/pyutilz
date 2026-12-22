@@ -268,10 +268,9 @@ def test_disk_cache_picklable(tmp_path: Path):
 
 def test_disk_cache_key_path_traversal_rejected(tmp_path: Path):
     cache = DiskCache(tmp_path)
-    # A traversing key is now rejected by the separator guard before the resolve() check -- both
-    # are the same contract ("a key is a content digest, not a path"), so either message is correct.
-    with pytest.raises(ValueError, match=r"resolves outside cache_dir|path separator"):
+    with pytest.raises(ValueError, match="path separator"):
         cache._key_path("../evil")
+    assert cache._key_path("..").parent == tmp_path  # no separator, so it is a key like any other
 
 
 class TestGoldenDigests:
@@ -398,17 +397,17 @@ class TestExactMessagesAndPutFailures:
 
         cache = DiskCache(tmp_path)
 
-        def _no_sidecar(path):
+        def _no_sidecar(path, digest):
             raise OSError("disk full")
 
-        monkeypatch.setattr(dc, "write_sidecar", _no_sidecar)
+        monkeypatch.setattr(dc, "_write_sidecar_digest", _no_sidecar)
         with caplog.at_level(logging.WARNING, logger="pyutilz.core.disk_cache"):
             assert cache.put("k1", np.arange(3)) is False
         assert cache.put_failures == 1
         assert [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING] == [
             f"DiskCache: sidecar write failed for {tmp_path / 'k1.pkl'}: disk full"
         ]
-        assert list(tmp_path.glob("tmp_*")) == []
+        assert list(tmp_path.iterdir()) == [], "a payload without a sidecar would never be loaded and never be evicted"
 
     def test_a_successful_put_returns_true_and_counts_no_failure(self, tmp_path):
         cache = DiskCache(tmp_path)
@@ -675,27 +674,35 @@ def test_a_strided_array_larger_than_a_leaf_hashes_like_its_contiguous_copy():
     assert hash_array_summary(strided) == hash_array_summary(np.ascontiguousarray(strided))
 
 
-def test_eviction_does_nothing_when_the_total_equals_the_cap(tmp_path):
-    cache = DiskCache(tmp_path, max_size_bytes=300)
-    for name in ("a", "b", "c"):
-        (tmp_path / f"{name}.pkl").write_bytes(b"x" * 100)
-    cache._evict_if_needed()
-    assert {p.name for p in tmp_path.iterdir()} == {"a.pkl", "b.pkl", "c.pkl"}
-    assert cache.evictions == 0
-
-
 def _three_entries(tmp_path):
+    """Three entries of 100 bytes, "a" the oldest."""
     for i, name in enumerate(("a", "b", "c")):
         path = tmp_path / f"{name}.pkl"
-        path.write_bytes(b"x" * 100)
+        path.write_bytes(b"x" * 60)
+        (tmp_path / f"{name}.pkl.sha256").write_bytes(b"s" * 40)
         os.utime(path, (1000 + i, 1000 + i))
+
+
+def _entries_left(tmp_path):
+    names = {p.name for p in tmp_path.iterdir()}
+    payloads = {name for name in names if name.endswith(".pkl")}
+    assert names == payloads | {f"{name}.sha256" for name in payloads}
+    return payloads
+
+
+def test_eviction_does_nothing_when_the_total_equals_the_cap(tmp_path):
+    cache = DiskCache(tmp_path, max_size_bytes=300)
+    _three_entries(tmp_path)
+    cache._evict_if_needed()
+    assert _entries_left(tmp_path) == {"a.pkl", "b.pkl", "c.pkl"}
+    assert cache.evictions == 0
 
 
 def test_eviction_removes_the_oldest_until_at_or_under_the_cap(tmp_path):
     cache = DiskCache(tmp_path, max_size_bytes=199)
     _three_entries(tmp_path)
     cache._evict_if_needed()
-    assert {p.name for p in tmp_path.iterdir()} == {"c.pkl"}
+    assert _entries_left(tmp_path) == {"c.pkl"}
     assert cache.evictions == 2
 
 
@@ -711,7 +718,7 @@ def test_an_entry_that_cannot_be_removed_is_skipped_and_the_next_one_goes(tmp_pa
 
     monkeypatch.setattr(Path, "unlink", unlink)
     cache._evict_if_needed()
-    assert {p.name for p in tmp_path.iterdir()} == {"a.pkl"}
+    assert _entries_left(tmp_path) == {"a.pkl"}
 
 
 def test_a_put_leaves_the_final_pickle_and_no_temporary_file(tmp_path):
@@ -729,11 +736,12 @@ def test_total_size_of_an_empty_cache_is_zero(tmp_path):
     assert DiskCache(tmp_path).total_size() == 0
 
 
-def test_total_size_counts_files_but_not_directories_or_in_flight_temporaries(tmp_path):
+def test_total_size_counts_entries_but_not_directories_or_in_flight_temporaries(tmp_path):
     (tmp_path / "a.pkl").write_bytes(b"x" * 10)
+    (tmp_path / "a.pkl.sha256").write_bytes(b"s" * 3)
     (tmp_path / "tmp_inflight.pkl").write_bytes(b"x" * 1000)
     (tmp_path / "sub").mkdir()
-    assert DiskCache(tmp_path).total_size() == 10
+    assert DiskCache(tmp_path).total_size() == 13
 
 
 def test_eviction_counts_every_sidecar_not_only_the_last_one(tmp_path):
@@ -842,7 +850,7 @@ def test_keys_with_a_separator_at_any_position_are_refused(tmp_path, key):
 
 
 def test_an_ordinary_key_is_accepted(tmp_path):
-    assert DiskCache(tmp_path)._key_path("ok_key") == (tmp_path / "ok_key.pkl").resolve()
+    assert DiskCache(tmp_path)._key_path("ok_key") == tmp_path / "ok_key.pkl"
 
 
 def test_every_miss_is_counted(tmp_path):
@@ -853,10 +861,10 @@ def test_every_miss_is_counted(tmp_path):
 
 
 def test_every_failed_sidecar_write_is_counted_and_reported_as_not_stored(tmp_path, monkeypatch):
-    def boom(path):
+    def boom(path, digest):
         raise OSError("disk full")
 
-    monkeypatch.setattr(dc, "write_sidecar", boom)
+    monkeypatch.setattr(dc, "_write_sidecar_digest", boom)
     cache = DiskCache(tmp_path)
     assert cache.put("k1", 1) is False
     assert cache.put("k2", 2) is False

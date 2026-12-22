@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Behaviour change
 
+- `hash_object` raises `TypeError` for what has no content to hash (a function, a lock, an open file, a polars `LazyFrame`) instead of hashing its `repr`.
 - `pyutilz.dev.meta_test_utils` is gone and so are its 13 lazy re-exports on `pyutilz.dev` (`assert_fields_roundtrip`, `capture_module_surface`, `clear_repo_scan_caches`, `consumer_corpus`, `count_user_deferred_entries`, `enumerate_test_files`, `findings_ratchet`, `optional_scalar_fields`, `public_top_level_symbols`, `safe_import`, `snake_case_variants_of`, `strip_lineno`, `unbacked_audit_dispositions`). The module moved to `py_ci_shared.meta_test_utils` (py-ci-shared owns the gates and meta-test tooling); import it from there. No shim is left. py-ci-shared stays a development-time dependency found through `PY_CI_SHARED_DIR`, not a declared one. `dev._pruned_walk` stays because `persistence_sweep` needs a pruned walk at import time without py-ci-shared.
 
 ### Added
@@ -66,6 +67,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `hash_object`, `hash_array_summary` and `compose_key` read all of a table and of nested, masked and structured arrays; `DiskCache` could return a result computed for other data.
+- `DiskCache` no longer evicts or clears files it did not write; keys that differ only in case no longer share a file on Windows.
+- `DiskCache.get` returns a miss, not an exception, for an entry whose class can no longer be imported.
 - `read_stats_from_multiple_files(delete_after=True)` no longer deletes its own joint file when that lies in the source folder; repeated calls accumulate.
 - `read_stats_from_multiple_files` reads files in name order, reads none for `max_files=0`, and ignores the folder's own name when matching `exclude`.
 - `load_df` and `read_stats_from_multiple_files` refuse a pickle that does not match the `.sha256` file beside it.

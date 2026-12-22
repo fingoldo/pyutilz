@@ -78,7 +78,8 @@ _EXPECTED_DIGESTS = {
     "timedelta64": "daa4c8efebb8e7a2a67779eb9094fae6",  # pragma: allowlist secret
     "unicode": "77468a6ac746ab30d1dbb52c146fa614",  # pragma: allowlist secret
     "bytes": "48d5c0c3def78c2ee7d640770f17b12b",  # pragma: allowlist secret
-    "structured": "3820e737dd85baa3af8c0ca274968879",  # pragma: allowlist secret
+    # Captured again when the names of the fields became part of the digest: entries under the old one may belong to an array with other fields.
+    "structured": "1ff0ef4150d49a41d62533d2133a116d",  # pragma: allowlist secret
     "object": "37d7f152d662487e6d89b9db9b27b31c",  # pragma: allowlist secret
     "scalar_0d": "9e79357aee80ab97d4efd8194ac23949",  # pragma: allowlist secret
     "scalar_0d_dt": "5e9c201747bb2722d9a3e75eb726414e",  # pragma: allowlist secret
