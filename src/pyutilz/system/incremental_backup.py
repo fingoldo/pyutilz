@@ -2,11 +2,13 @@
 
 The pieces a project wires into its own CLI:
 
-- `BackupTarget` names a directory and, optionally, which of its files count; `find_changes` hashes every file (SQLite files through the
-  online backup API, so a live database is read consistently) and returns those whose sha256 differs from the manifest.
+- `BackupTarget` names a directory and, optionally, which of its files count; `find_changes` hashes every file (SQLite databases, recognised by
+  content, through the online backup API, so a live one is read consistently) and returns those whose sha256 differs from the manifest. The
+  `-wal`, `-shm` and `-journal` files of a database are not stored: the copy already holds what they say, and SQLite would replay a restored old
+  one into newer data.
 - `copy_to_folder` packs the changes into tar.gz archives built locally and copies each into `<dest>/archives/` in one write; a network
   share costs about half a second per file operation, so one object per file took a day for 57k small files and an archive takes minutes.
-  `restore_from_folder` unpacks the latest copy of every file and refuses any whose bytes differ from the manifest.
+  `restore_from_folder` unpacks the latest copy of every file; one whose bytes differ from the manifest is never written under its own name.
 - `upload_to_s3` uploads each change as a new object under a key carrying the date and hash (Glacier Deep Archive by default).
 - `snapshot_tree` copies a directory into a new timestamped folder.
 - `task_script` / `daily_task_command` register a daily Windows task through a batch file (`schtasks /TR` takes at most 261 characters).
@@ -22,6 +24,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import shutil
 import sqlite3
 import sys
@@ -29,18 +32,28 @@ import tarfile
 import tempfile
 import time
 import uuid
+import zlib
+from contextlib import closing, suppress
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from pathlib import Path
-from typing import Any, BinaryIO, Callable, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Tuple
+from pathlib import Path, PurePosixPath, PureWindowsPath
+from typing import IO, Any, Callable, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Tuple, Union
+from urllib.parse import quote
 
 logger = logging.getLogger(__name__)
 
-SQLITE_SUFFIXES = (".sqlite3", ".sqlite", ".db")
+SQLITE_HEADER = b"SQLite format 3\x00"
+SQLITE_SIDECARS = ("-wal", "-shm", "-journal")
+SQLITE_SUFFIXES = (".sqlite3", ".sqlite", ".db")  # what was copied through the online backup API before manifest entries recorded it as `snapshot`
+LOCK_WAIT_SECONDS = 5.0  # how long a database may stay locked by another process before this run skips it
+_SQLITE_BUSY_CODES = (5, 6)  # SQLITE_BUSY and SQLITE_LOCKED; the sqlite3 module names them only from Python 3.11
+_ByteSource = Union[IO[bytes], gzip.GzipFile]
+_DAMAGED = (FileNotFoundError, EOFError, tarfile.TarError, zlib.error, gzip.BadGzipFile)  # what a missing or damaged stored object raises
 FOLDER_MANIFEST = "_manifest.json"
 FOLDER_ARCHIVE_DIR = "archives"
 FOLDER_LEGACY_MANIFEST = "_manifest_one_file_objects.json"  # records of one-file gzip objects written before archives; the objects stay
 ARCHIVE_BYTES = 256 * 1024 * 1024  # raw bytes per archive
+_CHUNK_BYTES = 1 << 16  # read size; allocating a 1 MiB buffer took five times as long as everything else about hashing a small file
 REPLACE_ATTEMPTS = 8  # a network share can hold a just-written file locked for a moment; the rename is retried with doubling waits
 DEEP_ARCHIVE = "DEEP_ARCHIVE"
 
@@ -65,12 +78,15 @@ class BackupTarget:
 
 @dataclass(frozen=True)
 class Candidate:
-    """One file that is new or changed since the manifest: `rel` is its manifest key, `source` what is read, `size` its bytes."""
+    """One file that is new or changed since the manifest: `rel` is its manifest key, `source` what is read, `size` its bytes.
+
+    `snapshot` is True for a database: `source` is then a private consistent copy, not the live file."""
 
     rel: str
     source: Path
     sha256: str
     size: int
+    snapshot: bool = False
 
 
 def require_env(names: Sequence[str]) -> None:
@@ -84,9 +100,30 @@ def file_sha256(path: Path) -> str:
     """Hex sha256 of the file's bytes."""
     digest = hashlib.sha256()
     with path.open("rb") as handle:
-        while chunk := handle.read(1 << 20):
+        while chunk := handle.read(_CHUNK_BYTES):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def _is_listable(folder: Path) -> bool:
+    """False for a folder whose files a walk silently leaves out: a symbolic link (not followed) or one this process may not list."""
+    try:
+        with os.scandir(folder):
+            return not folder.is_symlink()
+    except OSError:
+        return False
+
+
+def _files_under(root: Path) -> Iterator[Path]:
+    """Every regular file under `root`, sorted; the folders whose files are left out are logged once, after the walk."""
+    left_out: List[str] = []
+    for path in sorted(root.rglob("*")):  # walk-ok: a data directory, every file of which must be kept
+        if path.is_file():
+            yield path
+        elif path.is_dir() and not _is_listable(path):
+            left_out.append(str(path))
+    if left_out:
+        logger.warning("%d folder(s) are NOT in this backup, they are links or cannot be listed, e.g. %s", len(left_out), "; ".join(left_out[:3]))
 
 
 def target_files(target: BackupTarget) -> Iterator[Tuple[str, Path]]:
@@ -97,20 +134,124 @@ def target_files(target: BackupTarget) -> Iterator[Tuple[str, Path]]:
         return
     if not target.path.exists():
         return
-    for path in sorted(target.path.rglob("*")):  # walk-ok: a backup target is a data directory, every file of which must be kept
-        if path.is_file():
-            yield f"{target.label}/{path.relative_to(target.path).as_posix()}", path
+    for path in _files_under(target.path):
+        yield f"{target.label}/{path.relative_to(target.path).as_posix()}", path
+
+
+def _listed(targets: Sequence[BackupTarget], manifest: Mapping[str, Mapping[str, Any]]) -> List[Tuple[str, Path]]:
+    """`(manifest key, path)` of every file of every target, listed before anything is read.
+
+    Labels or files that would share a key are refused, because only one of them could be restored, and so is a label that leads out of the restore folder.
+    A target without files is logged, as an error when the manifest shows that it had some: a drive that is not mounted looks like that."""
+    labels = [os.path.normcase(_inside(Path(), target.label)) for target in targets]
+    twice = sorted({label for label in labels if labels.count(label) > 1})
+    if twice:
+        raise ValueError(f"backup targets share a label: {', '.join(twice)}; the files of one would replace those of the other")
+    paths: Dict[str, Path] = {}
+    for target in targets:
+        count = 0
+        for rel, path in target_files(target):
+            count += 1
+            if paths.setdefault(rel, path) != path:
+                raise ValueError(f"{paths[rel]} and {path} would both be stored as {rel}; give their targets labels that do not contain each other")
+        if not count:
+            stored = sum(key.startswith(f"{target.label}/") for key in manifest)
+            level = logging.ERROR if stored else logging.WARNING
+            logger.log(level, "backup target %s has no files at %s; the manifest holds %d file(s) of it", target.label, target.path, stored)
+    return list(paths.items())
+
+
+def _read_only_uri(absolute: str) -> str:
+    """The SQLite URI that opens the absolute posix-style path read-only; `#`, `?` and `%` are quoted, or SQLite would open, and create, a file of another name.
+
+    `C:/x` needs a slash in front, and `//host/share/x` keeps both of its own, because a URI authority other than `localhost` is refused."""
+    root = "" if absolute.startswith("/") else "/"
+    return f"file://{root}{quote(os.fsencode(absolute), safe='/:')}?mode=ro"
+
+
+def _open_read_only(path: Path, timeout: float) -> sqlite3.Connection:
+    """A read-only connection to `path`."""
+    return sqlite3.connect(_read_only_uri(Path(os.path.abspath(path)).as_posix()), uri=True, timeout=timeout)
+
+
+def _is_sqlite(path: Path) -> bool:
+    """True for a SQLite database, judged by content: `.db` is also used by other formats, and SQLite files carry any suffix.
+
+    A file with the SQLite header that SQLite refuses (truncated, damaged) is not one: it can only be copied byte for byte."""
+    with path.open("rb") as handle:
+        if handle.read(len(SQLITE_HEADER)) != SQLITE_HEADER:
+            return False
+    try:
+        with closing(_open_read_only(path, timeout=0)) as con:
+            con.execute("PRAGMA schema_version").fetchone()
+    except sqlite3.OperationalError:
+        return True  # locked right now, or it needs recovery first
+    except sqlite3.DatabaseError as exc:
+        logger.warning("%s has a SQLite header but SQLite refuses it (%s); it is copied byte for byte", path, exc)
+        return False
+    return True
+
+
+def _database_of(name: str) -> Optional[str]:
+    """The database that a `-wal`, `-shm` or `-journal` file name belongs to; None for any other name."""
+    return next((name[: -len(suffix)] for suffix in SQLITE_SIDECARS if name.endswith(suffix)), None)
+
+
+def _is_sidecar(path: Path) -> bool:
+    """True for a log or index file that SQLite keeps beside a database which is there."""
+    database = _database_of(str(path))
+    return database is not None and Path(database).is_file() and _is_sqlite(Path(database))
+
+
+def _online_backup(source: sqlite3.Connection, out: Path) -> None:
+    """Copy the database behind `source` to `out` and close both. `Connection.backup` alone retries a locked database for ever; here it gives up."""
+    started = time.monotonic()
+
+    def stop_when_locked(status: int, _remaining: int, _total: int) -> None:
+        """Called after every attempt to copy; raising ends the backup."""
+        if status in _SQLITE_BUSY_CODES and time.monotonic() - started >= LOCK_WAIT_SECONDS:
+            raise sqlite3.OperationalError("database is locked")
+
+    with closing(source), closing(sqlite3.connect(str(out))) as copy:
+        source.backup(copy, progress=stop_when_locked)
+
+
+def _recovered_backup(path: Path, out: Path) -> None:
+    """Copy a database that a read-only connection cannot open: a crashed writer left a journal that must be applied first, or its folder is read-only.
+
+    SQLite needs write access for that, so it works on a private byte copy of the database and its logs, refused when one of them changed or went meanwhile."""
+
+    def state() -> List[Tuple[str, int, int]]:
+        """Suffix, size and modification time of the database file and of each log beside it."""
+        parts = [(suffix, Path(f"{path}{suffix}")) for suffix in ("", "-wal", "-journal")]
+        return [(suffix, part.stat().st_size, part.stat().st_mtime_ns) for suffix, part in parts if part.is_file()]
+
+    before = state()
+    with tempfile.TemporaryDirectory() as tmp:
+        twin = Path(tmp) / "database"
+        with suppress(FileNotFoundError):  # one that went shows in the comparison
+            for suffix, _size, _mtime in before:
+                shutil.copyfile(f"{path}{suffix}", f"{twin}{suffix}")
+        if state() != before:
+            raise sqlite3.OperationalError(f"{path} changed while it was copied")
+        _online_backup(sqlite3.connect(str(twin)), out)
 
 
 def snapshot_sqlite(path: Path, out: Path) -> Path:
-    """A consistent copy of a live SQLite file at `out`, taken through the online backup API; returns `out`."""
-    src = sqlite3.connect(f"file:{path.as_posix()}?mode=ro", uri=True)
-    dst = sqlite3.connect(str(out))
+    """A consistent copy of a live SQLite file at `out`, taken through the online backup API; returns `out`, which only ever holds a complete copy.
+
+    Raises `sqlite3.OperationalError` when the file is missing, or when another process keeps the database locked for `LOCK_WAIT_SECONDS`."""
+    partial = out.with_name(f"{out.name}.partial")
     try:
-        src.backup(dst)
+        try:
+            _online_backup(_open_read_only(path, timeout=LOCK_WAIT_SECONDS), partial)
+        except sqlite3.OperationalError as exc:
+            if "locked" in str(exc) or not path.is_file():
+                raise  # a byte copy beside a writer would be torn, and one of nothing would be an empty database
+            _recovered_backup(path, partial)
+        replace_with_retry(partial, out)
     finally:
-        dst.close()
-        src.close()
+        partial.unlink(missing_ok=True)
     return out
 
 
@@ -146,24 +287,25 @@ def save_manifest(path: Path, manifest: Mapping[str, Mapping[str, Any]]) -> None
 
 
 def find_changes(targets: Sequence[BackupTarget], manifest: Mapping[str, Mapping[str, Any]], staging: Path) -> List[Candidate]:
-    """Files whose sha256 differs from the manifest or that the manifest has not seen; SQLite files are snapshotted under `staging` first.
+    """Files whose sha256 differs from the manifest or that the manifest has not seen; SQLite databases are snapshotted under `staging` first.
 
-    A file locked or removed mid-run is skipped, the next run picks it up; the skipped files are logged once, after the scan."""
+    A file locked or removed mid-run is skipped, the next run picks it up; the skipped files are logged once, after the scan. Raises `ValueError` when
+    two targets share a label or two files a manifest key; a target without files is logged."""
     found: List[Candidate] = []
     skipped: List[str] = []
-    n = 0
-    for target in targets:
-        for rel, path in target_files(target):
-            n += 1
-            try:
-                source = snapshot_sqlite(path, staging / f"{n}.sqlite") if path.suffix in SQLITE_SUFFIXES else path
-                digest = file_sha256(source)
-                size = source.stat().st_size
-            except (OSError, sqlite3.Error) as exc:
-                skipped.append(f"{path}: {exc}")
+    for rel, path in _listed(targets, manifest):
+        try:
+            if _is_sidecar(path):
                 continue
-            if manifest.get(rel, {}).get("sha256") != digest:
-                found.append(Candidate(rel, source, digest, size))
+            snapshot = _is_sqlite(path)
+            source = snapshot_sqlite(path, staging / f"{uuid.uuid4().hex}.sqlite") if snapshot else path
+            digest = file_sha256(source)
+            size = source.stat().st_size
+        except (OSError, sqlite3.Error) as exc:
+            skipped.append(f"{path}: {exc}")
+            continue
+        if manifest.get(rel, {}).get("sha256") != digest:
+            found.append(Candidate(rel, source, digest, size, snapshot))
     if skipped:
         logger.warning("skipped %d unreadable file(s) this run, e.g. %s", len(skipped), "; ".join(skipped[:3]))
     return found
@@ -179,6 +321,14 @@ def object_key(prefix: str, rel: str, digest: str, day: str) -> str:
     return f"{prefix}/{rel}/{day}-{digest[:16]}"
 
 
+def _entry(item: Candidate, sha256: str, size: int, **stored_as: str) -> Dict[str, Any]:
+    """The manifest entry of a stored file; for a database, and for a file whose suffix looks like one, it says whether the copy is a snapshot."""
+    entry: Dict[str, Any] = {"sha256": sha256, "size": size, **stored_as}
+    if item.snapshot or PurePosixPath(item.rel).suffix in SQLITE_SUFFIXES:
+        entry["snapshot"] = item.snapshot
+    return entry
+
+
 def upload_to_s3(
     client: Any,
     bucket: str,
@@ -189,21 +339,30 @@ def upload_to_s3(
     key_prefix: str,
     storage_class: str = DEEP_ARCHIVE,
 ) -> int:
-    """Upload each change as a new object, saving the manifest after every file; returns the number uploaded. There is no delete call."""
+    """Upload each change as a new object, saving the manifest after every file; returns the number uploaded. There is no delete call.
+
+    A live file is copied to the temporary folder first and that copy is hashed and uploaded, so the key and the manifest describe the bytes that were
+    stored even when the file changed after the scan. The folder needs room for the largest changed file."""
     done = 0
-    for item in changes:
-        key = object_key(key_prefix, item.rel, item.sha256, day)
-        client.upload_file(str(item.source), bucket, key, ExtraArgs={"StorageClass": storage_class})
-        manifest[item.rel] = {"sha256": item.sha256, "size": item.size, "object_key": key}
-        save_manifest(manifest_path, manifest)
-        done += 1
+    with tempfile.TemporaryDirectory() as tmp:
+        for item in changes:
+            source, digest, size = item.source, item.sha256, item.size
+            if not item.snapshot:
+                source = Path(tmp) / "upload"
+                with item.source.open("rb") as live:
+                    digest, size = _copy_hashed(live, source)
+            key = object_key(key_prefix, item.rel, digest, day)
+            client.upload_file(str(source), bucket, key, ExtraArgs={"StorageClass": storage_class})
+            manifest[item.rel] = _entry(item, digest, size, object_key=key)
+            save_manifest(manifest_path, manifest)
+            done += 1
     return done
 
 
 class _HashingReader:
-    """Reads a file for `tarfile` while hashing exactly the bytes it hands over, so the manifest describes what the archive holds."""
+    """Reads a file while hashing exactly the bytes it hands over, so the manifest describes what was stored."""
 
-    def __init__(self, handle: BinaryIO) -> None:
+    def __init__(self, handle: _ByteSource) -> None:
         self._handle = handle
         self.digest = hashlib.sha256()
 
@@ -212,6 +371,14 @@ class _HashingReader:
         chunk = self._handle.read(size)
         self.digest.update(chunk)
         return chunk
+
+
+def _copy_hashed(source: _ByteSource, out: Path) -> Tuple[str, int]:
+    """Write everything `source` yields to `out`; returns the hex sha256 and the number of those bytes."""
+    reader = _HashingReader(source)
+    with out.open("wb") as handle:
+        shutil.copyfileobj(reader, handle, _CHUNK_BYTES)
+        return reader.digest.hexdigest(), handle.tell()
 
 
 def _chunks(changes: Sequence[Candidate], limit: int) -> Iterator[List[Candidate]]:
@@ -250,7 +417,7 @@ def copy_to_folder(dest: Path, changes: Sequence[Candidate], manifest: Manifest,
                         info.size = os.fstat(handle.fileno()).st_size
                         reader = _HashingReader(handle)
                         tar.addfile(info, reader)  # type: ignore[arg-type]
-                    entries[item.rel] = {"sha256": reader.digest.hexdigest(), "size": info.size, "archive": name, "member": item.rel}
+                    entries[item.rel] = _entry(item, reader.digest.hexdigest(), info.size, archive=name, member=item.rel)
             target.parent.mkdir(parents=True, exist_ok=True)
             staging = target.with_name(target.name + ".partial")
             shutil.copyfile(local, staging)
@@ -261,50 +428,136 @@ def copy_to_folder(dest: Path, changes: Sequence[Candidate], manifest: Manifest,
     return done
 
 
-def _write_checked(out_dir: Path, rel: str, data: bytes, entry: Mapping[str, Any]) -> None:
-    """Write one restored file and refuse it when its bytes differ from the recorded sha256."""
-    target = out_dir / rel
+def _inside(root: Path, name: str) -> Path:
+    """`root/name` for a label or a name read back from the backup, refused when it leads outside `root`.
+
+    Judged from the text for both path flavours, without touching the disk: one file operation on a share can cost half a second."""
+    windows = PureWindowsPath(name)
+    if windows.drive or windows.root or ".." in windows.parts or not windows.parts:
+        raise ValueError(f"not a relative path inside the backup: {name!r}")
+    return root / name
+
+
+def _write_checked(partial: Path, target: Path, data: _ByteSource, sha256: str) -> bool:
+    """Write one restored file through `partial`; False, with nothing left behind, when its bytes do not have the recorded sha256."""
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_bytes(data)
-    if file_sha256(target) != entry["sha256"]:
-        raise ValueError(f"restored {rel} does not match its recorded sha256")
+    try:
+        if _copy_hashed(data, partial)[0] != sha256:
+            return False
+        replace_with_retry(partial, target)
+        return True
+    finally:
+        partial.unlink(missing_ok=True)
+
+
+def _stored_in_run(entry: Mapping[str, Any]) -> str:
+    """The sortable date and run part of the name an entry is stored under."""
+    return PurePosixPath(entry.get("archive") or entry.get("object_key") or "").name.rpartition("-")[0]
+
+
+def _is_snapshot(rel: str, entry: Mapping[str, Any]) -> bool:
+    """True when the stored file came from the online backup API; entries that do not say so are older, and the suffix decided it then."""
+    return bool(entry.get("snapshot", PurePosixPath(rel).suffix in SQLITE_SUFFIXES))
+
+
+def _restored_as(rel: str, manifest: Mapping[str, Mapping[str, Any]]) -> Optional[str]:
+    """The name a stored file is restored under: its own key, except for a `-wal`, `-shm` or `-journal` file that SQLite would replay into newer data.
+
+    Backups made before these files were left out hold them. The snapshot of a database already has their content, so beside one they are not restored (None).
+    Beside a byte copy one may be needed, or may be an ordinary file; stored in an earlier run than the copy, it returns as `<key>.older`."""
+    name = _database_of(rel) or ""
+    database = manifest.get(name)
+    if database is None:
+        return rel
+    if _is_snapshot(name, database):
+        return None
+    return f"{rel}.older" if _stored_in_run(manifest[rel]) < _stored_in_run(database) else rel
+
+
+def _restore_targets(manifest: Mapping[str, Mapping[str, Any]], out_dir: Path) -> List[Tuple[str, Path]]:
+    """`(manifest key, path to write)` for every entry a restore brings back, sorted. What is left out or renamed is logged.
+
+    Raises `ValueError` for a key that leads outside `out_dir`, and when `out_dir` already holds a log that SQLite would replay into a restored database."""
+    names = {rel: _restored_as(rel, manifest) for rel in sorted(manifest)}
+    targets = [(rel, _inside(out_dir, name)) for rel, name in names.items() if name is not None]
+    logs = [Path(f"{path}{suffix}") for rel, path in targets if _is_snapshot(rel, manifest[rel]) for suffix in ("-wal", "-journal")]
+    in_the_way = [str(log) for log in logs if log.is_file() and log.stat().st_size]
+    if in_the_way:
+        raise ValueError(f"SQLite would replay {len(in_the_way)} log file(s) found in {out_dir} into restored databases, move them away: {in_the_way[:3]}")
+    left_out = [rel for rel, name in names.items() if name is None]
+    if left_out:
+        logger.warning("not restoring %d SQLite log file(s) whose content the stored database has, e.g. %s", len(left_out), "; ".join(left_out[:3]))
+    renamed = [str(name) for rel, name in names.items() if name not in (rel, None)]
+    if renamed:
+        logger.warning("%d file(s) named like a SQLite log, but stored before their database, are restored as, e.g., %s", len(renamed), "; ".join(renamed[:3]))
+    return targets
+
+
+def _restore_archive(archive: Path, partial: Path, wanted: Dict[str, Tuple[str, Path, str]], failed: List[str]) -> int:
+    """Restore the `wanted` members `{member: (key, target, sha256)}` of one archive; returns how many, and adds what could not be restored to `failed`.
+
+    The archive is copied off the share once and read front to back: pulling members out of a tar.gz in another order re-decompresses it from the start for
+    every backward step, which over a share took two hours for a fifth of the data before the read failed."""
+    restored = 0
+    with tempfile.TemporaryDirectory() as tmp:
+        local = Path(tmp) / "archive.tar.gz"
+        try:
+            shutil.copyfile(archive, local)
+            with tarfile.open(local, "r|gz") as tar:
+                for member in tar:
+                    data = tar.extractfile(member) if member.name in wanted and member.isfile() else None
+                    if data is None:
+                        continue
+                    rel, target, digest = wanted.pop(member.name)
+                    if _write_checked(partial, target, data, digest):
+                        restored += 1
+                    else:
+                        failed.append(f"{rel} does not match its recorded sha256")
+        except _DAMAGED as exc:
+            failed.append(f"{archive.name} cannot be read to its end ({exc!r})")
+    if wanted:
+        failed.append(f"{archive.name} lacks {len(wanted)} member(s) the manifest names, e.g. {sorted(wanted)[:3]}")
+    return restored
 
 
 def restore_from_folder(dest: Path, out_dir: Path) -> int:
     """Unpack the latest copy of every manifest entry under `out_dir/<manifest key>`, checking each against its sha256; returns the count.
 
-    Each archive is copied off the share once and read front to back: pulling members out of a tar.gz in another order re-decompresses
-    it from the start for every backward step, which over a share took two hours for a fifth of the data before the read failed.
+    What is damaged does not stop the rest: `ValueError` at the end names every file whose bytes differ from the manifest, which is then not written, and every
+    archive that is missing, cut short or lacks a member. A manifest that names a path outside `dest` or `out_dir` is refused before anything is read, and so is
+    an `out_dir` with a SQLite log that would be replayed into a restored database. Log files that older backups stored beside a database are left out, or
+    returned as `<key>.older`, with a warning.
+
     Entries without an archive are one-file gzip objects named `<object_key>.gz`."""
     manifest = load_manifest(dest / FOLDER_MANIFEST)
-    by_archive: Dict[str, Dict[str, Tuple[str, Dict[str, Any]]]] = {}
-    one_file: List[Tuple[str, Dict[str, Any]]] = []
-    for rel, entry in manifest.items():
-        if "archive" in entry:
-            by_archive.setdefault(entry["archive"], {})[entry["member"]] = (rel, entry)
+    by_archive: Dict[Path, Dict[str, Tuple[str, Path, str]]] = {}
+    one_file: List[Tuple[Path, str, Path, str]] = []
+    failed: List[str] = []
+    taken: Dict[str, str] = {}
+    for rel, target in _restore_targets(manifest, out_dir):
+        entry = manifest[rel]
+        twin = taken.setdefault(os.path.normcase(target), rel)
+        if twin != rel:
+            failed.append(f"{rel} has the same name as {twin} on this system")
+        elif "archive" in entry:
+            by_archive.setdefault(_inside(dest, entry["archive"]), {})[entry["member"]] = (rel, target, entry["sha256"])
         else:
-            one_file.append((rel, entry))
-    restored = 0
-    with tempfile.TemporaryDirectory() as tmp:
-        local = Path(tmp) / "archive.tar.gz"
-        for name, wanted in sorted(by_archive.items()):
-            shutil.copyfile(dest / name, local)
-            with tarfile.open(local, "r|gz") as tar:
-                for member in tar:
-                    hit = wanted.pop(member.name, None)
-                    if hit is None or not member.isfile():
-                        continue
-                    handle = tar.extractfile(member)
-                    if handle is None:
-                        raise ValueError(f"{name} member {member.name} cannot be read")
-                    _write_checked(out_dir, hit[0], handle.read(), hit[1])
-                    restored += 1
-            if wanted:
-                raise ValueError(f"{name} lacks {len(wanted)} member(s) the manifest names, e.g. {sorted(wanted)[:3]}")
-    for rel, entry in sorted(one_file):
-        with gzip.open(dest / f"{entry['object_key']}.gz", "rb") as src:
-            _write_checked(out_dir, rel, src.read(), entry)
-        restored += 1
+            one_file.append((_inside(dest, f"{entry['object_key']}.gz"), rel, target, entry["sha256"]))
+    partial = out_dir / f"{uuid.uuid4().hex[:12]}.partial"
+    restored = sum(_restore_archive(archive, partial, wanted, failed) for archive, wanted in sorted(by_archive.items()))
+    for stored, rel, target, digest in one_file:
+        try:
+            with gzip.open(stored, "rb") as src:
+                intact = _write_checked(partial, target, src, digest)
+        except _DAMAGED as exc:
+            failed.append(f"{rel} cannot be read ({exc!r})")
+            continue
+        if intact:
+            restored += 1
+        else:
+            failed.append(f"{rel} does not match its recorded sha256")
+    if failed:
+        raise ValueError(f"restored {restored} file(s), but {len(failed)} problem(s) remain: " + "; ".join(failed[:20]))
     return restored
 
 
@@ -331,19 +584,20 @@ def archived_entries(manifest: Mapping[str, Dict[str, Any]]) -> Manifest:
 def snapshot_tree(source: Path, dest_root: Path, stamp: Optional[str] = None) -> Path:
     """Copy every file under `source` into a new `dest_root/<stamp>` folder and return it; refuses a destination inside `source`.
 
-    SQLite files go through the online backup API so a copy taken while a server writes is consistent; others are copied byte for byte."""
+    SQLite databases go through the online backup API so a copy taken while a server writes is consistent, and their log files are left out; every other
+    file is copied byte for byte."""
     source, dest_root = source.resolve(), dest_root.resolve()
     if dest_root == source or source in dest_root.parents:
         raise ValueError(f"backup destination {dest_root} is inside the data directory {source}")
     name = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") if stamp is None else stamp
     target = dest_root / name
     target.mkdir(parents=True, exist_ok=False)
-    for path in sorted(source.rglob("*")):  # walk-ok: a snapshot copies the whole data directory
-        if not path.is_file():
+    for path in _files_under(source):
+        if _is_sidecar(path):
             continue
         out = target / path.relative_to(source)
         out.parent.mkdir(parents=True, exist_ok=True)
-        if path.suffix in SQLITE_SUFFIXES:
+        if _is_sqlite(path):
             snapshot_sqlite(path, out)
         else:
             shutil.copy2(path, out)
@@ -356,13 +610,33 @@ def summary(changes: Sequence[Candidate]) -> str:
     return f"{len(changes)} file(s), {total} bytes ({total / 1e9:.3f} GB)"
 
 
+def _batch_quoted(text: str) -> str:
+    """`text` in double quotes for a line of a batch file, spelled so that cmd.exe hands it on unchanged.
+
+    Between quotes cmd interprets only `%`, which is doubled. A quote inside `text` would end that protection, so then every special character gets a caret
+    instead. A line break ends the command whatever is done, and is refused."""
+    if "\n" in text or "\r" in text:
+        raise ValueError(f"a batch file cannot hold a value with a line break: {text!r}")
+    line = f'"{text}"'
+    if '"' in text:
+        line = re.sub(r'[&|<>^"]', r"^\g<0>", line)
+    return line.replace("%", "%%")
+
+
+def _batch_argument(arg: str) -> str:
+    """One program argument for a batch file; a Windows program reads backslashes before a quote, or before the closing one, in pairs."""
+    if re.fullmatch(r"[\w.:=+,@-]+", arg, flags=re.ASCII):
+        return arg
+    return _batch_quoted(re.sub(r'(\\*)("|\Z)', lambda run: run.group(1) * 2 + ('\\"' if run.group(2) else ""), arg))
+
+
 def task_script(cwd: Path, argv: Sequence[str], log_path: Path, env: Optional[Mapping[str, str]] = None, python: str = sys.executable) -> str:
-    """A Windows batch file that enters `cwd`, sets `env`, runs `python <argv>` and appends its output to `log_path`."""
-    lines = ["@echo off", f'cd /d "{cwd}"']
-    for name, value in sorted((env or {}).items()):
-        lines.append(f'set "{name}={value}"')
-    args = " ".join(f'"{a}"' if (" " in a or "/" in a or "\\" in a) else a for a in argv)
-    lines.append(f'"{python}" {args} >> "{log_path}" 2>&1')
+    """A Windows batch file that enters `cwd`, sets `env`, runs `python <argv>` and appends its output to `log_path`.
+
+    Values arrive exactly as given, `%`, `&` and quotes included; one with a line break raises `ValueError`."""
+    lines = ["@echo off", f"cd /d {_batch_quoted(str(cwd))}"]
+    lines += [f"set {_batch_quoted(f'{name}={value}')}" for name, value in sorted((env or {}).items())]
+    lines.append(" ".join([_batch_quoted(python), *map(_batch_argument, argv), ">>", _batch_quoted(str(log_path)), "2>&1"]))
     return "\r\n".join(lines) + "\r\n"
 
 
