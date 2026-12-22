@@ -5,6 +5,7 @@ from the package ``__init__`` to preserve the public import surface.
 """
 
 from ._common import (
+    Iterable,
     TypeVar,
     cs,
     logger,
@@ -109,7 +110,7 @@ def polars_castable_int_dtypes() -> list:
     return int_types
 
 
-def cast_f64_to_f32(df: _PlFrameT) -> _PlFrameT:
+def cast_f64_to_f32(df: _PlFrameT, exclude: Iterable[str] = ()) -> _PlFrameT:
     """Downcast Float64 AND the common integer dtypes to Float32 (not Int32) to shrink memory usage.
 
     Float32 has a 24-bit mantissa, so integers are only representable exactly up to 2**24
@@ -117,11 +118,14 @@ def cast_f64_to_f32(df: _PlFrameT) -> _PlFrameT:
     precision silently. This mirrors the sibling ``ensure_dataframe_float32_convertability``
     (pandaslib/dtypes.py), which does the same int->float32 cast for LightGBM compatibility.
     If you need integers preserved exactly, downcast to a smaller *integer* dtype instead.
+
+    The columns named in ``exclude`` (keys to join on, an index) keep their type and values.
     """
+    skipped = list(exclude)
     # Int128 was added in polars 0.19.0, make it optional for older versions
     int_types = _facade.polars_castable_int_dtypes()
     if isinstance(df, pl.DataFrame):
-        int_cols = df.select(pl.col(*int_types)).columns
+        int_cols = [col for col in df.select(pl.col(*int_types)).columns if col not in skipped]
         if int_cols:
             # min() and max() separately: abs() on Int64 wraps -2**63 back to itself (negative), so abs().max()
             # would miss the most negative value and never flag it.
@@ -129,7 +133,7 @@ def cast_f64_to_f32(df: _PlFrameT) -> _PlFrameT:
             lossy = [c for c, is_lossy in zip(int_cols, overflow) if is_lossy]
             if lossy:
                 logger.warning("cast_f64_to_f32: integer column(s) %s have values beyond 2**24 -- Float32 cast will lose exact-integer precision.", lossy)
-    return df.with_columns(pl.col(*int_types, pl.Float64).cast(pl.Float32))
+    return df.with_columns((cs.by_dtype(*int_types, pl.Float64) - cs.by_name(skipped)).cast(pl.Float32))
 
 
 def apply_agg_func_safe(expr: pl.Expr, func_name: str, nans_filler: float = 0.0) -> pl.Expr:

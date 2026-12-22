@@ -63,6 +63,15 @@ class TestCastAndDtypes:
         out = columns.cast_f64_to_f32(pl.DataFrame({"x": [1.5], "y": [2]}))
         assert out.schema["y"] == pl.Float32
 
+    @pytest.mark.parametrize("lazy", [False, True])
+    def test_the_excluded_columns_keep_their_type_and_values(self, lazy, caplog):
+        df = pl.DataFrame({"key": [2**24 + 1], "x": [1.5]})
+        with caplog.at_level("WARNING"):
+            out = columns.cast_f64_to_f32(df.lazy() if lazy else df, exclude=["key"]).lazy().collect()
+        assert out.schema == {"key": pl.Int64, "x": pl.Float32}
+        assert out["key"].to_list() == [2**24 + 1]
+        assert caplog.records == []
+
     def test_non_numeric_columns_keep_their_dtype(self):
         out = columns.cast_f64_to_f32(pl.DataFrame({"x": [1.5], "s": ["a"]}))
         assert out.schema["s"] == pl.Utf8

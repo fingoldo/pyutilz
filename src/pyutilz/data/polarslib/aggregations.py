@@ -1,5 +1,5 @@
-"""Polars aggregate/time-series feature engineering: concentrations, weighted and EWM aggregates,
-polars-ds statistics, and the ``group_by_dynamic``/``rolling`` feature builder.
+"""Polars aggregate feature engineering: concentrations, weighted and EWM aggregates, polars-ds statistics, and the builder
+of the feature expressions that ``ts_features.create_ts_features_polars`` computes over time windows.
 
 Split out of the historical flat ``pyutilz.data.polarslib`` module; re-exported
 from the package ``__init__`` to preserve the public import surface.
@@ -16,8 +16,8 @@ from ._common import (
     pl,
     explode_keeping_empty_as_null,
 )
-from typing import Callable, List, Literal, Tuple
-from .columns import apply_agg_func_safe, cast_f64_to_f32, clean_numeric
+from typing import Callable, List, Tuple
+from .columns import apply_agg_func_safe
 
 # PROJECT IDIOM for a re-export package's submodules (see also pyutilz/data/pandaslib/frames.py and
 # pyutilz/text/strings/_logproxy.py, which apply the same rule):
@@ -120,10 +120,9 @@ def add_weighted_aggregates(
 ) -> List[pl.Expr]:
     """Computes weighted aggregates.
 
-    A zero-sum-weight group (e.g. hedged buy/sell volumes, net-zero flow) makes the weighted-mean
-    division produce Inf/NaN; ``nans_filler`` is applied via :func:`clean_numeric` before the
-    ``_wmeanby_`` suffix is attached, so this never leaks unguarded Inf/NaN into the returned
-    expressions the way an un-cleaned division would.
+    A row whose value or weight is missing, NaN or infinite takes part in neither sum: its weight alone would pull the mean
+    towards zero. A group whose weights sum to zero (hedged buy/sell volumes, net-zero flow, no usable row) has no weighted
+    mean and gets ``nans_filler``.
 
     ``expr_filter``, when given, is applied to BOTH the weighted-value numerator and the weight
     denominator. ``fpref`` only names the result: a caller that restricts a subgroup by prefixing
@@ -136,10 +135,14 @@ def add_weighted_aggregates(
     wcols: List[pl.Expr] = []
     if weighting_columns:
         for wcol in weighting_columns:
-            all_other_num_cols = columns_selector - cs.by_name(wcol)
-            raw_weighted_mean = afilter(all_other_num_cols * pl.col(wcol)).sum() / afilter(pl.col(wcol)).sum()
-            weighted_mean = clean_numeric(raw_weighted_mean, nans_filler=nans_filler).name.suffix(f"_{fpref}wmeanby_{fields_remap.get(wcol,wcol)}")
-            wcols.append(weighted_mean)
+            # Float64 also keeps the product of two small integers from wrapping around in their own type.
+            weight = pl.col(wcol).cast(pl.Float64)
+            weighted_value = (columns_selector - cs.by_name(wcol)).cast(pl.Float64) * weight
+            usable = weighted_value.is_finite()
+            total = afilter(pl.when(usable).then(weighted_value)).sum()
+            total_weight = afilter(pl.when(usable).then(weight)).sum()
+            weighted_mean = pl.when(total_weight != 0).then(total / total_weight).otherwise(pl.lit(float(nans_filler)))
+            wcols.append(weighted_mean.name.suffix(f"_{fpref}wmeanby_{fields_remap.get(wcol,wcol)}"))
             # A weighted standard deviation (square root of the weight-averaged squared deviation from weighted_mean, suffixed
             # _wstdby_<wcol>) is not emitted: the multi-column polars expression for it raised an error when it was tried.
     return wcols
@@ -175,8 +178,12 @@ def _subgroup_categoricals(orig_categorical_fields: list, filter_field: str) -> 
 
 
 def _without(fields: Optional[list], excluded: list) -> Optional[list]:
-    """Return ``fields`` minus ``excluded`` as a list; a falsy ``fields`` is returned unchanged."""
-    return list(set(fields) - set(excluded)) if fields else fields
+    """Return ``fields`` minus ``excluded`` as a list, in the order of ``fields``; a falsy ``fields`` is returned unchanged.
+
+    The order becomes the column order of the features, so it must not depend on the hash seed of the process.
+    """
+    skipped = set(excluded)
+    return [field for field in fields if field not in skipped] if fields else fields
 
 
 def _import_polars_ds_for_avx2() -> None:
@@ -209,7 +216,19 @@ def _apply_exclusions(
     )
 
 
-def _boolean_feature_exprs(af: Callable, fpref: str, boolean_fields: list, fields_remap: dict, dtype: Any) -> list:
+# Basic aggregations that are NaN for a group without spread.
+_FRAGILE_NUMAGGS = ("skew", "kurtosis", "entropy")
+# Parts of a name by which a custom expression is recognised as one that can come out as NaN or infinite.
+_FRAGILE_NAME_PARTS = ("_skew", "_kurtosis", "_entropy", "_c3_stats", "_cid_ce", "corr_", "_linreg", "_lempel_ziv", "_lziv")
+
+
+def _fragile_custom_names(custom_expressions: Optional[list]) -> list:
+    """Names of the custom expressions that look like one of the statistics that can come out as NaN or infinite."""
+    names = [expr.meta.output_name(raise_if_undetermined=False) for expr in custom_expressions or []]
+    return [name for name in names if name and any(part in name for part in _FRAGILE_NAME_PARTS)]
+
+
+def _boolean_feature_exprs(af: Callable, fpref: str, boolean_fields: list, fields_remap: dict, dtype: Any, fragile: list) -> list:
     """Mean expressions for the boolean columns, plus their Lempel-Ziv ratio on AVX2 CPUs."""
     exprs: list = []
     if boolean_fields:
@@ -223,10 +242,11 @@ def _boolean_feature_exprs(af: Callable, fpref: str, boolean_fields: list, field
             exprs.extend(
                 [pds.query_lempel_ziv(af(pl.col(field)), as_ratio=True).cast(dtype).alias(f"{fpref}{fields_remap.get(field,field)}_lziv") for field in boolean_fields]
             )
+            fragile.extend(f"{fpref}{fields_remap.get(field,field)}_lziv" for field in boolean_fields)
     return exprs
 
 
-def _peak_feature_exprs(af: Callable, fpref: str, numerical_fields: list, fields_remap: dict, dtype: Any) -> list:
+def _peak_feature_exprs(af: Callable, fpref: str, numerical_fields: list, fields_remap: dict, dtype: Any, fragile: list) -> list:
     """Mean of the peak-min/peak-max statistics, plus their Lempel-Ziv ratio on AVX2 CPUs."""
     # Means
     exprs = [
@@ -245,13 +265,15 @@ def _peak_feature_exprs(af: Callable, fpref: str, numerical_fields: list, fields
                 for func in ["peak_min", "peak_max"]
             ]
         )
+        fragile.extend(f"{fpref}{fields_remap.get(field,field)}_{func}_lziv" for field in numerical_fields for func in ["peak_min", "peak_max"])
     return exprs
 
 
-def _numagg_quantile_exprs(af: Callable, fpref: str, numerical_fields: list, numaggs: list, quantiles: list, fields_remap: dict) -> list:
+def _numagg_quantile_exprs(af: Callable, fpref: str, numerical_fields: list, numaggs: list, quantiles: list, fields_remap: dict, fragile: list) -> list:
     """Numerical aggregations and quantiles over the numerical columns."""
     # Numaggs over numerical columns
     exprs = [getattr(af(pl.col(field)), func)().alias(f"{fpref}{fields_remap.get(field,field)}_{func}") for field in numerical_fields for func in numaggs]
+    fragile.extend(f"{fpref}{fields_remap.get(field,field)}_{func}" for field in numerical_fields for func in numaggs if func in _FRAGILE_NUMAGGS)
     # Quantiles
     exprs.extend([af(pl.col(field)).quantile(q).alias(f"{fpref}{fields_remap.get(field,field)}_quantile_{q}") for field in numerical_fields for q in quantiles])
     return exprs
@@ -313,10 +335,11 @@ def _ewm_feature_exprs(
         for agg_func in ewm_final_funcs
     ]
 
-    if ewm_timestamp and ewm_time_half_lifes:  # careful: causes a bug sometimes (lengths mismatch)
+    if ewm_timestamp and ewm_time_half_lifes:
+        # The timestamps are restricted to the subgroup together with the values: polars refuses columns of different lengths.
         exprs.extend(
             [
-                getattr(af(pl.col(field)).ewm_mean_by(by=ewm_timestamp, half_life=half_life), agg_func)().alias(
+                getattr(af(pl.col(field)).ewm_mean_by(by=af(pl.col(ewm_timestamp)), half_life=half_life), agg_func)().alias(
                     f"{fpref}{fields_remap.get(field,field)}_ewm_ts_hl={half_life}_{agg_func}"
                 )
                 for field in numerical_fields
@@ -390,7 +413,7 @@ def _tsd_exprs(
     """Aggregations and quantiles of the per-row time differences (in minutes) of each datetime column."""
     # Time diffs: numaggs
     exprs = [
-        getattr(apply_agg_func_safe(af(pl.col(field)).diff().dt.total_seconds() / 60, func_name=func, nans_filler=nans_filler), func)()
+        apply_agg_func_safe(getattr(af(pl.col(field)).diff().dt.total_seconds() / 60, func)(), func_name=func, nans_filler=nans_filler)
         .cast(dtype)
         .alias(f"{fpref}{fields_remap.get(field,field)}_tsd_{func}")
         for field in ts_diff_fields
@@ -417,6 +440,7 @@ def _pds_stat_exprs(
     dtype: Any,
     pds_params: dict,
     use_parametrized_pds_features: bool,
+    fragile: list,
 ) -> tuple:
     """polars-ds simple stats per field and, when enabled, the parametrized stats; returns expressions and unnest rules."""
     import polars_ds as pds
@@ -429,6 +453,7 @@ def _pds_stat_exprs(
         exprs.extend(
             [getattr(pds, func)(af(pl.col(field))).alias(f"{fpref}{fields_remap.get(field,field)}_{func.replace('query_','')}") for func in pds_numaggs]
         )
+        fragile.extend(f"{fpref}{fields_remap.get(field,field)}_{func.replace('query_','')}" for func in pds_numaggs if "entropy" in func or "cid_ce" in func)
         if "query_first_digit_cnt" in pds_numaggs:
             NDIGITS = 9
             alias = f"{fpref}{fields_remap.get(field,field)}_{'query_first_digit_cnt'.replace('query_','')}"
@@ -446,15 +471,17 @@ def _pds_stat_exprs(
                     pds.query_time_reversal_asymmetry_stats(af(pl.col(field)), n_lags=n_lags).alias(f"{fpref}{fields_remap.get(field,field)}_tras-{n_lags}"),
                 ]
             )
+            fragile.append(f"{fpref}{fields_remap.get(field,field)}_c3_stats-{lag}")
     return exprs, columns_to_unnest, unnest_rules
 
 
-def _corr_exprs(af: Callable, fpref: str, corr_fields: Optional[dict], corr_methods: list, dtype: Any) -> list:
+def _corr_exprs(af: Callable, fpref: str, corr_fields: Optional[dict], corr_methods: list, dtype: Any, fragile: list) -> list:
     """Pairwise correlations between the configured field pairs, for every correlation method."""
     import polars_ds as pds
 
     # Expressions, not bare column names: a name carries no filter, so the
     # correlation would be the whole-group one under a subgroup alias.
+    fragile.extend(f"{fpref}corr_{corr_x}-{corr_y}-{corr_method}" for corr_x, corr_y in (corr_fields or {}).items() for corr_method in corr_methods)
     return [
         pds.corr(af(pl.col(corr_x)), af(pl.col(corr_y)), method=corr_method).cast(dtype).alias(f"{fpref}corr_{corr_x}-{corr_y}-{corr_method}")
         for corr_x, corr_y in (corr_fields or {}).items()
@@ -468,6 +495,7 @@ def _linreg_exprs(
     linreg_fields: list,
     fields_remap: dict,
     linreg_timestamp_field: Optional[str],
+    fragile: list,
 ) -> tuple:
     """Linear regressions of each field on its row index (and, optionally, on elapsed seconds of a timestamp field)."""
     import polars_ds as pds
@@ -488,6 +516,7 @@ def _linreg_exprs(
             ]
         )
         unnest_rules.append(alias)
+        fragile.extend([f"{alias}_k", f"{alias}_b"])
         if linreg_timestamp_field:
             alias = f"{fpref}{fields_remap.get(field,field)}_linregby_{linreg_timestamp_field}"
             exprs.append(
@@ -505,6 +534,7 @@ def _linreg_exprs(
                 ]
             )
             unnest_rules.append(alias)
+            fragile.extend([f"{alias}_k", f"{alias}_b"])
     return exprs, columns_to_unnest, unnest_rules
 
 
@@ -529,6 +559,7 @@ def _cpu_only_exprs(
     linreg_timestamp_field: Optional[str],
     concentration_top_n: int,
     concentrations_params: dict,
+    fragile: list,
 ) -> tuple:
     """Features that are computed only on the CPU engine (modes, concentrations, time diffs, polars-ds stats)."""
     exprs = _mode_exprs(af, fpref, numerical_fields, fields_remap)
@@ -539,12 +570,14 @@ def _cpu_only_exprs(
     exprs.extend(_tsd_exprs(af, fpref, ts_diff_fields, ts_numaggs, nans_filler, dtype, fields_remap, tds_quantiles))
 
     if _facade.check_cpu_flag("avx2"):
-        pds_exprs, pds_unnest, pds_rules = _pds_stat_exprs(af, fpref, pds_fields, pds_numaggs, fields_remap, dtype, pds_params, use_parametrized_pds_features)
+        pds_exprs, pds_unnest, pds_rules = _pds_stat_exprs(
+            af, fpref, pds_fields, pds_numaggs, fields_remap, dtype, pds_params, use_parametrized_pds_features, fragile
+        )
         exprs.extend(pds_exprs)
         columns_to_unnest.extend(pds_unnest)
         unnest_rules.extend(pds_rules)
-        exprs.extend(_corr_exprs(af, fpref, corr_fields, corr_methods, dtype))
-        lin_exprs, lin_unnest, lin_rules = _linreg_exprs(af, fpref, linreg_fields, fields_remap, linreg_timestamp_field)
+        exprs.extend(_corr_exprs(af, fpref, corr_fields, corr_methods, dtype, fragile))
+        lin_exprs, lin_unnest, lin_rules = _linreg_exprs(af, fpref, linreg_fields, fields_remap, linreg_timestamp_field, fragile)
         exprs.extend(lin_exprs)
         columns_to_unnest.extend(lin_unnest)
         unnest_rules.extend(lin_rules)
@@ -605,18 +638,22 @@ def _filter_value_feature_exprs(
     linreg_timestamp_field: Optional[str],
     concentration_top_n: int,
     concentrations_params: dict,
+    fragile: list,
 ) -> Tuple[list, list, list]:
-    """Feature expressions, unnest columns and unnest rules for one subgroup filter value (``af`` applies its filter)."""
+    """Feature expressions, unnest columns and unnest rules for one subgroup filter value (``af`` applies its filter).
+
+    The names of the features that can come out as NaN or infinite are appended to ``fragile``.
+    """
     exprs: list = []
     unnest: list = []
     rules: list = []
     exprs.append(af(cs.first()).len().alias(f"{fpref}nrecs"))
-    exprs.extend(_boolean_feature_exprs(af, fpref, boolean_fields, fields_remap, dtype))
+    exprs.extend(_boolean_feature_exprs(af, fpref, boolean_fields, fields_remap, dtype, fragile))
 
     if add_peaks_stats:
-        exprs.extend(_peak_feature_exprs(af, fpref, numerical_fields, fields_remap, dtype))
+        exprs.extend(_peak_feature_exprs(af, fpref, numerical_fields, fields_remap, dtype, fragile))
 
-    exprs.extend(_numagg_quantile_exprs(af, fpref, numerical_fields, numaggs, quantiles, fields_remap))
+    exprs.extend(_numagg_quantile_exprs(af, fpref, numerical_fields, numaggs, quantiles, fields_remap, fragile))
 
     # Weighting
     if weighting_fields:
@@ -625,6 +662,7 @@ def _filter_value_feature_exprs(
             weighting_columns=weighting_fields,
             fpref=fpref,
             fields_remap=fields_remap,
+            nans_filler=nans_filler,
             expr_filter=af,
         )
         exprs.extend(wcols)
@@ -682,6 +720,7 @@ def _filter_value_feature_exprs(
             linreg_timestamp_field,
             concentration_top_n,
             concentrations_params,
+            fragile,
         )
         exprs.extend(cpu_exprs)
         unnest.extend(cpu_unnest)
@@ -732,6 +771,7 @@ def build_aggregate_features_polars(
     linreg_fields: Optional[list] = None,
     linreg_timestamp_field: Optional[str] = None,
     use_parametrized_pds_features: bool = True,
+    fragile_features: Optional[list] = None,
 ) -> tuple:
     """Build the list of polars aggregate-feature expressions used by ``create_ts_features_polars`` (numaggs, quantiles,
     weighted/EWM aggregates, categorical concentrations, peaks/lziv, polars-ds stats, correlations, linregs, etc.),
@@ -753,7 +793,7 @@ def build_aggregate_features_polars(
         engine: ``"cpu"`` or ``"gpu"``. The GPU engine skips the CPU-only feature group.
         dtype: Dtype the aggregated values are cast to.
         fields_remap: Mapping that renames fields inside the generated column names.
-        nans_filler: Value substituted for NaN/Inf results of the weighted and time-difference aggregates.
+        nans_filler: Value of a weighted or time-difference aggregate that is undefined for a group.
         concentration_top_n: Number of top categories for the concentration features. 0 disables them.
         concentrations_params: Per-field overrides of ``concentration_top_n``, keyed by field name.
         add_peaks_stats: Whether to add peak statistics for the numerical fields.
@@ -775,6 +815,8 @@ def build_aggregate_features_polars(
         linreg_fields: Numerical fields for the linear-regression features. None means ``numerical_fields``.
         linreg_timestamp_field: Optional time column for time-based linear regression.
         use_parametrized_pds_features: Whether to add the parametrized polars-ds features.
+        fragile_features: When a list is given, the names of the other features that can come out as NaN or infinite (skew,
+            kurtosis, entropies, correlations, regressions, Lempel-Ziv ratios) are appended to it, for the caller to clean.
 
     Returns:
         A tuple ``(feature_expressions, columns_to_unnest, unnest_rules)`` to be passed to a ``group_by(...).agg(...)``
@@ -829,6 +871,8 @@ def build_aggregate_features_polars(
     # Counters
 
     feature_expressions = list(custom_expressions) if custom_expressions else []
+    fragile = _or_default(fragile_features, [])
+    fragile.extend(_fragile_custom_names(custom_expressions))
     columns_to_unnest, unnest_rules = [], []
 
     ts_numaggs = [el for el in numaggs if el not in ("first",)]
@@ -854,7 +898,7 @@ def build_aggregate_features_polars(
             num_no_filter += 1
             if num_no_filter > 1:  # at most one "no filter" (falsy filter_field) subgroup entry is expected; not a security boundary
                 raise AssertionError(f"at most one subgroup may have no filter field, found {num_no_filter}")
-        categorical_fields = _subgroup_categoricals(orig_categorical_fields, filter_field) if filter_field else categorical_fields
+        categorical_fields = _subgroup_categoricals(orig_categorical_fields, filter_field)
 
         for filter_value in filter_values:
 
@@ -901,99 +945,10 @@ def build_aggregate_features_polars(
                 linreg_timestamp_field=linreg_timestamp_field,
                 concentration_top_n=concentration_top_n,
                 concentrations_params=concentrations_params,
+                fragile=fragile,
             )
             feature_expressions.extend(exprs)
             columns_to_unnest.extend(unnest)
             unnest_rules.extend(rules)
 
     return feature_expressions, columns_to_unnest, unnest_rules
-
-
-def create_ts_features_polars(
-    df: pl.DataFrame,
-    index_column: str,
-    period: str,
-    every: Optional[str] = None,
-    offset: Optional[str] = None,
-    closed: Optional[Literal["left", "right", "both", "none"]] = None,
-    label: Literal["left", "right", "datapoint"] = "left",
-    group_by: Optional[str] = None,
-    rolling: bool = False,
-    include_boundaries: bool = False,
-    clean_memory: bool = True,
-    dtype: Any = pl.Float64,
-    engine: str = "cpu",
-    **kwargs,
-) -> pl.DataFrame:
-    """
-    Recipe for integer window rolling:
-        create_rolling_features(df.with_columns(row_idx=pl.col("tokenAddress").cum_count().over("tokenAddress")),period="24i",index_column="row_idx",...).drop("row_idx")
-    """
-    if not closed:
-        closed = "left" if not rolling else "right"
-
-    if clean_memory:
-        _facade.clean_ram()
-
-    if group_by:
-        additional_exclude = [group_by] if isinstance(group_by, str) else group_by
-        existing_exclude_fields = kwargs.get("exclude_fields")
-        if existing_exclude_fields:
-            kwargs["exclude_fields"] = list(existing_exclude_fields) + additional_exclude
-        else:
-            kwargs["exclude_fields"] = additional_exclude
-
-    expressions, columns_to_unnest, unnest_rules = build_aggregate_features_polars(df, dtype=dtype, **kwargs)
-
-    if rolling:
-        res = df.lazy().rolling(index_column=index_column, period=period, offset=offset, closed=closed, group_by=group_by).agg(expressions)
-    else:
-        res = (
-            df.lazy()
-            .group_by_dynamic(
-                index_column=index_column,
-                every=every if every is not None else period,
-                period=period,
-                offset=offset,
-                closed=closed,
-                label=label,
-                group_by=group_by,
-                include_boundaries=include_boundaries,
-            )
-            .agg(expressions)
-        )
-
-    # ----------------------------------------------------------------------------------------------------------------------------
-    # Unnest remaining arrays in one go
-    # ----------------------------------------------------------------------------------------------------------------------------
-
-    if columns_to_unnest:
-        res = res.with_columns(columns_to_unnest).unnest(unnest_rules)
-
-    fragile_cols = (
-        cs.contains("_skew")
-        | cs.contains("_kurtosis")
-        | cs.contains("_entropy")
-        | cs.contains("_c3_stats")
-        | cs.contains("_cid_ce")
-        | cs.contains("corr_")
-        | cs.contains("_linreg")
-        | cs.contains("_lempel_ziv")
-    )
-    res = res.with_columns(
-        clean_numeric(
-            fragile_cols.cast(dtype=dtype),
-        )
-    )
-
-    if dtype == pl.Float32:
-        res = cast_f64_to_f32(res)
-
-    if clean_memory:
-        _facade.clean_ram()
-
-    logger.info("create_ts_features_polars using %s engine, %s threads...", engine, pl.thread_pool_size())
-    res = res.collect(engine=engine)  # type: ignore[call-overload]  # "cpu" (this function's own documented default) works at runtime but isn't in polars' EngineType Literal
-    logger.info("Done.")
-
-    return res  # type: ignore[no-any-return]  # polars: LazyFrame.collect() through the call-overload ignore above yields Any

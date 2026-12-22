@@ -4,14 +4,22 @@ import sys
 import types
 import pytest
 
+from pyutilz.core.pythonlib import hardware
+
+
+@pytest.fixture(autouse=True)
+def fresh_cpu_probe():
+    """Forget the CPU flags read so far, and afterwards whatever a mocked probe has left."""
+    hardware._cpu_flags.cache_clear()
+    yield
+    hardware._cpu_flags.cache_clear()
+
 
 def _warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
     return [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
 
 
 def test_s04_cpuinfo_probe_failure_is_warned(monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
-    from pyutilz.core.pythonlib import hardware
-
     fake = types.ModuleType("cpuinfo")
 
     def _broken() -> dict:
@@ -25,8 +33,6 @@ def test_s04_cpuinfo_probe_failure_is_warned(monkeypatch: pytest.MonkeyPatch, ca
 
 
 def test_s04_missing_cpuinfo_stays_debug(monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
-    from pyutilz.core.pythonlib import hardware
-
     monkeypatch.setitem(sys.modules, "cpuinfo", None)  # import raises ImportError
     caplog.set_level(logging.DEBUG)
     assert hardware.check_cpu_flag("avx2") is False

@@ -4,7 +4,20 @@ on repeated calls because it is memoized for the process. Probes that need a rea
 
 from __future__ import annotations
 
+import sys
+import types
+
+import pytest
+
 from pyutilz.core.pythonlib import hardware
+
+
+@pytest.fixture()
+def fresh_cpu_probe():
+    """Forget the CPU flags read so far, and afterwards whatever a mocked probe has left."""
+    hardware._cpu_flags.cache_clear()
+    yield
+    hardware._cpu_flags.cache_clear()
 
 
 class TestNotebookDetection:
@@ -18,6 +31,26 @@ class TestCpuFlags:
 
     def test_the_default_probe_returns_a_bool(self):
         assert isinstance(hardware.check_cpu_flag("avx2"), bool)
+
+    def test_the_cpu_is_probed_once_however_many_flags_are_asked_for(self, fresh_cpu_probe, monkeypatch):
+        """One probe takes about 2 s, and building polars features asks several times per subgroup value."""
+        probes = []
+        monkeypatch.setitem(sys.modules, "cpuinfo", types.SimpleNamespace(get_cpu_info=lambda: probes.append(1) or {"flags": ["avx2", "sse4_2"]}))
+        assert [hardware.check_cpu_flag(flag) for flag in ("avx2", "sse4_2", "avx512f", "avx2")] == [True, True, False, True]
+        assert len(probes) == 1
+
+    def test_a_probe_that_failed_is_tried_again(self, fresh_cpu_probe, monkeypatch):
+        answers = iter([OSError("no memory"), {"flags": ["avx2"]}])
+
+        def probe():
+            answer = next(answers)
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+
+        monkeypatch.setitem(sys.modules, "cpuinfo", types.SimpleNamespace(get_cpu_info=probe))
+        assert hardware.check_cpu_flag("avx2") is False
+        assert hardware.check_cpu_flag("avx2") is True
 
 
 class TestCudaProbe:

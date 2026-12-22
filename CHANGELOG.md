@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `polarslib.cast_f64_to_f32(exclude=...)` leaves columns as they are; `build_aggregate_features_polars(fragile_features=[])` fills the list with the names of features that can be undefined.
 - `pyutilz.performance.gpu_hw_launch` reads the launch limits of the current card instead of assuming 48 KB and a 2048-thread SM: `shared_bytes_per_block(static)` (the opt-in shared-memory limit less a kernel's static part, 0 without a device), `opt_in_dynamic_shared(kernel, bytes)` (raises a cupy kernel's dynamic shared-memory cap, only upward, or says the device cannot give it), `numba_opt_in_dynamic_shared` and `numba_launchable_with_shared(dispatcher, args, bytes)` (the same for numba kernels, compiling the specialization first when the request is past the default), `device_resident_threads()` (SM count x threads an SM holds, the capacity a grid-stride grid is sized against) and `device_fill_blocks(kernel, block)` (blocks the kernel keeps resident on the whole device). A probe that read no device no longer blanks the cached limits for the rest of the process.
 
 - `pyutilz.dev.reflow_prose` (`python -m pyutilz.dev.reflow_prose [--check] [--width N] [--measure line|text] PATH...`): rejoins prose comments and docstrings hard-wrapped short to the project width.
@@ -65,6 +66,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `polarslib.build_aggregate_features_polars`: weighted means leave out the weight of a missing value and no longer overflow on small integers.
+- `polarslib.create_ts_features_polars(dtype=Float32)` keeps group keys, the time index and window boundaries as they are; large ids used to be merged.
+- `nans_filler` reaches every time-window feature that can be undefined; most used to get 0.0.
+- Time-weighted EWM features work together with `subgroups`, and the order of features no longer differs between runs.
 - `bin_numerical_columns` no longer puts large integers into the first bin, keeps Boolean, text and constant targets, and clips outliers despite many NaN.
 - `dagostino_k2` no longer reports p = 1 for samples with very light tails, and constant samples are recognised whatever their value.
 - `optimize_dtypes` no longer changes values: ids and dates beside a missing value, eight-digit decimals, texts such as versions, integer columns that share a name.

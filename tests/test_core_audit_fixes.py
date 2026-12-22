@@ -8,6 +8,7 @@ import pytest
 
 from pyutilz.core.matrix import CsrIndPtrConstructor, CsrRowColConstructor
 from pyutilz.core.pythonlib import check_cpu_flag, count_trailing_zeros, load_file, show_methods
+from pyutilz.core.pythonlib.hardware import _cpu_flags
 from pyutilz.core.serialization import serialize, str_to_class, unserialize
 
 # -------------------- F08: count_trailing_zeros --------------------
@@ -137,7 +138,15 @@ def test_show_methods_keeps_names_with_an_inner_double_underscore():
 # -------------------- F38: check_cpu_flag --------------------
 
 
-def test_check_cpu_flag_missing_flags_key_warns(monkeypatch, caplog):
+@pytest.fixture()
+def fresh_cpu_probe():
+    """Forget the CPU flags read so far, and afterwards whatever a mocked probe has left."""
+    _cpu_flags.cache_clear()
+    yield
+    _cpu_flags.cache_clear()
+
+
+def test_check_cpu_flag_missing_flags_key_warns(fresh_cpu_probe, monkeypatch, caplog):
     """A py-cpuinfo shape change must not be reported as "flag unsupported" in silence."""
     import cpuinfo
 
@@ -147,7 +156,7 @@ def test_check_cpu_flag_missing_flags_key_warns(monkeypatch, caplog):
     assert any("no 'flags' key" in r.getMessage() for r in caplog.records)
 
 
-def test_check_cpu_flag_reports_present_and_absent_flags_from_fixed_flag_set(monkeypatch):
+def test_check_cpu_flag_reports_present_and_absent_flags_from_fixed_flag_set(fresh_cpu_probe, monkeypatch):
     """Host-independent: a fixed flag list drives check_cpu_flag, so the result cannot depend on the CPU or on cpuinfo."""
     import cpuinfo
 

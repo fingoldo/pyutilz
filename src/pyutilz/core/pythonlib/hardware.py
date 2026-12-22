@@ -4,6 +4,8 @@ Split out of the historical flat ``pyutilz.core.pythonlib`` module; re-exported 
 package ``__init__`` to preserve the public import surface.
 """
 
+from typing import Optional
+
 from ._common import logger, lru_cache, os
 
 
@@ -81,8 +83,30 @@ def is_cuda_available() -> bool:
         return False
 
 
+@lru_cache(maxsize=1)
+def _cpu_flags() -> Optional[frozenset]:
+    """Instruction-set flags of this CPU, or None when py-cpuinfo ran but reported none.
+
+    Kept for the life of the process: the flags cannot change, and one py-cpuinfo call starts other processes and takes about
+    2 s on Windows. An exception is not kept, so a probe that failed once is tried again. Tests that mock ``cpuinfo`` must
+    call ``_cpu_flags.cache_clear()``.
+    """
+    import cpuinfo
+
+    info = cpuinfo.get_cpu_info()
+    flags = info.get("flags") if isinstance(info, dict) else None
+    if flags is None:
+        # py-cpuinfo returns {} on several platforms and under some virtualization, and its schema
+        # has changed across releases. That is NOT the same as "the CPU lacks this flag", and
+        # silently reporting it as such disables every SIMD fast path on a capable machine.
+        keys = sorted(info) if isinstance(info, dict) else type(info).__name__
+        logger.warning("py-cpuinfo reported no 'flags' key (info keys: %s); every CPU flag is taken as unsupported in this process", keys)
+        return None
+    return frozenset(flags)
+
+
 def check_cpu_flag(flag: str = "avx2") -> bool:
-    """Check if CPU supports a specific instruction set flag.
+    """Check if CPU supports a specific instruction set flag. The CPU is probed once per process.
 
     Args:
         flag: CPU flag to check (e.g., "avx2", "sse4_2", "avx512f")
@@ -91,9 +115,7 @@ def check_cpu_flag(flag: str = "avx2") -> bool:
         bool: True if flag is supported, False otherwise
     """
     try:
-        import cpuinfo
-
-        info = cpuinfo.get_cpu_info()
+        flags = _cpu_flags()
     except ImportError as e:
         logger.debug("CPU flag probe: py-cpuinfo not importable, flag %r reported unsupported: %s", flag, e)
         return False
@@ -101,11 +123,7 @@ def check_cpu_flag(flag: str = "avx2") -> bool:
         # The caller silently takes the non-SIMD path on False, so a real probe failure is a WARNING, as in is_cuda_available.
         logger.warning("Failed to probe CPU flag %r (%s: %s); reporting it as unsupported.", flag, type(e).__name__, e)
         return False
-    flags = info.get("flags") if isinstance(info, dict) else None
     if flags is None:
-        # py-cpuinfo returns {} on several platforms and under some virtualization, and its schema
-        # has changed across releases. That is NOT the same as "the CPU lacks this flag", and
-        # silently reporting it as such disables every SIMD fast path on a capable machine.
-        logger.warning("check_cpu_flag(%r): py-cpuinfo reported no 'flags' key (info keys: %s); assuming unsupported", flag, sorted(info) if isinstance(info, dict) else type(info).__name__)
+        logger.debug("CPU flag probe: no flags are known, %r reported unsupported", flag)
         return False
     return flag in flags

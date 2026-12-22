@@ -82,8 +82,14 @@ def test_check_cpu_flag_returns_false_and_logs_on_missing_flags_key(monkeypatch,
     """A cpuinfo payload missing the 'flags' key must be swallowed, not raised, and logged."""
     import cpuinfo
 
+    from pyutilz.core.pythonlib.hardware import _cpu_flags
+
     monkeypatch.setattr(cpuinfo, "get_cpu_info", lambda: {"brand_raw": "fake cpu"})
-    with caplog.at_level(logging.DEBUG, logger="pyutilz.core.pythonlib"):
-        result = check_cpu_flag("avx2")
+    _cpu_flags.cache_clear()
+    try:
+        with caplog.at_level(logging.DEBUG, logger="pyutilz.core.pythonlib"):
+            result = check_cpu_flag("avx2")
+    finally:
+        _cpu_flags.cache_clear()
     assert result is False
     assert any("avx2" in record.message for record in caplog.records)

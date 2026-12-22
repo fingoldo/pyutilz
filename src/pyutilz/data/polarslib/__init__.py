@@ -53,8 +53,9 @@ from .aggregations import (
     compute_concentrations,
     add_weighted_aggregates,
     build_aggregate_features_polars,
-    create_ts_features_polars,
 )
+
+from .ts_features import create_ts_features_polars
 
 from .binning import (
     _group_freqs,
@@ -79,7 +80,7 @@ from .frames import (
 # sees a real binding to delete instead of needing an unreliable ignore comment.
 # ----------------------------------------------------------------------------------------------------------------------------
 
-from . import columns, aggregations, binning, frames
+from . import columns, aggregations, binning, frames, ts_features
 
 # Deleting these bindings would make ``dir()`` depend on import ORDER rather than on a fixed
 # property of the module: any later access through the import system (a
@@ -88,7 +89,7 @@ from . import columns, aggregations, binning, frames
 # runs before that sees an AttributeError. A ``__dir__`` hook (PEP 562) reports the same
 # curated surface without ever removing the real attribute, so every access path stays
 # reliable no matter what has been imported first -- the idiom pyutilz.system.system uses.
-_SUBMODULE_NAMES = frozenset({"columns", "aggregations", "binning", "frames"})
+_SUBMODULE_NAMES = frozenset({"columns", "aggregations", "binning", "frames", "ts_features"})
 
 
 def __dir__() -> list:
