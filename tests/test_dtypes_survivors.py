@@ -10,16 +10,19 @@ from pyutilz.data.pandaslib import dtypes as dt
 
 
 class TestIdentifierLikeText:
-    @pytest.mark.parametrize("value", [" 12", "12 ", "+5", "01234", "-0501"])
+    @pytest.mark.parametrize("value", [" 12", "12 ", "+5", "01234", "-0501", "1_0"])
     def test_text_a_number_would_not_reproduce_is_flagged(self, value):
-        assert dt._has_identifier_like_text(pd.Series([value])) is True
+        assert dt._has_identifier_like_text([value], [int(value)]) is True
+        assert dt._has_identifier_like_text([value], [float(value)]) is True
 
-    @pytest.mark.parametrize("value", ["0", "10", "-0", "1 2", "7"])
+    @pytest.mark.parametrize("value", ["0", "10", "-7", "7"])
     def test_plain_numbers_are_not_flagged(self, value):
-        assert dt._has_identifier_like_text(pd.Series([value])) is False
+        assert dt._has_identifier_like_text([value], [int(value)]) is False
+        assert dt._has_identifier_like_text([value], [float(value)]) is False
 
-    def test_nulls_are_ignored(self):
-        assert dt._has_identifier_like_text(pd.Series([None, "5"])) is False
+    def test_values_that_are_not_text_are_ignored(self):
+        assert dt._has_identifier_like_text([7, "5"], [7, 5]) is False
+        assert dt._has_identifier_like_text([7, 5], [7, 5]) is False
 
 
 class TestPromoteColumnToInt64:
@@ -281,43 +284,47 @@ class TestBuildConversions:
 
 class TestFloatPrecisionOk:
     def test_a_value_within_float32_range_and_precision_passes(self):
-        assert dt._float_precision_ok(_float_df([1.5, 2.25]), "x", 32, "float64", {}, False, False) is True
+        assert dt._float_precision_ok(_float_df([1.5, 2.25]), "x", 32, False, False) is True
 
     def test_a_value_losing_float32_precision_is_rejected_by_the_mantissa_check(self):
-        assert dt._float_precision_ok(_float_df([123456.789]), "x", 32, "float64", {}, False, False) is False
+        assert dt._float_precision_ok(_float_df([123456.789]), "x", 32, False, False) is False
 
     def test_the_mantissa_check_rejects_large_identifier_like_floats(self):
-        assert dt._float_precision_ok(_float_df([2.205001270000e9]), "x", 32, "float64", {}, False, False) is False
+        assert dt._float_precision_ok(_float_df([2.205001270000e9]), "x", 32, False, False) is False
 
     def test_the_exact_round_trip_rejects_a_value_the_mantissa_check_accepts(self):
-        assert dt._float_precision_ok(_float_df([0.1]), "x", 32, "float64", {}, False, False) is True
-        assert dt._float_precision_ok(_float_df([0.1]), "x", 32, "float64", {}, False, True) is False
+        assert dt._float_precision_ok(_float_df([0.1]), "x", 32, False, False) is True
+        assert dt._float_precision_ok(_float_df([0.1]), "x", 32, False, True) is False
 
     def test_an_exact_value_passes_the_round_trip(self):
-        assert dt._float_precision_ok(_float_df([3.0]), "x", 32, "float64", {}, False, True) is True
+        assert dt._float_precision_ok(_float_df([3.0]), "x", 32, False, True) is True
 
     def test_the_precision_loss_is_logged_when_verbose(self, recording_logger):
-        dt._float_precision_ok(_float_df([123456.789]), "x", 32, "float64", {}, True, False)
+        dt._float_precision_ok(_float_df([123456.789]), "x", 32, True, False)
         assert recording_logger.infos == [("Column %s can't be converted to float%s due to precision loss.", "x", 32)]
 
     def test_the_round_trip_failure_is_logged_when_verbose(self, recording_logger):
-        dt._float_precision_ok(_float_df([0.1]), "x", 32, "float64", {}, True, True)
+        dt._float_precision_ok(_float_df([0.1]), "x", 32, True, True)
         assert recording_logger.infos == [("Column %s can't be converted to float%s: float64 round-trip is not exact.", "x", 32)]
 
     def test_the_precision_loss_is_silent_by_default(self, recording_logger):
-        dt._float_precision_ok(_float_df([123456.789]), "x", 32, "float64", {}, False, False)
+        dt._float_precision_ok(_float_df([123456.789]), "x", 32, False, False)
         assert recording_logger.infos == []
 
 
 class TestPrecisionMantissaKillers:
     def test_a_tiny_value_survives_the_float32_mantissa_rounding(self):
-        assert dt._float_precision_ok(_float_df([1e-20]), "x", 32, "float64", {}, False, False) is True
+        assert dt._float_precision_ok(_float_df([1e-20]), "x", 32, False, False) is True
 
-    def test_a_float16_mantissa_check_accepts_a_value_with_a_long_fraction(self):
-        assert dt._float_precision_ok(_float_df([268139.9586948864]), "x", 16, "float64", {}, False, False) is True
+    def test_a_value_beyond_the_range_of_the_target_is_rejected(self):
+        assert dt._float_precision_ok(_float_df([268139.9586948864]), "x", 16, False, False) is False
+
+    def test_a_value_that_the_target_rounds_to_zero_is_rejected(self):
+        assert dt._float_precision_ok(_float_df([1e-50, 1.5]), "x", 32, False, False) is False
+        assert dt._float_precision_ok(_float_df([5e-324, 1.5]), "x", 32, False, False) is False
 
     def test_nan_entries_do_not_fail_the_exact_round_trip(self):
-        assert dt._float_precision_ok(_float_df([1.5, np.nan]), "x", 32, "float64", {}, False, True) is True
+        assert dt._float_precision_ok(_float_df([1.5, np.nan]), "x", 32, False, True) is True
 
 
 class _Range:
@@ -326,14 +333,14 @@ class _Range:
         self.max = hi
 
 
-def _pick(values, type_name, cur_power, col="x", float_fields=(), ensure=True, exact=False, verbose=False, src="int64"):
+def _pick(values, type_name, cur_power, col="x", float_fields=(), ensure=True, exact=False, verbose=False):
     df = pd.DataFrame({col: values})
     powers = [16, 32, 64] if type_name == "float" else [8, 16, 32, 64]
     if type_name == "float":
         topvals = [np.finfo("float" + str(p)) for p in powers]
     else:
         topvals = [np.iinfo(type_name + str(p)) for p in powers]
-    return dt._select_target_power(df, col, _Range(min(values), max(values)), type_name, powers, topvals, cur_power, src, list(float_fields), {}, ensure, exact, verbose)
+    return dt._select_target_power(df, col, _Range(min(values), max(values)), type_name, powers, topvals, cur_power, list(float_fields), ensure, exact, verbose)
 
 
 class TestSelectTargetPower:
@@ -362,11 +369,11 @@ class TestSelectTargetPower:
         assert _pick([0.0, 100.0], "int", 64, col="x", float_fields=["x"]) == 8
 
     def test_the_float_precision_check_rejects_a_value_that_does_not_round_trip(self):
-        assert _pick([0.1], "float", 64, src="float64", exact=True) is None
+        assert _pick([0.1], "float", 64, exact=True) is None
 
     def test_the_exact_flag_is_not_confused_with_verbose(self):
-        assert _pick([0.1], "float", 64, src="float64", exact=True, verbose=False) is None
-        assert _pick([0.1], "float", 64, src="float64", exact=False, verbose=True) == 16
+        assert _pick([0.1], "float", 64, exact=True, verbose=False) is None
+        assert _pick([0.1], "float", 64, exact=False, verbose=True) == 16
 
 
 class TestRecordConversion:
@@ -414,7 +421,7 @@ class TestRecordConversion:
 
 class TestFloatFieldStopsAtItsOwnPower:
     def test_a_float_column_out_of_range_for_every_smaller_float_type_stops_at_its_current_power(self):
-        assert _pick([1e300], "float", 64, src="float64", float_fields=["x"], ensure=False) is None
+        assert _pick([1e300], "float", 64, float_fields=["x"], ensure=False) is None
 
 
 class TestOptimizeDtypesDefaults:

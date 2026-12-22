@@ -33,24 +33,24 @@ class TestFindPossiblyIntegerFloatsSurvivors:
 
 
 class TestFloat32PrecisionSurvivors:
-    """The float32 precision check looks at the mantissa to seven digits, after rounding the tail to five (dtypes.py 253).
-    A tail of 4e-7 rounds away and is accepted; a tail of 4e-5 survives the rounding and is rejected."""
+    """The float32 precision check compares the value with the decimal that float32 shows for it, to twelve places of the mantissa.
+    A tail under 5e-13 is arithmetic noise and is accepted; a longer one is a digit float32 would lose."""
 
     def test_a_tail_that_rounds_away_at_float32_precision_is_accepted(self):
         df = pd.DataFrame({"c": [1.23456780000004]})
-        assert dt._float_precision_ok(df, "c", 32, "float64", {}, False, False) is True
+        assert dt._float_precision_ok(df, "c", 32, False, False) is True
 
     def test_a_tail_just_under_the_mantissa_rounding_boundary_is_accepted(self):
         df = pd.DataFrame({"c": [1.23456780000049]})
-        assert dt._float_precision_ok(df, "c", 32, "float64", {}, False, False) is True
+        assert dt._float_precision_ok(df, "c", 32, False, False) is True
 
-    def test_a_tail_that_rounds_up_at_the_mantissa_step_is_rejected(self):
-        df = pd.DataFrame({"c": [1.234567800000497]})
-        assert dt._float_precision_ok(df, "c", 32, "float64", {}, False, False) is False
+    def test_a_tail_just_over_the_mantissa_rounding_boundary_is_rejected(self):
+        df = pd.DataFrame({"c": [1.23456780000051]})
+        assert dt._float_precision_ok(df, "c", 32, False, False) is False
 
     def test_a_tail_that_survives_float32_rounding_is_rejected(self):
         df = pd.DataFrame({"c": [1.234567800004]})
-        assert dt._float_precision_ok(df, "c", 32, "float64", {}, False, False) is False
+        assert dt._float_precision_ok(df, "c", 32, False, False) is False
 
 
 class TestClassifyObjectLikeColumnsSurvivors:

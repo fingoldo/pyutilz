@@ -96,14 +96,14 @@ class TestMemory:
 
 class TestIdentifierLikeText:
     def test_a_leading_zero_marks_an_identifier(self):
-        assert dtypes._has_identifier_like_text(pd.Series(["007", "123"])) is True
+        assert dtypes._has_identifier_like_text(["007", "123"], [7, 123]) is True
 
     def test_surrounding_whitespace_marks_an_identifier(self):
-        assert dtypes._has_identifier_like_text(pd.Series([" 12"])) is True
+        assert dtypes._has_identifier_like_text([" 12"], [12]) is True
 
     def test_plain_numbers_are_not_identifiers(self):
-        assert dtypes._has_identifier_like_text(pd.Series([1, 2])) is False
-        assert dtypes._has_identifier_like_text(pd.Series(["1.5", "2"])) is False
+        assert dtypes._has_identifier_like_text([1, 2], [1, 2]) is False
+        assert dtypes._has_identifier_like_text(["1.5", "2"], [1.5, 2.0]) is False
 
 
 class TestOptimizeDtypes:

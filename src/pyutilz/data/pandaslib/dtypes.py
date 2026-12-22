@@ -4,8 +4,8 @@ Split out of the historical flat ``pyutilz.data.pandaslib`` module; re-exported
 from the package ``__init__`` to preserve the public import surface.
 """
 
-import re
-from typing import Callable
+import math
+from typing import Callable, Iterator, List
 
 from ._common import (
     Any,
@@ -21,22 +21,42 @@ from ._common import (
     logger,
 )
 
-# Formatting that a number would not reproduce: a leading zero before another digit ("01234", "-0501"),
-# leading/trailing whitespace, or an explicit "+" sign. Anchored alternatives, so it is a cheap scan.
-_IDENTIFIER_LIKE_TEXT_RE = re.compile(r"^\s|\s$|^\+|^-?0\d")
+_LOWEST_POWER = -323  # the smallest power of ten that is not zero as float64
+_POWERS_OF_TEN = np.array([float(f"1e{power}") for power in range(_LOWEST_POWER, 309)])
 
 
-def _has_identifier_like_text(series: pd.Series) -> bool:
-    """True if any non-null value of ``series`` carries text an equivalent number would not reproduce.
+def _has_identifier_like_text(values: Sequence[Any], numbers: Sequence[Any]) -> bool:
+    """True if ``numbers``, cast from ``values`` and all written in one style, would not give every text among the values back.
 
-    Such a column is an identifier that happens to be spelled with digits (zip code, zero-padded
-    account/customer id, phone number, EAN/ISBN), not a quantity: casting it to an integer is a
-    lossy rewrite of the data, not the storage optimization :func:`optimize_dtypes` promises.
+    Such a column is an identifier or a label that happens to be spelled with digits (zip code, phone number, 20-digit id, version 1.10), not a quantity: casting
+    it to a number is a lossy rewrite of the data, not the storage optimization :func:`optimize_dtypes` promises.
 
-    Only ever consulted for a column whose numeric cast already succeeded, so the scan stays off the
-    hot path for ordinary free-text columns (which the cast rejects on their first non-numeric value).
+    The styles are whole numbers, the shortest form of a float with or without its ``.0``, 17 significant digits, and a fixed count of decimals (prices).
     """
-    return any(_IDENTIFIER_LIKE_TEXT_RE.search(str(value)) is not None for value in series.dropna())
+    first = next((value for value in values if isinstance(value, str)), None)
+    if first is None:
+        return False
+    styles: List[Callable[[Any], str]] = [str]
+    if isinstance(numbers[0], float):
+        if not all(map(math.isfinite, numbers)):
+            return True  # the words "nan" and "inf"
+        decimals = len(first.lower().partition("e")[0].partition(".")[2])
+        styles.append(lambda number: str(int(number)) if number.is_integer() else str(number))
+        styles += [("{:" + spec + "}").format for spec in (".17g", f".{decimals}f", f".{decimals}e", f".{decimals}E")]
+    return not any(all(style(number) == value for value, number in zip(values, numbers) if isinstance(value, str)) for style in styles)
+
+
+def _refuse_changed_values(series: pd.Series, numbers: pd.Series, col: Any, reason: str) -> None:
+    """Raise ValueError when ``numbers``, cast from the object column ``series``, do not say what the column said; nulls are not compared.
+
+    A fraction may lose the digits a float64 does not have (``Decimal("0.1")``); a whole number, which may be an id, must stay as it is.
+    """
+    known = series.notna() & ~series.duplicated()
+    before, after = series[known].tolist(), numbers[known].tolist()
+    if _has_identifier_like_text(before, after):
+        raise ValueError(f"Column {col} holds identifier-like text; casting it to a number would lose formatting")
+    if any(value != number and (isinstance(number, int) or value % 1 == 0) for value, number in zip(before, after) if not isinstance(value, str)):
+        raise ValueError(f"Column {col} {reason}")
 
 
 def set_df_columns_types(df: pd.DataFrame, types_dict: dict) -> None:
@@ -96,16 +116,29 @@ def _promote_object_columns(
     inplace: bool,
     verbose: bool,
 ) -> None:
-    """Retype every object/string column of ``df`` in place: int64, else float64, else category.
+    """Retype every object/string column of ``df`` in place: bool, else int64, else float64, else category.
 
     Mutates ``old_dtypes``/``int_fields``/``float_fields`` for a numeric promotion (the size
     reduction pass downstream reads them back) and ``new_dtypes`` for a category one. Columns with
     more than ``max_categories`` distinct values, and anything the casts reject, are left alone.
+    So are the columns of a frame without rows: nothing in them shows what they hold.
     """
+    if not len(df):
+        return
     # Iterate a snapshot: the promotions below overwrite the current column's entry, and a snapshot makes that explicit.
     for col, the_type in list(old_dtypes.items()):
         if "object" in the_type or "str" in the_type or "string" in the_type:
             if col in skip_columns:
+                continue
+
+            known = df[col].notna()
+            booleans = pd.api.types.infer_dtype(df[col], skipna=True) == "boolean"
+            if booleans and known.all():
+                df[col] = df[col].astype(bool)
+                old_dtypes[col] = "bool"
+                continue
+            if booleans or not known.any():  # a number would print True as 1.0, and would make a text column out of nothing
+                _promote_column_to_category(df, col, the_type, new_dtypes, max_categories, inplace, verbose)
                 continue
 
             # first try to int64, then to float64, then to category
@@ -121,25 +154,17 @@ def _promote_object_columns(
 def _promote_column_to_int64(df: pd.DataFrame, col: Any, old_dtypes: dict, int_fields: list) -> None:
     """Cast an object column to int64 in place, raising if it is fractional or identifier-like text."""
     candidate = df[col].astype(np.int64)
-    # np.int64 cast silently truncates fractional floats (3.5 -> 3) instead of raising,
-    # so verify the round-trip is exactly equal to the original values before accepting it.
-    if not (candidate.astype(np.float64) == df[col].astype(np.float64)).all():
-        raise ValueError(f"Column {col} contains fractional values; cannot be int64")
-    # That round-trip compares VALUES, so textual detail a number reproduces identically
-    # (a leading zero above all) passes it and is then thrown away. Such a column is an
-    # identifier spelled with digits, not a quantity; leave it to the category branch.
-    if _has_identifier_like_text(df[col]):
-        raise ValueError(f"Column {col} holds identifier-like text; casting it to a number would lose formatting")
+    # np.int64 cast silently truncates fractional floats (3.5 -> 3) instead of raising, so the result has to be compared with the original values.
+    _refuse_changed_values(df[col], candidate, col, "contains fractional values; cannot be int64")
     df[col] = candidate
     old_dtypes[col] = "int64"
     int_fields.append(col)
 
 
 def _promote_column_to_float64(df: pd.DataFrame, col: Any, old_dtypes: dict, float_fields: list) -> None:
-    """Cast an object column to float64 in place, raising if it is identifier-like text."""
+    """Cast an object column to float64 in place, raising if it is identifier-like text or holds a whole number that float64 rounds."""
     as_float = df[col].astype(np.float64)
-    if _has_identifier_like_text(df[col]):
-        raise ValueError(f"Column {col} holds identifier-like text; casting it to a number would lose formatting")
+    _refuse_changed_values(df[col], as_float, col, "contains whole numbers beyond float64 precision; cannot be float64")
     df[col] = as_float
     old_dtypes[col] = "float64"
     float_fields.append(col)
@@ -174,15 +199,19 @@ def _promote_column_to_category(
 
 
 def _bucket_fields(df: pd.DataFrame, skip_columns: Sequence, old_dtypes: Dict[Any, str]) -> tuple:
-    """Record each non-skipped column's dtype name and return ``(int_fields, float_fields)``."""
+    """Record each non-skipped column's dtype name and return ``(int_fields, float_fields)``, the columns of plain numpy numbers.
+
+    An extension dtype is not among them, whatever its name contains: ``interval``, ``Sparse[int64, 0]``, ``int64[pyarrow]``.
+    """
     int_fields: list = []
     float_fields: list = []
     for field, the_type in df.dtypes.to_dict().items():
         if field not in skip_columns:
             old_dtypes[field] = the_type.name
-            if "int" in the_type.name:
+            kind = the_type.kind if isinstance(the_type, np.dtype) else ""
+            if kind in ("i", "u"):
                 int_fields.append(field)
-            elif "float" in the_type.name:
+            elif kind == "f":
                 float_fields.append(field)
     return int_fields, float_fields
 
@@ -230,48 +259,62 @@ def _build_conversions(
     return conversions
 
 
+def _value_blocks(values: np.ndarray, size: int = 1 << 16) -> Iterator[np.ndarray]:
+    """The non-null values, a cache-sized block at a time, so a check that fails early costs nothing on a long column."""
+    for start in range(0, len(values), size):
+        block = values[start : start + size]
+        yield block[~np.isnan(block)]
+
+
+def _is_exact_as_float(values: np.ndarray, p: int) -> bool:
+    """True when every value comes back unchanged from float``p``."""
+    with np.errstate(over="ignore"):
+        return all(np.array_equal(block.astype(f"float{p}"), block) for block in _value_blocks(values))
+
+
+def _is_decimal_as_float(values: np.ndarray, p: int) -> bool:
+    """True when the column cast to float``p`` and rounded to one count of significant digits is the column again, so no two values become one.
+
+    The counts tried are those a float``p`` can carry, 6 to 8 for float32. A difference past the 13th digit is the noise of float64 arithmetic
+    (0.1 + 0.2) and does not count; a float32 column has its noise from the 6th.
+    """
+    noise = 12 if values.dtype.itemsize >= 8 else 5
+    carried = np.finfo(f"float{p}").precision
+    decimals = [carried - 1, carried, carried + 1]  # after the point of a mantissa, which has one digit before it
+    for block in _value_blocks(values):
+        block = block[block != 0]
+        with np.errstate(over="ignore"):
+            cast = block.astype(f"float{p}").astype(np.float64)
+        power = np.floor(np.log10(np.abs(block))).astype(np.int64)
+        scale = _POWERS_OF_TEN[np.maximum(power, _LOWEST_POWER) - _LOWEST_POWER]
+        mantissa, cast_mantissa = block / scale, cast / scale
+        decimals = [count for count in decimals if not np.round(np.abs(np.round(cast_mantissa, count) - mantissa), noise).any()]
+        if not decimals:
+            return False
+    return True
+
+
 def _float_precision_ok(
     df: pd.DataFrame,
     col: Any,
     p: int,
-    src_dtype: str,
-    mantissas: Dict[Any, Any],
     verbose: bool,
     exact_float_roundtrip: bool,
 ) -> bool:
     """Return True when float column ``col`` survives a downcast to float``p`` without losing precision."""
-    # need to ensure we are not losing precision! np.array([2.205001270000e09]).astype(np.float32) must not pass here, for example.
-    if col not in mantissas:
-        values = df[col].values
-        # invalid="ignore" also suppresses the "invalid value encountered in
-        # divide" RuntimeWarning from 0.0/0.0 (exact 0.0 values: log10(0)==-inf,
-        # 10**-inf==0.0) -- a different warning category than "divide", which
-        # errstate(divide=...) alone doesn't cover. The resulting NaN is already
-        # masked out downstream via np.ma.array, so this only silences noise.
-        with np.errstate(divide="ignore", invalid="ignore"):
-            _, int_part = np.modf(np.log10(np.abs(values)))
-            mantissa = np.round(values / 10**int_part, np.finfo(src_dtype).precision - 1)
-
-        mantissas[col] = mantissa
-    else:
-        mantissa = mantissas[col]
-
-    fract_part, _ = np.modf(mantissa * 10 ** (np.finfo("float" + str(p)).precision + 1))
-    fract_part, _ = np.modf(np.round(fract_part, np.finfo("float" + str(p)).precision - 1))
-    if (np.ma.array(fract_part, mask=np.isnan(fract_part)) != 0).any():  # masking so that NaNs do not count
-        if verbose:
-            logger.info("Column %s can't be converted to float%s due to precision loss.", col, p)
-        return False
+    values = df[col].to_numpy()
+    if _is_exact_as_float(values, p):
+        return True
     if exact_float_roundtrip:
-        # The mantissa heuristic above rounds to 15 significant decimals, so
-        # differences living in float64's last bits are erased BEFORE it looks;
-        # near-tied values used as ranking keys would silently become exact ties.
-        orig = df[col].values
-        if not np.array_equal(orig.astype("float" + str(p)).astype(np.float64), orig.astype(np.float64), equal_nan=True):
-            if verbose:
-                logger.info("Column %s can't be converted to float%s: float64 round-trip is not exact.", col, p)
-            return False
-    return True
+        if verbose:
+            logger.info("Column %s can't be converted to float%s: float64 round-trip is not exact.", col, p)
+        return False
+    # Whole numbers beside a missing value are ids, dates like 20240115, counts: a rounded one is another id.
+    if any((block != np.rint(block)).any() for block in _value_blocks(values)) and _is_decimal_as_float(values, p):
+        return True
+    if verbose:
+        logger.info("Column %s can't be converted to float%s due to precision loss.", col, p)
+    return False
 
 
 def _select_target_power(
@@ -282,9 +325,7 @@ def _select_target_power(
     powers: Sequence[int],
     topvals: Any,
     cur_power: int,
-    src_dtype: str,
     float_fields: list,
-    mantissas: Dict[Any, Any],
     ensure_float64_precision: bool,
     exact_float_roundtrip: bool,
     verbose: bool,
@@ -294,9 +335,8 @@ def _select_target_power(
         if p >= cur_power and not (col in float_fields and type_name != "float"):
             break
         if r.max <= topvals[j].max and r.min >= topvals[j].min:
-            if ensure_float64_precision and type_name == "float":
-                if not _float_precision_ok(df, col, p, src_dtype, mantissas, verbose, exact_float_roundtrip):
-                    return None
+            if ensure_float64_precision and type_name == "float" and not _float_precision_ok(df, col, p, verbose, exact_float_roundtrip):
+                continue  # float32 may do where float16 does not
             return p
     return None
 
@@ -330,7 +370,6 @@ def _reduce_group(
     new_dtypes: Dict[Any, str],
     float_fields: list,
     uint_fields: list,
-    mantissas: Dict[Any, Any],
     skip_halffloat: bool,
     ensure_float64_precision: bool,
     exact_float_roundtrip: bool,
@@ -356,8 +395,7 @@ def _reduce_group(
 
     for r in min_max.itertuples():
         col = r.Index
-        src_dtype = old_dtypes[col]
-        cur_power = int(src_dtype.replace("uint", "").replace("int", "").replace("float", ""))
+        cur_power = int(old_dtypes[col].replace("uint", "").replace("int", "").replace("float", ""))
         p = _select_target_power(
             df,
             col,
@@ -366,9 +404,7 @@ def _reduce_group(
             powers,
             topvals,
             cur_power,
-            src_dtype,
             float_fields,
-            mantissas,
             ensure_float64_precision,
             exact_float_roundtrip,
             verbose,
@@ -399,12 +435,16 @@ def optimize_dtypes(
     below has to materialize its candidate columns (the size-reduction pass reads them back), so
     it runs on a copy rather than writing through to the original as it used to.
 
-    ``ensure_float64_precision`` compares mantissas rounded to float64's 15 significant decimal
-    digits, i.e. it protects decimal-repr fidelity, NOT bit-exactness: two float64 values differing
-    only in their last few bits look identical to it and can be collapsed by a float32 downcast.
-    Pass ``exact_float_roundtrip=True`` to additionally require a bit-exact float32->float64
-    round-trip (much stricter -- it also rejects ordinary decimals like 0.1, which the decimal
-    heuristic deliberately accepts).
+    ``ensure_float64_precision`` keeps a float column as it is unless the smaller type holds every value
+    exactly or, in a column with fractions, as a decimal: the cast column rounded to 6, 7 or 8 significant
+    digits is the old one. So 0.1 and 99999.99 go to float32, 999999.99 does not, and a whole number (an id,
+    or a date such as 20240115 beside a missing value) never changes. This is decimal fidelity, NOT
+    bit-exactness: float64 values differing only past the 13th digit count as one and can be collapsed.
+    Pass ``exact_float_roundtrip=True`` to require a bit-exact float32->float64 round-trip of every value
+    (much stricter -- it also rejects ordinary decimals like 0.1).
+
+    A text column becomes a number only when the numbers, written in one style, give every text back:
+    versions (1.9, 1.10), 20-digit ids and "1e5" stay text or become a category.
     """
 
     # -----------------------------------------------------------------------------------------------------------------------------------------------------
@@ -413,6 +453,28 @@ def optimize_dtypes(
 
     if not inplace:
         df = df.copy()
+
+    labels = df.columns
+    if not labels.is_unique:
+        # A repeated label selects all its columns at once, and one dtype cannot fit them all: work under positions, then put the labels back.
+        df.columns = pd.RangeIndex(len(labels))
+        try:
+            return optimize_dtypes(
+                df,
+                max_categories=max_categories,
+                reduce_size=reduce_size,
+                float_to_int=float_to_int,
+                float_to_float=float_to_float,
+                skip_columns=[position for position, label in enumerate(labels) if label in skip_columns],
+                use_uint=use_uint,
+                verbose=verbose,
+                inplace=True,
+                skip_halffloat=skip_halffloat,
+                ensure_float64_precision=ensure_float64_precision,
+                exact_float_roundtrip=exact_float_roundtrip,
+            )
+        finally:
+            df.columns = labels
 
     old_dtypes: Dict[Any, str] = {}
     new_dtypes: Dict[Any, str] = {}
@@ -430,7 +492,6 @@ def optimize_dtypes(
     # -----------------------------------------------------------------------------------------------------------------------------------------------------
 
     if reduce_size:
-        mantissas: Dict[Any, Any] = {}
         uint_fields: list = []
         conversions = _build_conversions(df, int_fields, float_fields, use_uint, float_to_int, float_to_float)
         for fields, type_name in tqdmu(conversions, desc="size reduction", leave=False):
@@ -444,7 +505,6 @@ def optimize_dtypes(
                     new_dtypes,
                     float_fields,
                     uint_fields,
-                    mantissas,
                     skip_halffloat,
                     ensure_float64_precision,
                     exact_float_roundtrip,
@@ -544,8 +604,9 @@ FLOAT32_EXACT_INT_LIMIT = 2**24
 def _int_cols_beyond_float32_mantissa(df: pd.DataFrame, cols: Sequence[Any]) -> list:
     """Return the integer columns in ``cols`` whose non-null values exceed ``FLOAT32_EXACT_INT_LIMIT`` in magnitude."""
     lossy: list = []
-    for col in cols:
-        series = df[col]
+    for col, series in df.items():
+        if col not in cols:
+            continue
         hi, lo = series.max(), series.min()
         if pd.notna(hi) and pd.notna(lo) and (int(hi) > FLOAT32_EXACT_INT_LIMIT or int(lo) < -FLOAT32_EXACT_INT_LIMIT):
             lossy.append(col)
@@ -628,7 +689,7 @@ def ensure_dataframe_float32_convertability(
             if verbose:
                 logger.info("Converting %s numeric columns to float32", len(numeric_cols))
             _warn_lossy_float32_int_columns(df, df.select_dtypes(include=["uint32", "int32", "int64", "uint64"]).columns)
-            df[numeric_cols] = df[numeric_cols].astype(np.float32)
+            df = df.astype(dict.fromkeys(numeric_cols, np.float32))
 
         # --- PyArrow-backed dtypes ---
         if arrow_backed.any():
@@ -659,8 +720,4 @@ def convert_float64_to_float32(df: pd.DataFrame) -> pd.DataFrame:
     Lossy by design: float32 rounds to about 7 significant digits and overflows beyond ~3.4e38. Integer columns are not
     touched here; use ensure_dataframe_float32_convertability for that, which warns about integers beyond 2**24.
     """
-    df = df.copy()
-    float64_cols = df.select_dtypes(include=["float64"]).columns
-    for col in float64_cols:
-        df[col] = df[col].astype(np.float32)
-    return df
+    return df.astype(dict.fromkeys(df.select_dtypes(include=["float64"]).columns, np.float32))

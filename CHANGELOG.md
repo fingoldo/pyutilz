@@ -65,6 +65,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `optimize_dtypes` no longer changes values: ids and dates beside a missing value, eight-digit decimals, texts such as versions, integer columns that share a name.
 - `ClaudeCodeProvider` (SDK path) on Windows with an npm-installed CLI: cmd.exe cut the command at the first newline of the system prompt, so the model, the disabled tools and the MCP restriction were lost, the user's default model answered, and text after an `&` could run as a command. The system prompt now always goes through a file, on every platform, and a `claude.cmd` command with a shell-significant argument is refused.
 - `ClaudeCodeProvider` raises `ClaudeCodeModelMismatchError` when the answer was written by another model than the requested one (also after the CLI's own fallback on a refusal); before, that text was returned as the requested model's answer.
 - `ClaudeCodeProvider` (SDK path) on Windows: a system prompt that pushed the `claude` command line past the 32,767-character CreateProcess limit failed with `WinError 206`; above 24,000 characters the prompt now goes through a content-addressed `--system-prompt-file` (`claude_code_cli.system_prompt_argv_to_file`, `cached_system_prompt_file`).
