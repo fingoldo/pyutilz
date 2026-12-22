@@ -66,6 +66,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `read_stats_from_multiple_files(delete_after=True)` no longer deletes its own joint file when that lies in the source folder; repeated calls accumulate.
+- `read_stats_from_multiple_files` reads files in name order, reads none for `max_files=0`, and ignores the folder's own name when matching `exclude`.
+- `load_df` and `read_stats_from_multiple_files` refuse a pickle that does not match the `.sha256` file beside it.
 - `polarslib.build_aggregate_features_polars`: weighted means leave out the weight of a missing value and no longer overflow on small integers.
 - `polarslib.create_ts_features_polars(dtype=Float32)` keeps group keys, the time index and window boundaries as they are; large ids used to be merged.
 - `nans_filler` reaches every time-window feature that can be undefined; most used to get 0.0.

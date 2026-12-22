@@ -389,8 +389,8 @@ class TestReadStatsCollectCall:
     def test_the_collection_receives_its_arguments_in_declared_order(self, monkeypatch):
         calls: list = []
 
-        def spy(*args):
-            calls.append(args)
+        def spy(*args, **kwargs):
+            calls.append((args, kwargs))
             return [], []
 
         monkeypatch.setattr(io_ops, "_collect_frames", spy)
@@ -410,7 +410,7 @@ class TestReadStatsCollectCall:
             min_size_improvement_percent=0.2,
             min_size_improvement=3.0,
         )
-        assert calls == [("f", "*.x", 7, "skip", "read_csv", True, False, 0.2, 3.0, "to_csv", "csv", "src", None)]
+        assert calls == [(("f", "*.x", 7, "skip", "read_csv", True, False, 0.2, 3.0, "to_csv", "csv", "src", None), {"joint_path": "j.csv"})]
 
 
 class TestReadStatsBranches:
