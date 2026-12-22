@@ -73,6 +73,34 @@ class TestDagostinoK2:
         assert k2 == pytest.approx(ref_k2, rel=1e-6)
         assert p == pytest.approx(ref_p, rel=1e-4, abs=1e-6)
 
+    @pytest.mark.parametrize("shape", ["two points", "two humps", "arcsine", "uniform"])
+    @pytest.mark.parametrize("n", [20, 1000])
+    def test_matches_scipy_normaltest_on_samples_with_light_tails(self, shape, n):
+        """Below an excess kurtosis of about -1.3 the denominator of the kurtosis transform is negative."""
+        rng = np.random.default_rng(11)
+        half = n // 2
+        x = {
+            "two points": np.repeat([-1.0, 1.0], [half - 1, half + 1]),
+            "two humps": np.concatenate([rng.normal(-3.0, 1.0, half), rng.normal(3.0, 1.0, half)]),
+            "arcsine": np.cos(np.pi * rng.random(n)),
+            "uniform": rng.random(n),
+        }[shape]
+        k2, p, z_skew, z_kurt = dagostino_k2(x)
+        ref_k2, ref_p = sp_stats.normaltest(x)
+        assert k2 == pytest.approx(ref_k2, rel=1e-9)
+        assert p == pytest.approx(ref_p, rel=1e-9)
+        assert z_skew == pytest.approx(sp_stats.skewtest(x).statistic, rel=1e-9, abs=1e-12)
+        assert z_kurt == pytest.approx(sp_stats.kurtosistest(x).statistic, rel=1e-9)
+
+    def test_an_exactly_symmetric_sample_has_no_skewness_score(self):
+        """scipy puts 1 in place of a skewness of exactly 0, which gives a score of about 1; 0 is the value of the transform."""
+        x = np.tile([-1.0, 1.0], 500)
+        k2, p, z_skew, z_kurt = dagostino_k2(x)
+        assert z_skew == 0.0
+        assert z_kurt == pytest.approx(sp_stats.kurtosistest(x).statistic, rel=1e-9)
+        assert k2 == pytest.approx(z_kurt**2)
+        assert p == 0.0
+
     def test_below_minimum_n_returns_nan(self):
         x = np.arange(19, dtype=np.float64)
         result = dagostino_k2(x)
@@ -86,6 +114,27 @@ class TestDagostinoK2:
         assert p == 1.0
         assert z_skew == 0.0
         assert z_kurt == 0.0
+
+
+class TestConstantSample:
+    """A constant whose mean is rounded has a variance of about 1e-34, not 0."""
+
+    @pytest.mark.parametrize(("value", "n"), [(0.1, 1000), (0.3, 30), (-1.7, 50)])
+    def test_every_function_recognises_it(self, value, n):
+        x = np.full(n, value)
+        assert dagostino_k2(x) == (0.0, 1.0, 0.0, 0.0)
+        assert all(math.isnan(v) for v in anderson_darling_normal(x))
+        result = normality_verdict(x)
+        assert result["verdict"] == "degenerate (zero variance)"
+        assert result["reject_normal"] is False
+
+    @pytest.mark.parametrize("bad", [np.nan, np.inf])
+    @pytest.mark.parametrize("position", [0, 7])
+    def test_a_value_that_is_not_finite_still_gives_nan(self, bad, position):
+        x = np.full(50, 0.1)
+        x[position] = bad
+        assert math.isnan(dagostino_k2(x)[0])
+        assert math.isnan(anderson_darling_normal(x)[0])
 
 
 class TestAndersonDarlingNormal:

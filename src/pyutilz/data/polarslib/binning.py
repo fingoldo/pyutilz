@@ -137,6 +137,21 @@ def _float_binning_inputs(col_expr: pl.Expr, min_val: Any, max_val: Any, is_deci
     return col_expr.cast(pl.Float64), float(min_val), float(max_val)
 
 
+def _integer_binning_inputs(col_expr: pl.Expr, min_val: Any, max_val: Any) -> Tuple[pl.Expr, Any, Any]:
+    """The binning expression of an integer column and its bounds, in a type where ``value - min_val`` cannot wrap around.
+
+    In the column's own type it can: 100 - (-100) is -56 in Int8, which would put the largest values into the first bin.
+    The 64-bit integers come first because they also keep apart ids of 19 digits that Float64 would merge. Float64 serves
+    the spans that neither of them holds, and the fractional bounds of a clipped column.
+    """
+    if isinstance(min_val, int) and isinstance(max_val, int):
+        if min_val >= 0 and max_val < 2**64:
+            return col_expr.cast(pl.UInt64), min_val, max_val
+        if min_val >= -(2**63) and max_val < 2**63 and max_val - min_val < 2**63:
+            return col_expr.cast(pl.Int64), min_val, max_val
+    return col_expr.cast(pl.Float64), float(min_val), float(max_val)
+
+
 def _resolve_bin_dtype(bin_dtype: Any, num_bins: int, verbose: bool) -> Any:
     """Return ``bin_dtype``, widened to the smallest signed integer type that can hold ``num_bins - 1``."""
     needed_max = num_bins - 1
@@ -163,16 +178,15 @@ def _select_binning_columns(
     binned_targets: Optional[pl.DataFrame],
     verbose: bool,
 ) -> tuple:
-    """Return ``(existing_target_columns, all_num_cols)``: the targets present in ``df`` and the numeric selector to bin."""
+    """Return ``(existing_target_columns, all_num_cols)``: the targets to bin and the selector of the numeric columns to bin."""
     # Get existing columns from dataframe schema (works for both DataFrame and LazyFrame)
     df_columns = set(df.collect_schema().names()) if hasattr(df, "collect_schema") else set(df.columns)
 
-    # Filter target_columns to only include columns that exist in the dataframe
-    existing_target_columns = [col for col in target_columns if col in df_columns]
-    if len(existing_target_columns) < len(target_columns):
-        missing = set(target_columns) - set(existing_target_columns)
-        if verbose:
-            logger.warning("Ignoring %s target columns not found in dataframe: %s", len(missing), missing)
+    # Keep the targets that exist in the dataframe and are not excluded from binning, each of them once
+    existing_target_columns = [col for col in dict.fromkeys(target_columns) if col in df_columns and col not in exclude_columns]
+    missing = set(target_columns) - set(existing_target_columns)
+    if missing and verbose:
+        logger.warning("Ignoring %s target columns that are excluded or not found in dataframe: %s", len(missing), missing)
 
     all_num_cols = cs.numeric()
     if exclude_columns:
@@ -184,6 +198,44 @@ def _select_binning_columns(
     return existing_target_columns, all_num_cols
 
 
+def _warn_about_constant_targets(columns: list) -> None:
+    """Say which targets have the same value everywhere: every score computed against them will be zero."""
+    if columns:
+        logger.warning("Target columns with no change, nothing can be learned about them: %s", ", ".join(columns))
+
+
+def _encode_boolean_targets(df: pl.DataFrame, target_columns: list) -> pl.DataFrame:
+    """Turn every Boolean target into 0 and 1, so that it is binned like a numeric target with these two values."""
+    schema = df.collect_schema()
+    boolean = [col for col in target_columns if schema[col] == pl.Boolean]
+    return df.with_columns(pl.col(boolean).cast(pl.Int8)) if boolean else df
+
+
+def _category_target_expressions(df: pl.DataFrame, target_columns: list, bin_dtype: Any, fill_nulls: bool, verbose: bool) -> dict:
+    """Expression giving each class of a text or category target a bin id of its own, in the sorted order of the classes.
+
+    Such a target is never merged into ``num_bins`` ranges, so the type of its ids is widened when there are many classes.
+    With ``fill_nulls`` the missing values form one more class. A target of any other kind (a date, a list) raises ValueError.
+    """
+    schema = df.collect_schema()
+    numeric = set(cs.expand_selector(df.head(), cs.numeric()))
+    columns = [col for col in target_columns if col not in numeric]
+    for col in columns:
+        if schema[col] not in (pl.String, pl.Categorical, pl.Enum):
+            raise ValueError(f"Cannot bin target column {col!r} of type {schema[col]}: convert it to a number, a Boolean or text first.")
+    if not columns:
+        return {}
+    class_counts = df.lazy().select(pl.col(columns).n_unique()).collect().row(0, named=True)
+    _warn_about_constant_targets([col for col in columns if class_counts[col] < 2])
+    expressions = {}
+    for col in columns:
+        codes = pl.col(col).cast(pl.String).rank("dense") - 1
+        if fill_nulls:
+            codes = codes.fill_null(class_counts[col] - 1)  # n_unique counts null as a value, so this id follows the last class
+        expressions[col] = codes.cast(_resolve_bin_dtype(bin_dtype, class_counts[col], verbose)).alias(col)
+    return expressions
+
+
 def _compute_binning_stats(
     df: pl.DataFrame,
     all_num_cols: Any,
@@ -192,25 +244,28 @@ def _compute_binning_stats(
     binned_targets: Optional[pl.DataFrame],
     existing_target_columns: list,
 ) -> dict:
-    """Collect min, max and (when clipping may apply) the Q1/Q3 quartiles of the selected columns in one pass."""
+    """Collect min, max and (when clipping may apply) the Q1/Q3 quartiles of the selected columns in one pass.
+
+    NaN takes no part in the quartiles. polars sorts it above every number, so in a column that is a quarter NaN the third
+    quartile would be NaN, and no value would ever count as an outlier.
+    """
     stats_expr = [
         all_num_cols.min().name.suffix("_min"),
         all_num_cols.max().name.suffix("_max"),
     ]
     if clean_features or (clean_targets and binned_targets is None and existing_target_columns):
-        if clean_features:
-            quantile_cols = all_num_cols
-        else:
-            quantile_cols = cs.by_name(existing_target_columns)
-        # polars 1.0 has no quantile for Decimal (N-08): the quartiles are read off a Float64 view when the frame has Decimal columns.
+        quantile_cols = all_num_cols if clean_features else all_num_cols & cs.by_name(existing_target_columns)
+        exact_cols: Any = quantile_cols - cs.float()
+        # polars 1.0 has no quantile for Decimal: the quartiles are read off a Float64 view when the frame has Decimal columns.
         if _decimal_columns(df):
-            quantile_cols = quantile_cols.cast(pl.Float64)
-        stats_expr.extend(
-            [
-                quantile_cols.quantile(0.25).name.suffix("_q1"),
-                quantile_cols.quantile(0.75).name.suffix("_q3"),
-            ]
-        )
+            exact_cols = exact_cols.cast(pl.Float64)
+        for cols in (exact_cols, (quantile_cols & cs.float()).fill_nan(None)):
+            stats_expr.extend(
+                [
+                    cols.quantile(0.25).name.suffix("_q1"),
+                    cols.quantile(0.75).name.suffix("_q3"),
+                ]
+            )
     stats_df = df.lazy().select(stats_expr).collect()
 
     stats: dict
@@ -222,11 +277,11 @@ def _compute_binning_stats(
 
 
 def _find_no_change_columns(df: pl.DataFrame, all_num_cols: Any, stats: dict) -> list:
-    """Columns whose min equals max (or whose bounds are missing), i.e. carry no information."""
+    """Columns whose min equals max, or that hold nothing but nulls or NaN, i.e. carry no information."""
     dead_columns = []
     for col in cs.expand_selector(df.head(), all_num_cols):
         min_val, max_val = stats.get(f"{col}_min"), stats.get(f"{col}_max")
-        if (min_val is None or max_val is None) or min_val == max_val:
+        if (min_val is None or max_val is None) or min_val == max_val or (isinstance(min_val, float) and math.isnan(min_val)):
             dead_columns.append(col)
     return dead_columns
 
@@ -255,10 +310,36 @@ def _drop_no_change_columns(
     return df
 
 
-def _clip_bounds(col: str, stats: dict, tukey_fences_multiplier: float) -> Optional[tuple]:
-    """Tukey-fence bounds of ``col`` when it has outliers (updating ``stats`` to the fences), otherwise None."""
+def _finite_extremes(df: pl.DataFrame, columns: list, stats: dict) -> dict:
+    """Smallest and largest finite value of every column of ``columns`` that also holds an infinite one, as ``{column: (low, high)}``.
+
+    The quartiles of these columns in ``stats`` are replaced by those of their finite values, or a quarter of infinite values
+    would make a quartile infinite and leave the column without usable fences.
+    """
+    infinite = [col for col in columns if any(isinstance(stats[f"{col}_{field}"], float) and math.isinf(stats[f"{col}_{field}"]) for field in ("min", "max"))]
+    if not infinite:
+        return {}
+    expressions = []
+    for col in infinite:
+        finite = pl.col(col).filter(pl.col(col).is_finite())
+        for field, value in (("min", finite.min()), ("max", finite.max()), ("q1", finite.quantile(0.25)), ("q3", finite.quantile(0.75))):
+            expressions.append(value.alias(f"{col}_{field}"))
+    found = df.lazy().select(expressions).collect().row(0, named=True)
+    for col in infinite:
+        stats[f"{col}_q1"], stats[f"{col}_q3"] = found[f"{col}_q1"], found[f"{col}_q3"]
+    return {col: (found[f"{col}_min"], found[f"{col}_max"]) for col in infinite if found[f"{col}_min"] is not None}
+
+
+def _clip_bounds(col: str, stats: dict, tukey_fences_multiplier: float, finite_extremes: Optional[tuple] = None) -> Optional[tuple]:
+    """Tukey-fence bounds of ``col`` when it has outliers (updating ``stats`` to the fences), otherwise None.
+
+    ``finite_extremes`` is given for a column with infinite values and bounds them when the fences cannot: in a column that is
+    mostly one number both fences are that number, and clipping to them would erase every other value.
+    """
     q1, q3 = stats.get(f"{col}_q1"), stats.get(f"{col}_q3")
     min_val, max_val = stats.get(f"{col}_min"), stats.get(f"{col}_max")
+    if q1 is None and min_val is not None and math.isinf(min_val):
+        return None  # -inf and +inf only: there is nothing finite to clip them to
     assert (
         q1 is not None and q3 is not None and min_val is not None and max_val is not None
     ), f"stats missing quantile/min/max entries for column {col!r} -- stats_expr and target_cols disagree"
@@ -268,8 +349,10 @@ def _clip_bounds(col: str, stats: dict, tukey_fences_multiplier: float) -> Optio
     lower_fence = q1 - tukey_fences_multiplier * iqr
     upper_fence = q3 + tukey_fences_multiplier * iqr
 
-    if not (upper_fence > lower_fence or (np.isneginf(min_val) or np.isinf(max_val))):
-        return None
+    if not upper_fence > lower_fence:
+        if finite_extremes is None:
+            return None
+        lower_fence, upper_fence = finite_extremes
     is_outlier = False
     lower_bound = min_val
     upper_bound = max_val
@@ -302,19 +385,30 @@ def _compute_clips(
     existing_target_columns: list,
     tukey_fences_multiplier: float,
 ) -> tuple:
-    """Outlier clip expressions (and their public bounds) for every column in scope; ``stats`` is updated to the fences."""
+    """Outlier clip expressions, their public bounds, and the finite extremes of the columns with infinite values.
+
+    Covers every column in scope; ``stats`` is updated to the fences.
+    """
     public_clips: dict = {}
     clips: dict = {}
+    finite_extremes: dict = {}
     if clean_features or clean_targets:
-        for col in cs.expand_selector(df.head(), all_num_cols):
-            if not _should_clip_column(col, clean_features, clean_targets, existing_target_columns):
-                continue
-            bounds = _clip_bounds(col, stats, tukey_fences_multiplier)
+        in_scope = [
+            col for col in cs.expand_selector(df.head(), all_num_cols) if _should_clip_column(col, clean_features, clean_targets, existing_target_columns)
+        ]
+        finite_extremes = _finite_extremes(df, in_scope, stats)
+        for col in in_scope:
+            bounds = _clip_bounds(col, stats, tukey_fences_multiplier, finite_extremes.get(col))
             if bounds is not None:
-                lower_bound, upper_bound = bounds
-                public_clips[col] = dict(lower_bound=lower_bound, upper_bound=upper_bound)
-                clips[col] = pl.col(col).clip(lower_bound=lower_bound, upper_bound=upper_bound)
-    return public_clips, clips
+                _set_clip(col, bounds, public_clips, clips)
+    return public_clips, clips, finite_extremes
+
+
+def _set_clip(col: str, bounds: tuple, public_clips: dict, clips: dict) -> None:
+    """Record that ``col`` is clipped to ``bounds``."""
+    lower_bound, upper_bound = bounds
+    public_clips[col] = dict(lower_bound=lower_bound, upper_bound=upper_bound)
+    clips[col] = pl.col(col).clip(lower_bound=lower_bound, upper_bound=upper_bound)
 
 
 def _drop_low_nunique_clips(
@@ -324,8 +418,12 @@ def _drop_low_nunique_clips(
     stats: dict,
     orig_stats: dict,
     min_nuniques_to_clip: int,
+    finite_extremes: dict,
 ) -> list:
-    """Remove clips of columns with too few distinct values (restoring their original bounds); returns the skipped columns."""
+    """Remove clips of columns with too few distinct values (restoring their original bounds); returns the skipped columns.
+
+    Infinite values stay clipped even there, to the finite extremes: no bins can be made with an infinite bound.
+    """
     skipped_clips: list = []
     if min_nuniques_to_clip:
         # do not apply clipping if # of unique values is too low (under 10)
@@ -333,7 +431,10 @@ def _drop_low_nunique_clips(
         # identical either way because the cast is value-preserving for the widths used here.
         n_uniques_dict = df.lazy().select(pl.col(clips.keys()).cast(pl.Float64).n_unique()).collect().row(0, named=True)
         for col, nuniques in n_uniques_dict.items():
-            if nuniques < min_nuniques_to_clip:
+            if nuniques < min_nuniques_to_clip and col in finite_extremes:
+                stats[f"{col}_min"], stats[f"{col}_max"] = finite_extremes[col]
+                _set_clip(col, finite_extremes[col], public_clips, clips)
+            elif nuniques < min_nuniques_to_clip:
                 for field in "min max".split():
                     stats[f"{col}_{field}"] = orig_stats[f"{col}_{field}"]
                 skipped_clips.append(col)
@@ -375,7 +476,10 @@ def _bin_expression(
     cols_with_decimals: set,
 ) -> pl.Expr:
     """Expression mapping ``col`` onto ``num_bins`` uniform integer bin ids between ``min_val`` and ``max_val``."""
-    col_expr, min_val, max_val = _float_binning_inputs(clip_expr, min_val, max_val, col in cols_with_decimals)
+    if col in cols_with_floats or col in cols_with_decimals:
+        col_expr, min_val, max_val = _float_binning_inputs(clip_expr, min_val, max_val, col in cols_with_decimals)
+    else:
+        col_expr, min_val, max_val = _integer_binning_inputs(clip_expr, min_val, max_val)
     # An infinite bound (a -inf/+inf observed value on a column that was not clipped) makes bin_width inf and
     # every (x - min) / bin_width a NaN, which then folds silently into bin 0. Refuse rather than bin garbage.
     if not (math.isfinite(float(min_val)) and math.isfinite(float(max_val))):
@@ -401,6 +505,16 @@ def _bin_expression(
     return binned_col.clip(0, num_bins - 1).cast(bin_dtype)
 
 
+def _one_bin_expression(col: str, bin_dtype: Any, fill_nulls: bool, fill_nans: bool, is_float: bool) -> pl.Expr:
+    """Bin 0 for every row of a column that does not vary; a missing value stays missing unless it is to be filled."""
+    bins = pl.col(col).is_null().cast(bin_dtype) * 0
+    if not fill_nulls:
+        bins = pl.when(pl.col(col).is_not_null()).then(bins)
+    if is_float and not fill_nans:
+        bins = pl.when(pl.col(col).is_nan().fill_null(False)).then(None).otherwise(bins)
+    return bins.alias(col)
+
+
 def _bin_expressions(
     df: pl.DataFrame,
     all_num_cols: Any,
@@ -416,7 +530,10 @@ def _bin_expressions(
     cols_with_floats: list,
     cols_with_decimals: set,
 ) -> tuple:
-    """Binning expressions for every column that still varies, plus the columns found to be constant."""
+    """Binning expressions for every column that still varies, plus the features found to be constant.
+
+    A target that clipping made constant keeps its place, with every value in bin 0.
+    """
     bin_expressions: list = []
     dead_columns: list = []
     for col in cs.expand_selector(df.head(), all_num_cols):
@@ -429,7 +546,10 @@ def _bin_expressions(
         assert min_val is not None and max_val is not None, f"stats missing min/max entries for column {col!r}"
 
         if min_val == max_val:
-            dead_columns.append(col)
+            if col in existing_target_columns:
+                bin_expressions.append(_one_bin_expression(col, bin_dtype, fill_nulls, fill_nans, col in cols_with_floats))
+            else:
+                dead_columns.append(col)
             continue
         bin_expressions.append(
             _bin_expression(
@@ -469,6 +589,13 @@ def bin_numerical_columns(
     Decides which are outliers and adds clipping.
     Converts values into integer uniform bin ids.
     Suggest for dropping columns that do not change.
+
+    Every target found in ``df`` is in the result, whatever its kind. A Boolean target is binned as 0 and 1. Each class of a
+    text or category target gets a bin id of its own. A target that does not vary has all its values in bin 0, with a warning,
+    and is not suggested for dropping. A target of another kind, such as a date, raises ValueError.
+
+    Returns the bins of all columns, the bins of the targets, the bounds of the clipped columns, the columns to drop and the
+    statistics used.
     """
     exclude_columns = [] if exclude_columns is None else exclude_columns
     bin_dtype = _resolve_bin_dtype(bin_dtype, num_bins, verbose)
@@ -479,6 +606,11 @@ def bin_numerical_columns(
 
     columns_to_drop: list = []
     existing_target_columns, all_num_cols = _select_binning_columns(df, target_columns, exclude_columns, binned_targets, verbose)
+    target_expressions: dict = {}  # of the targets that are not cut into ranges: one bin per class, or a single bin
+    if binned_targets is None:
+        df = _encode_boolean_targets(df, existing_target_columns)
+        target_expressions = _category_target_expressions(df, existing_target_columns, bin_dtype, fill_nulls, verbose)
+    numeric_targets = [col for col in existing_target_columns if col not in target_expressions]
 
     _facade.clean_ram()
 
@@ -487,7 +619,7 @@ def bin_numerical_columns(
     # ----------------------------------------------------------------------------------------------------------------------------
 
     _log_progress(verbose, "Computing Min/Max/Quantiles...")
-    stats = _compute_binning_stats(df, all_num_cols, clean_features, clean_targets, binned_targets, existing_target_columns)
+    stats = _compute_binning_stats(df, all_num_cols, clean_features, clean_targets, binned_targets, numeric_targets)
     orig_stats = stats.copy()
 
     _facade.clean_ram()
@@ -497,15 +629,23 @@ def bin_numerical_columns(
     # ----------------------------------------------------------------------------------------------------------------------------
 
     dead_columns = _find_no_change_columns(df, all_num_cols, stats)
+    constant_targets = [col for col in dead_columns if col in numeric_targets]
+    if constant_targets:
+        _warn_about_constant_targets(constant_targets)
+        all_num_cols = all_num_cols - cs.by_name(constant_targets)
+        dead_columns = [col for col in dead_columns if col not in constant_targets]
+        float_columns = cs.expand_selector(df.head(), cs.float())
+        for col in constant_targets:
+            target_expressions[col] = _one_bin_expression(col, bin_dtype, fill_nulls, fill_nans, col in float_columns)
     df = _drop_no_change_columns(df, dead_columns, columns_to_drop, verbose, max_log_text_width, free_ram=True)
 
     # ----------------------------------------------------------------------------------------------------------------------------
     # Outliers are clipped & reported.
     # ----------------------------------------------------------------------------------------------------------------------------
 
-    public_clips, clips = _compute_clips(df, all_num_cols, stats, clean_features, clean_targets, existing_target_columns, tukey_fences_multiplier)
+    public_clips, clips, finite_extremes = _compute_clips(df, all_num_cols, stats, clean_features, clean_targets, numeric_targets, tukey_fences_multiplier)
     if clips:
-        skipped_clips = _drop_low_nunique_clips(df, clips, public_clips, stats, orig_stats, min_nuniques_to_clip)
+        skipped_clips = _drop_low_nunique_clips(df, clips, public_clips, stats, orig_stats, min_nuniques_to_clip, finite_extremes)
         _report_clipping(clips, skipped_clips, min_nuniques_to_clip, verbose, max_log_text_width)
 
     # ----------------------------------------------------------------------------------------------------------------------------
@@ -529,7 +669,8 @@ def bin_numerical_columns(
     # Decimal column is what pl.read_database returns for a SQL NUMERIC, i.e. an entirely ordinary input.
     cols_with_nulls = [key for key, value in df.lazy().select(pl.all().null_count()).collect().row(0, named=True).items() if value > 0] if fill_nulls else []
     cols_with_floats = cs.expand_selector(df.head(), all_num_cols & cs.float())
-    # Decimal is likewise unusable with `.floor()` below -- see `_float_binning_inputs`.
+    # Decimal is likewise unusable with `.floor()` below, and integers are not safe to subtract in their own type:
+    # see `_float_binning_inputs` and `_integer_binning_inputs`.
     cols_with_decimals = _decimal_columns(df)
 
     bin_expressions, dead_columns = _bin_expressions(
@@ -542,11 +683,12 @@ def bin_numerical_columns(
         fill_nulls,
         fill_nans,
         binned_targets,
-        existing_target_columns,
+        numeric_targets,
         cols_with_nulls,
         cols_with_floats,
         cols_with_decimals,
     )
+    bin_expressions.extend(target_expressions.values())
     df = _drop_no_change_columns(df, dead_columns, columns_to_drop, verbose, max_log_text_width, free_ram=False)
 
     # Apply all binning expressions in parallel

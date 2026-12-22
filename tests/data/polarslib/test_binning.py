@@ -155,3 +155,163 @@ class TestDecimalColumnDetection:
             pytest.skip("this polars build has no Decimal dtype")
         df = pl.DataFrame({"d": [1.5], "f": [2.5]}).with_columns(pl.col("d").cast(pl.Decimal(10, 2)))
         assert binning._decimal_columns(df) == {"d"}
+
+
+NAN = float("nan")
+INF = float("inf")
+
+
+@pytest.fixture()
+def no_memory_trim(monkeypatch):
+    """Skip the memory release between the steps: it is slow and has no part in the result."""
+    monkeypatch.setattr("pyutilz.data.polarslib.clean_ram", lambda: None)
+
+
+@pytest.mark.usefixtures("no_memory_trim")
+class TestIntegerColumns:
+    @pytest.mark.parametrize("clean", [False, True])
+    @pytest.mark.parametrize(
+        ("dtype", "values", "expected"),
+        [
+            (pl.Int8, [-100, -50, 0, 50, 100], [0, 2, 5, 7, 9]),
+            (pl.Int16, [-30000, 0, 30000], [0, 5, 9]),
+            (pl.Int32, [-2 * 10**9, 0, 2 * 10**9], [0, 5, 9]),
+            (pl.Int64, [-(2**63), 0, 2**63 - 1], [0, 5, 9]),
+            (pl.UInt8, [0, 51, 102, 153, 204, 255], [0, 2, 4, 6, 8, 9]),
+            (pl.UInt64, [0, 2**63, 2**64 - 1], [0, 5, 9]),
+        ],
+    )
+    def test_a_span_wider_than_the_type_does_not_wrap_around(self, dtype, values, expected, clean):
+        df = pl.DataFrame({"a": pl.Series(values, dtype=dtype)})
+        bins, *_ = binning.bin_numerical_columns(df, target_columns=[], clean_features=clean, clean_targets=clean)
+        assert bins["a"].to_list() == expected
+
+    @pytest.mark.parametrize("start", [10**18, -(10**18), 2**64 - 10])
+    def test_long_ids_a_unit_apart_get_different_bins(self, start):
+        values = pl.Series([start + step for step in range(10)], dtype=pl.UInt64 if start >= 2**63 else pl.Int64)
+        bins, *_ = binning.bin_numerical_columns(pl.DataFrame({"uid": values}), target_columns=[])
+        assert bins["uid"].to_list() == list(range(10))
+
+    def test_an_outlier_among_integers_is_still_clipped(self):
+        df = pl.DataFrame({"a": pl.Series([*range(60), 30000], dtype=pl.Int16)})
+        bins, _, clips, _, _ = binning.bin_numerical_columns(df, target_columns=[])
+        assert clips["a"]["upper_bound"] < 200
+        assert bins["a"].n_unique() > 3
+        assert bins["a"].to_list() == sorted(bins["a"].to_list())
+
+
+@pytest.mark.usefixtures("no_memory_trim")
+class TestTargetsOfEveryKind:
+    FEATURE = list(range(12))
+
+    def bin_target(self, target, **options):
+        """Bins of ``target`` next to one numeric feature, after checking that both results hold it."""
+        df = pl.DataFrame({"x": self.FEATURE, "t": target})
+        bins, binned_targets, _, columns_to_drop, _ = binning.bin_numerical_columns(df, target_columns=["t"], **options)
+        assert set(bins.columns) == {"x", "t"}
+        assert binned_targets.columns == ["t"]
+        assert binned_targets["t"].to_list() == bins["t"].to_list()
+        assert "t" not in columns_to_drop
+        return bins["t"]
+
+    @pytest.mark.parametrize("values", [[True, False] * 6, [True, False, None] * 4])
+    @pytest.mark.parametrize("fill_nulls", [True, False])
+    def test_a_boolean_target_is_binned_as_zero_and_one(self, values, fill_nulls):
+        numbers = pl.Series([None if v is None else int(v) for v in values], dtype=pl.Int8)
+        binned = self.bin_target(values, fill_nulls=fill_nulls)
+        assert binned.to_list() == self.bin_target(numbers, fill_nulls=fill_nulls).to_list()
+        assert binned.n_unique() == (3 if None in values and not fill_nulls else 2)
+
+    @pytest.mark.parametrize("dtype", [pl.String, pl.Categorical, pl.Enum(["b", "a", "c"])])
+    def test_each_class_of_a_text_target_gets_its_own_bin(self, dtype):
+        target = pl.Series(["b", "a", "c", None] * 3, dtype=dtype)
+        assert self.bin_target(target).to_list() == [1, 0, 2, 3] * 3
+        assert self.bin_target(target, fill_nulls=False).to_list() == [1, 0, 2, None] * 3
+
+    def test_classes_are_never_merged_into_ranges(self):
+        df = pl.DataFrame({"t": [f"class {i:03d}" for i in range(300)]})
+        bins, *_ = binning.bin_numerical_columns(df, target_columns=["t"], num_bins=4)
+        assert bins["t"].to_list() == list(range(300))
+
+    @pytest.mark.parametrize("target", [[3] * 12, [0.1] * 12, ["one"] * 12, [True] * 12, pl.Series([None] * 12, dtype=pl.Float64), [NAN] * 12])
+    def test_a_target_that_does_not_vary_stays_in_one_bin_and_is_reported(self, target, caplog):
+        with caplog.at_level("WARNING"):
+            assert self.bin_target(target).to_list() == [0] * 12
+        assert [rec.getMessage() for rec in caplog.records] == ["Target columns with no change, nothing can be learned about them: t"]
+
+    def test_missing_values_of_a_constant_target_stay_missing_when_they_are_not_to_be_filled(self):
+        target = [1.0, None, NAN] * 4
+        assert self.bin_target(target, fill_nulls=False, fill_nans=False).to_list() == [0, None, None] * 4
+        assert self.bin_target(target, fill_nulls=False).to_list() == [0, None, 0] * 4
+        assert self.bin_target(target, fill_nans=False).to_list() == [0, 0, None] * 4
+
+    def test_a_target_that_clipping_makes_constant_stays(self):
+        assert self.bin_target([0.0] * 11 + [INF]).to_list() == [0] * 12
+
+    def test_a_target_of_another_kind_is_refused_by_name(self):
+        with pytest.raises(ValueError, match="target column 't' of type Date"):
+            self.bin_target(pl.Series(self.FEATURE).cast(pl.Date))
+
+    def test_an_excluded_target_is_left_out(self, caplog):
+        df = pl.DataFrame({"x": self.FEATURE, "t": self.FEATURE})
+        with caplog.at_level("WARNING"):
+            bins, binned_targets, *_ = binning.bin_numerical_columns(df, target_columns=["t"], exclude_columns=["t"], verbose=True)
+        assert bins.columns == ["x"]
+        assert binned_targets is None
+        assert "Ignoring 1 target columns that are excluded or not found in dataframe: {'t'}" in [rec.getMessage() for rec in caplog.records]
+
+    def test_a_boolean_target_shares_all_its_information_with_its_copy(self):
+        flags = [True, False, False] * 4
+        df = pl.DataFrame({"x": [int(v) for v in flags], "t": flags})
+        bins, *_ = binning.bin_numerical_columns(df, target_columns=["t"])
+        entropies = {col: binning.entropy_for_column(bins, col) for col in bins.columns}
+        assert binning.mi_for_column(bins, entropies, "x", "t") == pytest.approx(entropies["t"])
+
+    def test_a_lazy_frame_works_too(self):
+        df = pl.DataFrame({"x": self.FEATURE, "t": [True, False] * 6, "s": ["a", "b"] * 6}).lazy()
+        bins, binned_targets, *_ = binning.bin_numerical_columns(df, target_columns=["t", "s"])
+        assert bins["t"].to_list() == [9, 0] * 6
+        assert bins["s"].to_list() == [0, 1] * 6
+        assert set(binned_targets.columns) == {"t", "s"}
+
+
+@pytest.mark.usefixtures("no_memory_trim")
+class TestValuesThatAreNotFinite:
+    ORDINARY = [float(i) for i in range(60)] + [1e9]
+
+    @pytest.mark.parametrize("filler", [NAN, INF, -INF, None])
+    def test_they_do_not_change_the_bins_of_the_others(self, filler):
+        """More than a quarter of them used to spoil a quartile, and the outlier then took nine bins of the ten."""
+        alone, _, clips, _, _ = binning.bin_numerical_columns(pl.DataFrame({"a": self.ORDINARY}), target_columns=[], clean_features=True)
+        assert alone["a"].n_unique() > 3
+        padded = pl.DataFrame({"a": pl.Series(self.ORDINARY + [filler] * 39, dtype=pl.Float64)})
+        bins, _, padded_clips, _, _ = binning.bin_numerical_columns(padded, target_columns=[], clean_features=True)
+        if filler == -INF:  # the lower fence is below the smallest value, and -inf is brought to it
+            assert padded_clips["a"] == {"lower_bound": pytest.approx(-75.0, abs=5), "upper_bound": clips["a"]["upper_bound"]}
+            assert bins["a"].to_list()[:61] == sorted(bins["a"].to_list()[:61])
+        else:
+            assert padded_clips == clips
+            assert bins["a"].to_list()[:61] == alone["a"].to_list()
+
+    def test_infinite_values_among_few_distinct_ones_are_clipped_to_the_finite_extremes(self):
+        df = pl.DataFrame({"a": [1.0, 2.0, 3.0, 4.0, 5.0, INF, -INF] * 5})
+        bins, _, clips, _, _ = binning.bin_numerical_columns(df, target_columns=[])
+        assert bins["a"].to_list()[:7] == [0, 2, 5, 7, 9, 9, 0]
+        assert clips == {"a": {"lower_bound": 1.0, "upper_bound": 5.0}}
+
+    def test_a_column_that_is_mostly_one_number_keeps_its_other_values(self):
+        """Both fences are that number there, so clipping the infinite value to them left a constant column, which was dropped."""
+        df = pl.DataFrame({"a": [0.0] * 80 + [float(i) for i in range(1, 15)] + [INF]})
+        bins, _, _, columns_to_drop, _ = binning.bin_numerical_columns(df, target_columns=[])
+        assert columns_to_drop == []
+        assert bins["a"].n_unique() == 10
+
+    def test_a_column_of_nan_only_is_dropped_like_a_column_of_nulls(self):
+        df = pl.DataFrame({"empty": [NAN] * 5, "a": [1.0, 2.0, 3.0, 4.0, 5.0]})
+        bins, _, _, columns_to_drop, _ = binning.bin_numerical_columns(df, target_columns=[])
+        assert bins.columns == ["a"]
+        assert columns_to_drop == ["empty"]
+
+    def test_a_column_of_both_infinities_is_refused(self):
+        with pytest.raises(ValueError, match="not finite"):
+            binning.bin_numerical_columns(pl.DataFrame({"a": [INF, -INF] * 5}), target_columns=[])

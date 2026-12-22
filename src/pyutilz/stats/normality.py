@@ -13,7 +13,7 @@ Normal distribution:
 * ``normality_verdict`` -- run both, classify (reject_normal=True/False),
   emit human-readable verdict + raw stats.
 
-The four kernels are compiled with ``fastmath`` (the two public tests with a NaN-safe flag set) so n=1M runs in
+The numeric kernels are compiled with ``fastmath`` (the two public tests with a NaN-safe flag set) so n=1M runs in
 single-digit milliseconds on a recent CPU.
 
 Why this exists: heuristic moment-cutoff diagnostics ("|skew|<0.3 and
@@ -88,6 +88,21 @@ def log_phi_cdf(z: float) -> float:
     return math.log(p)
 
 
+@njit(cache=True)
+def _is_constant(x: np.ndarray) -> bool:
+    """True when every value of ``x`` is the same finite number; stops at the first value that differs.
+
+    The variance cannot tell: the mean of a thousand times 0.1 is not 0.1, so the variance comes out as about 1e-34.
+    """
+    first = x[0]
+    if not math.isfinite(first):
+        return False
+    for i in range(1, x.size):
+        if x[i] != first:
+            return False
+    return True
+
+
 # =============================================================================
 # D'Agostino's K^2 test (joint skew + kurt -> chi^2(2))
 # =============================================================================
@@ -103,7 +118,7 @@ def dagostino_k2(x: np.ndarray) -> tuple:
     marks one rejection at alpha=0.05.
 
     n >= 20 required for the finite-sample transforms; returns NaN
-    stat/p on smaller samples.
+    stat/p on smaller samples. A constant sample gives (0, 1, 0, 0).
 
     Precondition: ``x`` should be finite. The fastmath set omits ``nnan`` and ``ninf``, so a non-finite input propagates
     to a NaN statistic instead of being folded away; ``normality_verdict`` still filters non-finite values first.
@@ -111,6 +126,8 @@ def dagostino_k2(x: np.ndarray) -> tuple:
     n = x.size
     if n < 20:
         return (np.nan, np.nan, np.nan, np.nan)
+    if _is_constant(x):
+        return (0.0, 1.0, 0.0, 0.0)
 
     # Moments
     mu = 0.0
@@ -166,12 +183,13 @@ def dagostino_k2(x: np.ndarray) -> tuple:
             Z2 = X
         else:
             A = 6.0 + (8.0 / sqrt_b1_g2) * (2.0 / sqrt_b1_g2 + math.sqrt(1.0 + 4.0 / (sqrt_b1_g2 * sqrt_b1_g2)))
-            term = (1.0 - 2.0 / A) / (1.0 + X * math.sqrt(2.0 / (A - 4.0)))
-            if term <= 0.0:
-                Z2 = 0.0
-            else:
-                cube_root = math.copysign(math.fabs(term) ** (1.0 / 3.0), term)
-                Z2 = (1.0 - 2.0 / (9.0 * A) - cube_root) / math.sqrt(2.0 / (9.0 * A))
+            # Negative for the lightest tails (two humps, two points). The cube root keeps that sign, as scipy does;
+            # only an exact zero leaves the statistic undefined.
+            denom = 1.0 + X * math.sqrt(2.0 / (A - 4.0))
+            if denom == 0.0:
+                return (np.nan, np.nan, Z1, np.nan)
+            cube_root = math.copysign(((1.0 - 2.0 / A) / math.fabs(denom)) ** (1.0 / 3.0), denom)
+            Z2 = (1.0 - 2.0 / (9.0 * A) - cube_root) / math.sqrt(2.0 / (9.0 * A))
 
     K2 = Z1 * Z1 + Z2 * Z2
     # chi^2(2) upper-tail in closed form: F(k) = 1 - exp(-k/2); p = exp(-K2/2).
@@ -198,13 +216,13 @@ def anderson_darling_normal(x: np.ndarray) -> tuple:
 
     p approximation (Stephens 1986, piecewise polynomial). Calibrated
     up to A* ~ 5; beyond that we saturate p=0 since rejection is
-    certain at any sensible alpha.
+    certain at any sensible alpha. A constant sample gives NaN for both.
 
     Precondition: ``x`` should be finite. The fastmath set omits ``nnan`` and ``ninf``, so NaN/inf input propagates to a NaN
     result; ``normality_verdict`` filters first.
     """
     n = x.size
-    if n < 8:
+    if n < 8 or _is_constant(x):
         return (np.nan, np.nan)
 
     mu = 0.0
@@ -301,7 +319,7 @@ def normality_verdict(
             "verdict": "too-few-samples",
         }
 
-    if float(np.var(r)) <= 0.0:
+    if _is_constant(r) or float(np.var(r)) <= 0.0:
         # A constant sample is a degenerate distribution, not a Normal one. dagostino_k2/
         # anderson_darling_normal both short-circuit to a "can't reject" result here (k2_p=1.0,
         # ad_p=nan), which would otherwise report "consistent with Normal" for e.g. a broken
