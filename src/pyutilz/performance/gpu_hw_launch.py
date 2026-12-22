@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import logging
 import threading
+from typing import Any
 
 logger = logging.getLogger(__name__)
 
@@ -147,7 +148,7 @@ def shared_bytes_per_block(static_smem: int = 0) -> int:
     return max(0, int(props.get("shared_per_block_optin", props["shared_per_block"])) - int(static_smem))
 
 
-def opt_in_dynamic_shared(kernel: object, dyn_smem: int) -> bool:
+def opt_in_dynamic_shared(kernel: Any, dyn_smem: int) -> bool:
     """Let ``kernel`` (a cupy ``RawKernel`` / module function) launch with ``dyn_smem`` bytes of dynamic shared memory: above the non-opt-in limit the kernel's
     ``max_dynamic_shared_size_bytes`` must be raised first (sm_70 and newer). True when the launch may ask for ``dyn_smem``; False when the device cannot give it."""
     props = device_props()
@@ -221,7 +222,7 @@ def numba_opt_in_dynamic_shared(dispatcher: object, dyn_smem: int) -> bool:
     return True
 
 
-def numba_launchable_with_shared(dispatcher: object, args: tuple, dyn_smem: int) -> object:
+def numba_launchable_with_shared(dispatcher: Any, args: tuple, dyn_smem: int) -> Any:
     """The numba ``@cuda.jit`` kernel to launch on ``args`` with ``dyn_smem`` bytes of dynamic shared memory, or ``None`` when the CURRENT device cannot give them.
 
     Within the default (non-opt-in) limit that is ``dispatcher`` itself. Above it the kernel's dynamic shared-memory cap must be raised on a compiled function, so
