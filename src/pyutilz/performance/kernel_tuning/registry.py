@@ -14,11 +14,12 @@ from __future__ import annotations
 import importlib
 import logging
 import pkgutil
+import sys
 import time
 from collections import OrderedDict
 import inspect
 from dataclasses import dataclass, field, replace
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Dict, Iterator, Optional
 
 from .cache import KernelTuningCache
 from .code_versioning import compute_code_version
@@ -383,6 +384,23 @@ def get_registry() -> dict:
     return dict(_REGISTRY)
 
 
+#: Subpackages the discovery leaves alone: benchmark scripts run their work when imported (they are started as files), and none of them registers a tuner of the library.
+_NOT_DISCOVERED = frozenset({"_benchmarks", "benchmarks"})
+
+
+def _library_modules(path: Any, prefix: str) -> Iterator[str]:
+    """Dotted names of the modules under ``path``, packages before their contents, without the subpackages ``_NOT_DISCOVERED`` (``pkgutil.walk_packages`` cannot skip a subtree: it imports
+    every package it meets and descends into it)."""
+    for info in pkgutil.iter_modules(path, prefix):
+        if info.name.rpartition(".")[2] in _NOT_DISCOVERED:
+            continue
+        yield info.name
+        if info.ispkg:
+            module = sys.modules.get(info.name)  # imported by the caller as it took the name; absent when that import failed
+            if module is not None and hasattr(module, "__path__"):
+                yield from _library_modules(module.__path__, f"{info.name}.")
+
+
 def discover_tuners(package: str, warn_on_import_fail: bool = True) -> dict:
     """Import every module under ``package`` so each module-level
     ``kernel_tuner(...)`` call fires, then return the accumulated registry.
@@ -396,7 +414,9 @@ def discover_tuners(package: str, warn_on_import_fail: bool = True) -> dict:
     duplicate-name guard in ``kernel_tuner`` surfaces genuine collisions.
 
     Import failures are logged at WARNING (not swallowed) and skipped so one
-    broken module never stops the walk. Returns ``{kernel_name: TunerSpec}``.
+    broken module never stops the walk. Subpackages named ``_benchmarks`` or
+    ``benchmarks`` are not imported: their scripts run at import. Returns
+    ``{kernel_name: TunerSpec}``.
     """
     # Resolve the package module. On failure the existing registry still stands
     # (we never cleared it), so return that rather than a misleading empty dict.
@@ -409,7 +429,7 @@ def discover_tuners(package: str, warn_on_import_fail: bool = True) -> dict:
     pkg_path = pkg.__path__ if hasattr(pkg, "__path__") else []
     collected = 0
 
-    for _importer, modname, _ispkg in pkgutil.walk_packages(path=pkg_path, prefix=f"{package}.", onerror=lambda _: None):
+    for modname in _library_modules(pkg_path, f"{package}."):
         try:
             importlib.import_module(modname)
             collected += 1
