@@ -27,7 +27,7 @@ import threading
 logger = logging.getLogger(__name__)
 
 __all__ = [
-    "block_size_for", "device_fill_blocks", "device_props", "device_resident_threads", "fill_grid_1d", "fixed_shared_block_size", "launch_1d", "launch_device_id", "numba_opt_in_dynamic_shared", "occupancy_block_candidates",
+    "block_size_for", "device_fill_blocks", "device_props", "device_resident_threads", "fill_grid_1d", "fixed_shared_block_size", "launch_1d", "launch_device_id", "numba_launchable_with_shared", "numba_opt_in_dynamic_shared", "occupancy_block_candidates",
     "opt_in_dynamic_shared", "shared_bytes_per_block",
 ]
 
@@ -219,6 +219,27 @@ def numba_opt_in_dynamic_shared(dispatcher: object, dyn_smem: int) -> bool:
         if not opt_in_dynamic_shared(func, dyn_smem):
             return False
     return True
+
+
+def numba_launchable_with_shared(dispatcher: object, args: tuple, dyn_smem: int) -> object:
+    """The numba ``@cuda.jit`` kernel to launch on ``args`` with ``dyn_smem`` bytes of dynamic shared memory, or ``None`` when the CURRENT device cannot give them.
+
+    Within the default (non-opt-in) limit that is ``dispatcher`` itself. Above it the kernel's dynamic shared-memory cap must be raised on a compiled function, so
+    the dispatcher is specialized for the types of ``args`` (numba compiles and caches it once per type tuple) and the cap of that specialization is raised; the
+    caller launches the returned specialization with the same arguments."""
+    props = device_props()
+    if not props:
+        return None
+    if int(dyn_smem) <= int(props["shared_per_block"]):
+        return dispatcher
+    if int(dyn_smem) > int(props.get("shared_per_block_optin", props["shared_per_block"])):
+        return None
+    try:
+        spec = dispatcher.specialize(*args)
+    except Exception as e:
+        logger.warning("specializing a numba kernel for %d bytes of dynamic shared memory failed: %s", int(dyn_smem), e)
+        return None
+    return spec if numba_opt_in_dynamic_shared(spec, dyn_smem) else None
 
 
 def _max_active_blocks_per_sm(block: int, regs_per_thread: int, static_smem: int, dyn_smem: int, props: dict) -> int:
