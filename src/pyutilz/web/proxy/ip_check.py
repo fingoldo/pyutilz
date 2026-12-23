@@ -7,19 +7,15 @@ object with a ``.text`` attribute.
 
 from __future__ import annotations
 
+import ipaddress
 import logging
-import re
 import sys
 from typing import Any, Dict, List, Optional, Tuple
 
 from pyutilz.core import jsonlib
+from pyutilz.web.exceptions import ProxyCheckError
 
 _log = logging.getLogger(__name__)
-
-# A bare IPv4 dotted-quad or IPv6 address -- used to decide whether the raw JSON response body
-# is a plausible fallback "IP" (see parse_ip_response's `{"origin": null}` fix below), not a
-# general-purpose IP validator (doesn't reject out-of-range octets; that's not this check's job).
-_IP_SHAPE_RE = re.compile(r"^(?:\d{1,3}\.){3}\d{1,3}$|^[0-9a-fA-F:]+$")
 
 _json_loads = jsonlib.loads
 _JSONDecodeError = jsonlib.JSONDecodeError
@@ -39,11 +35,22 @@ IP_CHECK_URLS = [
 ]
 
 
+def _first_address(text: str) -> str:
+    """The first of a comma-separated list if it is an IP address, else ``"?"``: an error code such as ``503`` in the body is not one."""
+    candidate = text.split(",")[0].strip()
+    try:
+        ipaddress.ip_address(candidate)
+    except ValueError:
+        return "?"
+    return candidate
+
+
 def parse_ip_response(text: str) -> str:
     """Extract IP from various IP-check service response formats.
 
     Handles JSON (``{"origin": "..."}`` or ``{"ip": "..."}``) and raw text.
     Comma-separated IPs (load-balanced httpbin) are split, first IP returned.
+    Anything that is not an IP address gives ``"?"``.
 
     >>> parse_ip_response('{"origin": "1.2.3.4"}')
     '1.2.3.4'
@@ -57,26 +64,20 @@ def parse_ip_response(text: str) -> str:
         try:
             data = _json_loads(body)
             raw = data.get("origin") or data.get("ip")  # audit-exempt: default_via_or -- empty origin means unset; falling back to the ip field is the intended chain
-            if isinstance(raw, str) and raw:
-                return raw.split(",")[0].strip()
-            # `raw` is missing/falsy/non-string (e.g. {"origin": null}, {"origin": ""}) --
-            # regression fix: falling back unconditionally to the raw JSON body text here meant
-            # a garbage/JSON-blob string (equal to neither "?" nor real_ip) reached
-            # check_ip_matches_real() as a false-positive "proxy works, IP differs" result. Only
-            # fall back to `body` if it independently looks like a plausible bare IP address;
-            # otherwise "?" -- the same sentinel get_ip() already uses for "unreachable" -- so the
-            # caller correctly treats this the same as every other unusable-response case.
-            return body if _IP_SHAPE_RE.match(body) else "?"
+            # `raw` can be missing/falsy/non-string (e.g. {"origin": null}, {"origin": ""}). Falling back
+            # to the raw JSON body text then meant that a garbage/JSON-blob string (equal to neither "?"
+            # nor real_ip) reached check_ip_matches_real() as a false-positive "proxy works, IP differs"
+            # result. "?" is the same sentinel get_ip() already uses for "unreachable", so the caller
+            # correctly treats this the same as every other unusable-response case.
+            return _first_address(raw) if isinstance(raw, str) else "?"
         except (_JSONDecodeError, ValueError) as exc:
-            _log.debug("parse_ip_response: body is not JSON, parsed as plain text: %s: %s", type(exc).__name__, exc)
-            return body if _IP_SHAPE_RE.match(body) else "?"
-    # Same shape guard as the JSON branch above, which previously covered only that half: a
-    # gateway or captive intermediary answering with an HTML error page ("<html>...503 Service
-    # Unavailable...") had that whole string returned as "the exit IP", and
+            _log.debug("parse_ip_response: the body looks like JSON and is not: %s: %s", type(exc).__name__, exc)
+            return "?"
+    # Checked here as well: a gateway or captive intermediary answering with an HTML error page
+    # ("<html>...503 Service Unavailable...") had that whole string returned as "the exit IP", and
     # check_ip_matches_real() then reported True ("differs from the real IP, proxy works") for a
-    # proxy that is dead or leaking. "?" is the sentinel get_ip() already uses for unusable.
-    candidate = body.split(",")[0].strip()
-    return candidate if _IP_SHAPE_RE.match(candidate) else "?"
+    # proxy that is dead or leaking.
+    return _first_address(body)
 
 
 def get_ip(session_or_requests: Any, prx: Optional[Dict[str, str]] = None, *, timeout: int = 10) -> str:
@@ -134,21 +135,30 @@ def check_ip_matches_real(
 
     Returns ``False`` if the proxy leaks the real IP or all IP-check services
     are unreachable.  Calls ``sys.exit()`` when *exit_on_fail* is True.
+
+    With a *real_ip* of ``"?"`` (the address without the proxy could not be found out) there is nothing to compare with: the result is
+    ``True``, because something answered through the session, and a WARNING says that it is not verified whether that was the proxy.
     """
-    if ip == "?":
-        msg = f"[PROXY] {lib_name} via proxy FAILED: all IP check services unreachable"
+    problem = _proxy_problem(ip, real_ip, lib_name)
+    if problem is not None:
         if exit_on_fail:
-            sys.exit(msg)
-        _log.error(msg)
+            sys.exit(problem)
+        _log.error(problem)
         return False
-    if ip == real_ip and real_ip != "?":
-        msg = f"[PROXY] ERROR: {lib_name} returns real IP {real_ip} -- proxy not working!"
-        if exit_on_fail:
-            sys.exit(msg)
-        _log.error(msg)
-        return False
-    _log.info("[PROXY] OK  %-10s: real=%s  proxy=%s", lib_name, real_ip, ip)
+    if real_ip == "?":
+        _log.warning("[PROXY] %s: NOT VERIFIED, the address without the proxy is unknown: proxy=%s", lib_name, ip)
+    else:
+        _log.info("[PROXY] OK  %-10s: real=%s  proxy=%s", lib_name, real_ip, ip)
     return True
+
+
+def _proxy_problem(ip: str, real_ip: str, lib_name: str) -> Optional[str]:
+    """What is wrong with a session that is seen as *ip* from outside, or None."""
+    if ip == "?":
+        return f"[PROXY] {lib_name} via proxy FAILED: all IP check services unreachable"
+    if ip == real_ip:
+        return f"[PROXY] ERROR: {lib_name} returns real IP {real_ip} -- proxy not working!"
+    return None
 
 
 def verify_proxy_ip(
@@ -156,10 +166,13 @@ def verify_proxy_ip(
     *,
     no_proxy_session: Any = None,
     lib_name: str = "proxy",
-    exit_on_fail: bool = True,
+    exit_on_fail: Optional[bool] = None,
     real_ip: Optional[str] = None,
 ) -> bool:
     """High-level proxy verification: compare proxy IP vs real IP.
+
+    Raises :class:`~pyutilz.web.exceptions.ProxyCheckError` when the proxy does not work, so that a program which ignores the result does
+    not go on with its own address. See :func:`check_ip_matches_real` for the case in which the real address cannot be found out.
 
     Parameters
     ----------
@@ -171,7 +184,7 @@ def verify_proxy_ip(
     lib_name
         Label for log messages (e.g. ``"curl_cffi"``, ``"requests"``).
     exit_on_fail
-        Call ``sys.exit()`` on failure.
+        What to do on failure instead of raising: *True* ends the program with ``sys.exit()``, *False* logs the failure and returns ``False``.
     real_ip
         Pre-fetched real IP.  If *None*, fetched via *no_proxy_session*.
     """
@@ -180,4 +193,8 @@ def verify_proxy_ip(
             raise ValueError("Provide either no_proxy_session or real_ip")
         real_ip = get_ip(no_proxy_session)
     proxy_ip = get_ip(proxy_session)
-    return check_ip_matches_real(proxy_ip, real_ip, lib_name, exit_on_fail=exit_on_fail)
+    if exit_on_fail is None:
+        problem = _proxy_problem(proxy_ip, real_ip, lib_name)
+        if problem is not None:
+            raise ProxyCheckError(problem)
+    return check_ip_matches_real(proxy_ip, real_ip, lib_name, exit_on_fail=bool(exit_on_fail))

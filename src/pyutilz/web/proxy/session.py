@@ -90,6 +90,9 @@ def requests_session(
     -----
     The resolved port offset is attached to the yielded session as ``proxy_port_offset`` -- see
     :func:`curl_session` for why.
+
+    The provider's proxy is used whatever ``HTTP(S)_PROXY`` or the system settings of the machine say; ``proxies=`` on an individual call
+    still wins.
     """
     import requests
 
@@ -97,18 +100,21 @@ def requests_session(
     s = requests.Session()
     s.proxies = provider.proxies(offset)
     s.proxy_port_offset = offset  # type: ignore[attr-defined]  # documented extension attribute, see the docstring above
-    if timeout is not None:
-        inner_request = s.request
+    inner_request = s.request
 
-        def _request_with_timeout(method: str, url: str, **kwargs: Any) -> Any:
-            """Delegates to the session's own request, supplying the pool default timeout when the caller gave none."""
+    def _request_through_the_provider(method: str, url: str, **kwargs: Any) -> Any:
+        """Delegates to the session's own request, supplying the pool default timeout and the provider's proxy when the caller gave none."""
+        if timeout is not None:
             kwargs.setdefault("timeout", timeout)
-            return inner_request(method, url, **kwargs)
+        # Named for each request: `requests` puts the proxies of the environment before the ones of the session, so with HTTPS_PROXY set the
+        # session's alone would be passed over without a word. `trust_env = False` would help too, but it also drops REQUESTS_CA_BUNDLE.
+        kwargs["proxies"] = {**s.proxies, **(kwargs.get("proxies") or {})}
+        return inner_request(method, url, **kwargs)
 
-        # Both codes: `method-assign` for replacing a bound method, `assignment` because the wrapper's
-        # `**kwargs` signature is deliberately looser than `Session.request`'s fully spelled-out one - it
-        # forwards whatever it is given. Subclassing `Session` instead would change the type callers receive.
-        s.request = _request_with_timeout  # type: ignore[method-assign,assignment]
+    # Both codes: `method-assign` for replacing a bound method, `assignment` because the wrapper's
+    # `**kwargs` signature is deliberately looser than `Session.request`'s fully spelled-out one - it
+    # forwards whatever it is given. Subclassing `Session` instead would change the type callers receive.
+    s.request = _request_through_the_provider  # type: ignore[method-assign,assignment]
     try:
         yield s
     finally:

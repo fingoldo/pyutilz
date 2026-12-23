@@ -110,6 +110,16 @@ class TestPortHealthTracker:
         port = tracker.pick_port(10)
         assert 1 <= port <= 10
 
+    @pytest.mark.parametrize("port_range, offset", [(1, 1), (0, 0), (-3, 0)])
+    def test_a_range_without_a_choice(self, tracker, port_range, offset):
+        assert tracker.pick_port(port_range) == offset
+
+    def test_a_ban_that_ran_out_is_not_counted(self, tracker):
+        with tracker._lock:
+            tracker._banned.update({7: time.monotonic() - 1.0, 8: time.monotonic() + 300})
+        assert tracker.stats()["banned_count"] == 1
+        assert tracker.stats()["banned_ports"] == [8]
+
     def test_reset(self, tracker):
         _build_outlier(tracker, bad_port=1, good_ports=(2, 3), n=10)
         tracker.reset()
@@ -143,6 +153,11 @@ class TestDecodoProvider:
         urls = {provider.proxy_url() for _ in range(50)}
         ports = {int(u.rsplit(":", 1)[-1]) for u in urls}
         assert all(10001 <= p <= 10500 for p in ports)
+
+    def test_without_a_range_the_base_port_itself_is_used(self):
+        """``port_range=0`` is one fixed proxy: with Decodo, port 10000 changes the exit address and 10001 keeps it."""
+        single = DecodoProvider(ProxyConfig(user="u", password="p", host="proxy.example.com", base_port=10000, port_range=0))  # pragma: allowlist secret
+        assert single.proxy_url().endswith("@proxy.example.com:10000")
 
     def test_proxies_dict(self, provider):
         d = provider.proxies(port_offset=42)
@@ -367,10 +382,13 @@ class TestDecodoSubscription:
         assert "37.50 GB" in sub.summary()
 
     def test_from_api_missing_fields(self):
+        """An answer without the quota leaves it unknown; it used to read as a quota of zero, that is, as used up."""
         sub = DecodoSubscription.from_api({})
         assert sub.service_type == "unknown"
-        assert sub.traffic_limit_gb == 0.0
-        assert sub.usage_pct == 0.0
+        assert sub.traffic_limit_gb is None
+        assert sub.traffic_used_gb is None
+        assert sub.remaining_gb is None
+        assert sub.usage_pct is None
 
 
 class TestDecodoTrafficReport:

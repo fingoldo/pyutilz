@@ -24,7 +24,7 @@ from . import browser, graphql, proxy, web, url_guard, exceptions
 
 # Same rationale as pyutilz.database: the domain's typed errors are part of its public surface,
 # so they resolve on the package itself rather than only under an undocumented submodule path.
-from .exceptions import NoFreeProxyError, OutcomeUnknownError, ProxyConfigurationError, ProxyFetchError, UnsafeURLError, WebError
+from .exceptions import NoFreeProxyError, OutcomeUnknownError, ProxyCheckError, ProxyConfigurationError, ProxyFetchError, UnsafeURLError, WebError
 
 # cached_client is NOT eagerly imported here (unlike its siblings above): it pulls in
 # pyutilz.core.serialization -> pyutilz.system.system, a heavier transitive chain that broke
@@ -41,6 +41,7 @@ __all__ = [
     "WebError",
     "NoFreeProxyError",
     "OutcomeUnknownError",
+    "ProxyCheckError",
     "ProxyConfigurationError",
     "ProxyFetchError",
     "UnsafeURLError",

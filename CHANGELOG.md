@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Behaviour change
 
+- `web.proxy.verify_proxy_ip` raises `ProxyCheckError` for a proxy that does not work instead of ending the program; `exit_on_fail=True` still ends it.
+- `DecodoProvider.proxy_url` percent-encodes the user name and the password itself; give them to `ProxyConfig` unencoded.
+- `DecodoSubscription` holds None for a quota or usage the API does not state; it was 0.0, which read as used up.
+- `DecodoProvider.get_traffic(days=N)` covers N times 24 hours; only with `group_by="day"` does it start at midnight.
 - `web.download_in_parallel` works with threads; it no longer replaces the sockets, `time.sleep` and `subprocess` of the whole process by those of gevent.
 - `pip install pyutilz[web]` no longer brings `grequests` and `fake-useragent`, which the package does not use.
 - `web.get_url(b_use_proxy=False)` no longer goes through the proxy that `set_proxy` has configured.
@@ -96,6 +100,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `web.proxy.requests_session` uses the proxy of the provider even when `HTTPS_PROXY` is set.
+- `web.proxy` with `port_range=0` connects to the base port instead of the port after it.
+- `graphql.beautify_gql_query` no longer cuts a query at a `#` inside a string, and keeps block strings as they are.
+- `web.proxy.parse_ip_response` returns only IP addresses; an error code such as `503` in the body is no longer taken for one.
 - `filemaker.post_filemaker_record` no longer creates a record several times when an answer is lost; it raises and says that the record may exist.
 - `filemaker.init` leaves the earlier settings in force when it fails.
 - `web.get_url` and the downloads no longer accept a body cut short when urllib3 1.26 is installed.

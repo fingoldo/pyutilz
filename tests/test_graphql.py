@@ -1,5 +1,7 @@
 from unittest.mock import MagicMock
 
+import pytest
+
 from pyutilz.web.graphql import text_to_graphql, beautify_gql_query, connect, execute
 
 
@@ -45,6 +47,18 @@ class TestBeautifyGqlQuery:
         assert lines, "beautify_gql_query returned an empty query"
         for line in lines:
             assert line == line.strip()
+
+    @pytest.mark.parametrize(
+        "literal",
+        ['"C#FFF"', '"a \\" # b"', '"\\\\"', '""', '"""one # two\n\n    three\n  }\n}"""', '"""with \\""" # inside"""'],
+    )
+    def test_a_string_literal_keeps_every_character(self, literal):
+        """A "#" begins a comment only outside a string, and the lines of a block string are part of its value."""
+        query = f"query {{\n  a(b: {literal}) # a comment with a {chr(34)} in it\n  {{ c }}\n}}"
+        assert beautify_gql_query(query) == f"query {{\na(b: {literal})\n{{ c }}}}"
+
+    def test_a_quote_that_is_never_closed_does_not_protect_the_comment(self):
+        assert beautify_gql_query('a: "b # c\nd # e "f"') == 'a: "b\nd'
 
     def test_removes_comment_only_lines(self):
         query = "query {\n# comment only\nfield\n}"

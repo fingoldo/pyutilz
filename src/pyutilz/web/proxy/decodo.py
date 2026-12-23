@@ -16,7 +16,7 @@ Usage::
     # Subscription & traffic
     subs = proxy.get_subscriptions()
     for s in subs:
-        print(s.service_type, s.used_gb, "/", s.limit_gb)
+        print(s.service_type, s.traffic_used_gb, "/", s.traffic_limit_gb)
 
     traffic = proxy.get_traffic(days=7, group_by="day")
 """
@@ -24,12 +24,15 @@ Usage::
 from __future__ import annotations
 
 import logging
+import math
 import os
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
+from urllib.parse import quote
 
 from .base import PortHealthTracker, ProxyConfig, ProxyProvider
+from pyutilz.text.secrets_scrub import redact_secrets
 from pyutilz.web.exceptions import ProxyConfigurationError, ProxyFetchError
 
 _log = logging.getLogger(__name__)
@@ -72,11 +75,15 @@ ALLOWED_LOCATIONS = [{"domain":"gate.decodo.com","country_iso":"country-us-city-
 
 @dataclass
 class DecodoSubscription:
-    """Parsed subscription info from ``/v2/subscriptions``."""
+    """Parsed subscription info from ``/v2/subscriptions``.
+
+    ``traffic_limit_gb`` and ``traffic_used_gb`` are None when the answer does not state them: a quota that is unknown must not read as a quota
+    of zero, which looks used up. ``remaining_gb`` and ``usage_pct`` are None as well then.
+    """
 
     service_type: str
-    traffic_limit_gb: float
-    traffic_used_gb: float
+    traffic_limit_gb: Optional[float]
+    traffic_used_gb: Optional[float]
     valid_from: str
     valid_until: str
     users_limit: int
@@ -84,36 +91,48 @@ class DecodoSubscription:
     raw: Dict[str, Any]
 
     @property
-    def remaining_gb(self) -> float:
-        """Remaining traffic allowance in GB (limit minus used)."""
+    def remaining_gb(self) -> Optional[float]:
+        """Remaining traffic allowance in GB (limit minus used), or None when one of the two is unknown."""
+        if self.traffic_limit_gb is None or self.traffic_used_gb is None:
+            return None
         return self.traffic_limit_gb - self.traffic_used_gb
 
     @property
-    def usage_pct(self) -> float:
-        """Percentage of the traffic limit used so far (0.0 if the limit is 0)."""
+    def usage_pct(self) -> Optional[float]:
+        """Percentage of the traffic limit used so far (0.0 if the limit is 0), or None when the limit or the usage is unknown."""
+        if self.traffic_limit_gb is None or self.traffic_used_gb is None:
+            return None
         return (self.traffic_used_gb / self.traffic_limit_gb * 100) if self.traffic_limit_gb > 0 else 0.0
 
     def summary(self) -> str:
-        """Render a human-readable multi-line summary with a progress bar of usage."""
-        bar_len = 30
-        filled = int(bar_len * self.usage_pct / 100)
-        bar = "#" * filled + "-" * (bar_len - filled)
-        return (
+        """Render a human-readable multi-line summary with a progress bar of usage (without the bar when the usage is unknown)."""
+        text = (
             f"{self.service_type}  "
             f"{self.valid_from} .. {self.valid_until}\n"
             f"  Limit: {_fmt_gb(self.traffic_limit_gb)}  "
             f"Used: {_fmt_gb(self.traffic_used_gb)}  "
-            f"Remaining: {_fmt_gb(self.remaining_gb)}\n"
-            f"  [{bar}] {self.usage_pct:.1f}%"
+            f"Remaining: {_fmt_gb(self.remaining_gb)}"
         )
+        usage = self.usage_pct
+        if usage is None:
+            return text
+        bar_len = 30
+        filled = min(bar_len, int(bar_len * usage / 100))
+        bar = "#" * filled + "-" * (bar_len - filled)
+        return f"{text}\n  [{bar}] {usage:.1f}%"
 
     @classmethod
     def from_api(cls, data: Dict[str, Any]) -> "DecodoSubscription":
         """Build a :class:`DecodoSubscription` from a raw ``/v2/subscriptions`` API response item."""
+        service_type = data.get("service_type", "unknown")
+        limit, used = _finite_or_none(data.get("traffic_limit")), _finite_or_none(data.get("traffic_per_period"))
+        unknown = [name for name, value in (("traffic_limit", limit), ("traffic_per_period", used)) if value is None]
+        if unknown:
+            _log.warning("Decodo subscription %s states no usable %s, so what is left of its traffic is unknown", service_type, " and no usable ".join(unknown))
         return cls(
-            service_type=data.get("service_type", "unknown"),
-            traffic_limit_gb=_safe_float(data.get("traffic_limit")),
-            traffic_used_gb=_safe_float(data.get("traffic_per_period")),
+            service_type=service_type,
+            traffic_limit_gb=limit,
+            traffic_used_gb=used,
             valid_from=data.get("valid_from", "?"),
             valid_until=data.get("valid_until", "?"),
             users_limit=_safe_int(data.get("users_limit", 0)),
@@ -179,18 +198,29 @@ def _safe_float(val: Any) -> float:
         return 0.0
 
 
+def _finite_or_none(val: Any) -> Optional[float]:
+    """``val`` as a finite float, or None when it is absent or not a number."""
+    try:
+        number = float(val)
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
+
+
 def _safe_int(val: Any, default: int = 0) -> int:
     """Coerce ``val`` to int, returning ``default`` on any conversion failure."""
     try:
         return int(val)
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, OverflowError) as exc:  # OverflowError: an infinite float, which is what json makes of the literal Infinity
         _log.debug("_safe_int: value is not an integer, default used: %s: %s", type(exc).__name__, exc)
         return default
 
 
-def _fmt_gb(gb: float) -> str:
-    """Format ``gb`` as a human-readable string, in GB if >=1.0 else in MB."""
-    if gb >= 1.0:
+def _fmt_gb(gb: Optional[float]) -> str:
+    """Format ``gb`` as a human-readable string, in GB from 1.0 on (in either direction: an overdrawn quota is negative), else in MB; None is "unknown"."""
+    if gb is None:
+        return "unknown"
+    if abs(gb) >= 1.0:
         return f"{gb:,.2f} GB"
     return f"{gb * 1024:,.1f} MB"
 
@@ -272,11 +302,12 @@ class DecodoProvider(ProxyProvider):
     def proxy_url(self, port_offset: Optional[int] = None) -> str:
         """Return proxy URL with sticky-session port.
 
-        If *port_offset* is ``None``, picks a random healthy port.
+        If *port_offset* is ``None``, picks a random healthy port. The user name and the password are percent-encoded, so give them to
+        :class:`ProxyConfig` as the vendor shows them: with a "/" or "#" in it, a password would otherwise end the address early.
         """
         offset = port_offset if port_offset is not None else self.pick_port()
         c = self.config
-        return f"{c.protocol}://{c.user}:{c.password}@{c.host}:{c.base_port + offset}"
+        return f"{c.protocol}://{quote(c.user, safe='')}:{quote(c.password, safe='')}@{c.host}:{c.base_port + offset}"
 
     # ── Decodo API ──────────────────────────────────────────────────────────
 
@@ -290,11 +321,13 @@ class DecodoProvider(ProxyProvider):
         """Fetch subscription info from Decodo API.
 
         Tries ``/v2/subscriptions`` first, falls back to ``/v2/sub-users``.
-        Not all account types support all endpoints.
+        Not all account types support all endpoints. Raises :class:`ProxyFetchError` naming what each of them answered when neither works.
         """
         import requests
 
         headers = self._api_headers()
+        failures: List[str] = []
+        last_error: Optional[Exception] = None
         for endpoint in ["/v2/subscriptions", "/v2/sub-users"]:
             try:
                 r = requests.get(f"{API_BASE}{endpoint}", headers=headers, timeout=15)
@@ -302,14 +335,15 @@ class DecodoProvider(ProxyProvider):
                 data = r.json()
                 items = data if isinstance(data, list) else [data]
                 return [DecodoSubscription.from_api(item) for item in items]
-            except requests.RequestException:  # noqa: PERF203 -- per-iteration fault isolation is intentional (try the next endpoint)
+            except requests.RequestException as e:  # noqa: PERF203 -- per-iteration fault isolation is intentional (try the next endpoint)
                 # Regression fix: only requests.HTTPError (raised by raise_for_status() on a
                 # non-2xx response) was caught here -- a Timeout/ConnectionError on the FIRST
                 # endpoint (a transient network blip, not an "endpoint unsupported" signal)
                 # previously propagated uncaught instead of falling through to try the second
                 # endpoint, even though the second endpoint might well have succeeded.
-                continue
-        raise ProxyFetchError("Could not fetch subscriptions from any Decodo API endpoint")
+                last_error = e
+                failures.append(f"{endpoint}: {type(e).__name__}: {redact_secrets(str(e))}")
+        raise ProxyFetchError(f"Could not fetch subscriptions from any Decodo API endpoint ({'; '.join(failures)})") from last_error
 
     def get_endpoints(self) -> Dict[str, Any]:
         """Fetch available proxy endpoints from ``/v2/endpoints``.
@@ -357,7 +391,9 @@ class DecodoProvider(ProxyProvider):
         proxy_type
             One of :data:`PROXY_TYPES`.
         days
-            If > 0, compute *start*/*end* as ``[now - days, now]``.
+            If > 0, compute *start*/*end* as ``[now - days, now]``. With ``group_by="day"`` the window starts at 00:00 UTC of its first day, so
+            that every row except today's stands for a whole day: ``days=1`` is all of yesterday plus today so far. For the last N times
+            24 hours take another grouping, for example ``"hour"``.
         start, end
             Explicit date strings (``"YYYY-MM-DD HH:MM:SS"``).
         group_by
@@ -368,7 +404,7 @@ class DecodoProvider(ProxyProvider):
 
         now = datetime.now(timezone.utc)
         if days > 0:
-            start = (now - timedelta(days=days)).strftime("%Y-%m-%d 00:00:00")
+            start = (now - timedelta(days=days)).strftime("%Y-%m-%d 00:00:00" if group_by == "day" else "%Y-%m-%d %H:%M:%S")
             end = now.strftime("%Y-%m-%d %H:%M:%S")
         elif start is None or end is None:
             raise ValueError("Provide either days>0 or explicit start/end")

@@ -11,7 +11,8 @@ logger=logging.getLogger(__name__)
 # Packages
 # ----------------------------------------------------------------------------------------------------------------------------
 
-from typing import Any, Optional
+import re
+from typing import Any, List, Optional
 
 # ----------------------------------------------------------------------------------------------------------------------------
 # Normal Imports
@@ -152,18 +153,27 @@ def text_to_graphql(text: str) -> str:
     """
     return text.replace("\\", "\\\\")
 
+# A block string ("""..."""), a string or a comment, whichever begins first: a "#" inside a string literal belongs to the string.
+_GQL_LITERAL_OR_COMMENT = re.compile(r'"""(?:\\"""|(?!\\?""").)*"""|"(?:\\[^\r\n]|[^"\\\r\n])*"|#[^\r\n]*', re.DOTALL)
+_GQL_PLACEHOLDER = re.compile("\0([0-9]+)\0")  # NUL is not allowed in a GraphQL document, so a query cannot contain one of its own
+
+
 def beautify_gql_query(query: str, join_token_find: str = "}\n}", join_token_replace: str = "}}") -> str:  # nosec B107 - "}\n}" is a GraphQL closing-brace text pattern used for query reformatting, not a credential
     """
-    Get rid of comments in a graphql query
+    Get rid of comments in a graphql query, and of its indentation and empty lines. String literals keep every character, block strings included.
     """
-    fixedlines = []
-    lines = query.split("\n")
-    for line in lines:
-        lineparts = line.split("#")
-        res = lineparts[0].strip()
-        if res:
-            fixedlines.append(res)
-    result = "\n".join(fixedlines)
+    literals: List[str] = []
+
+    def _set_aside(match: "re.Match[str]") -> str:
+        """Nothing for a comment; the number of the literal for a string, so that no step below changes what is in it."""
+        found = match.group()
+        if found.startswith("#"):
+            return ""
+        literals.append(found)
+        return f"\0{len(literals) - 1}\0"
+
+    bare = _GQL_LITERAL_OR_COMMENT.sub(_set_aside, query)
+    result = "\n".join(line for line in (raw.strip() for raw in bare.split("\n")) if line)
     while join_token_find in result:
         result = result.replace(join_token_find, join_token_replace)
-    return result
+    return _GQL_PLACEHOLDER.sub(lambda match: literals[int(match.group(1))], result)

@@ -25,6 +25,10 @@ class ProxyFetchError(WebError, RuntimeError):
     """A proxy-provider API call (subscriptions, endpoint list) failed against every endpoint tried."""
 
 
+class ProxyCheckError(WebError, RuntimeError):
+    """A proxy is not in effect or cannot be reached: the outside sees the machine's own address, or no address could be found out through it."""
+
+
 class NoFreeProxyError(WebError, TimeoutError):
     """Every proxy of the pool was in use or put aside after a failure, and none became free within the time the caller allowed."""
 

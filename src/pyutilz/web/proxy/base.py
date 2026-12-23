@@ -13,7 +13,7 @@ import threading
 import time
 from abc import ABC, abstractmethod
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Deque, Dict, List, Optional
 
 _log = logging.getLogger(__name__)
@@ -26,7 +26,7 @@ class ProxyConfig:
     """Credential + endpoint configuration for a proxy provider."""
 
     user: str
-    password: str
+    password: str = field(repr=False)  # a config that ends up in a log line or a traceback must not take the password along
     host: str
     base_port: int
     port_range: int = 500
@@ -245,16 +245,15 @@ class PortHealthTracker:
         return True
 
     def pick_port(self, port_range: int) -> int:
-        """Pick a random non-banned port offset in ``[1, port_range]``.
+        """Pick a random non-banned port offset in ``[1, port_range]``; a range of 0 has no offsets to pick from, so it gives 0, the base port itself.
 
         Falls back to any port (logged) if no unbanned candidate is found after 10 tries.
         """
-        # Regression fix: port_range<=0 made random.randint(1, port_range) raise ValueError
-        # ("empty range") -- port_range=0 is a plausible way to express "single fixed proxy, no
-        # rotation range" (mirrored by web.py's is_rotating_proxy() for the OTHER proxy
-        # subsystem in this package, which recognizes a fixed min==max port the same way).
+        # port_range=0 is how a single fixed proxy without a rotation range is written (mirrored by web.py's is_rotating_proxy() for the OTHER
+        # proxy subsystem in this package, which recognizes a fixed min==max port the same way). The callers add the offset to the base port, so
+        # anything but 0 would connect to the port after the configured one.
         if port_range <= 1:
-            return 1
+            return max(port_range, 0)
         with self._lock:
             if not self._banned:
                 return random.randint(1, port_range)  # nosec B311 - non-cryptographic random selection of a sticky-session proxy port offset for load spreading, not a security control
@@ -293,9 +292,10 @@ class PortHealthTracker:
             total_errors = sum(ps.errors for ps in qualified.values())
             total_reqs = sum(ps.total for ps in qualified.values())
             avg_rate = total_errors / total_reqs if total_reqs > 0 else 0.0
+            banned = [port for port, expiry in self._banned.items() if now < expiry]  # a ban that ran out stays in the dict until somebody asks for its port
             return {
-                "banned_count": len(self._banned),
-                "banned_ports": list(self._banned.keys())[:20],
+                "banned_count": len(banned),
+                "banned_ports": banned[:20],
                 "tracked_ports": len(self._ports),
                 "qualified_ports": len(qualified),
                 "avg_error_rate": round(avg_rate, 4),
