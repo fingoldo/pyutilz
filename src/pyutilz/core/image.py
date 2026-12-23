@@ -18,23 +18,55 @@ logger = logging.getLogger(__name__)
 # ----------------------------------------------------------------------------------------------------------------------------
 
 
+from contextlib import contextmanager
 from os.path import getsize
 
 from sys import getsizeof
+import threading
 
 from pyutilz.text.strings import remove_json_defaults
 
-from typing import Any, Optional, Tuple
+from typing import Any, Iterator, Optional, Tuple
 
 try:
     import PIL.Image  # module-level PIL binding; the handle-closing tests stub and inspect it
-except ImportError:  # optional extra 'imaging': absent in a core-only install
+except ImportError:  # optional extra 'system': absent in a core-only install
     PIL = None  # type: ignore[assignment]
 
 try:
     from PIL.ExifTags import TAGS  # public re-export of Pillow's EXIF tag table, part of the module surface
-except ImportError:  # optional extra 'imaging': absent in a core-only install
+except ImportError:  # optional extra 'system': absent in a core-only install
     TAGS = None  # type: ignore[assignment]
+
+_truncated_lock = threading.Lock()
+_images_being_read = 0  # calls of get_image_properties that run right now
+_truncated_before = False  # Pillow's own setting from before the first of them
+
+
+@contextmanager
+def _truncated_images(allowed: bool) -> Iterator[None]:
+    """Set Pillow's switch for truncated images while the block runs, and put it back on every way out.
+
+    Pillow has one switch for the whole process. Blocks that overlap in several threads share it: it is on while one of them allows truncated images,
+    and the last one puts back what was there before the first.
+    """
+    global _images_being_read, _truncated_before
+    from PIL import ImageFile
+
+    with _truncated_lock:
+        if _images_being_read == 0:
+            _truncated_before = ImageFile.LOAD_TRUNCATED_IMAGES
+            ImageFile.LOAD_TRUNCATED_IMAGES = allowed
+        elif allowed:
+            ImageFile.LOAD_TRUNCATED_IMAGES = True
+        _images_being_read += 1
+    try:
+        yield
+    finally:
+        with _truncated_lock:
+            _images_being_read -= 1
+            if _images_being_read == 0:
+                ImageFile.LOAD_TRUNCATED_IMAGES = _truncated_before
 
 
 def ensure_bytes_converted(obj: dict) -> dict:
@@ -46,11 +78,12 @@ def ensure_bytes_converted(obj: dict) -> dict:
             try:
                 obj[field] = value.decode("UTF-8")
             except Exception:
-                logger.warning("Error when decoding byte property %s: %r", field, value)  # audit-exempt: unthrottled_hot_loop_log -- per undecodable byte field of one image, bounded by the field count
+                # Only the size: a colour profile has several kilobytes, and an EXIF block may hold the place where the picture was taken.
+                logger.warning("Error when decoding byte property %s: %s bytes are not UTF-8 text", field, len(value))  # audit-exempt: unthrottled_hot_loop_log -- per undecodable byte field of one image, bounded by the field count
                 del obj[field]
         elif isinstance(value, dict):
             ensure_bytes_converted(value)
-        elif type(value) in (tuple, IFDRational):
+        elif isinstance(value, (tuple, IFDRational)):
             obj[field] = str(value)
     return obj
 
@@ -62,7 +95,7 @@ def _decode_exif(exifdata: Any, skip_unknown_exif_tags: bool, orig_img: Any) -> 
 
     decoded_exif = {}
     for tag_id, tag_value in exifdata.items():
-        if type(tag_value) in (tuple, IFDRational):
+        if isinstance(tag_value, (tuple, IFDRational)):
             tag_value = str(tag_value)
         # get the tag name, instead of human unreadable tag id
         tag = TAGS.get(tag_id)
@@ -77,14 +110,19 @@ def _decode_exif(exifdata: Any, skip_unknown_exif_tags: bool, orig_img: Any) -> 
                 tag_value = tag_value.decode("UTF-8")
             except Exception:
                 logger.warning(  # audit-exempt: unthrottled_hot_loop_log -- per undecodable tag of one image, bounded by the tag count
-                    "Error when decoding byte property %s: %s in image %s",
+                    "Error when decoding byte property %s: %s bytes are not UTF-8 text in image %s",
                     tag,
-                    tag_value,
+                    len(tag_value),
                     orig_img if isinstance(orig_img, str) else "",
                 )
                 continue
         decoded_exif[tag] = tag_value
     return decoded_exif
+
+
+def _copy_dicts(info: dict) -> dict:
+    """``info`` in dicts of its own, the nested ones too. The other values are shared."""
+    return {key: _copy_dicts(value) if isinstance(value, dict) else value for key, value in info.items()}
 
 
 def _normalize_info(info: dict, decoded_exif: dict) -> dict:
@@ -122,6 +160,26 @@ def _build_image_response(width: int, height: int, image_bytes: bytes, filesize:
     return res
 
 
+def _read_properties(img: Any, skip_unknown_exif_tags: bool, filesize: Optional[int], orig_img: Any) -> Tuple[bytes, dict]:
+    """The pixels and the metadata of an opened image, which is not changed."""
+    try:
+        exifdata = img.getexif()
+    except Exception as e:
+        logger.exception(e)
+        exifdata = {}
+
+    decoded_exif = _decode_exif(exifdata, skip_unknown_exif_tags, orig_img)
+
+    width, height = img.size
+
+    info = _copy_dicts(img.info)
+    if info:
+        decoded_exif = _normalize_info(info, decoded_exif)
+
+    image_bytes = img.tobytes()
+    return image_bytes, _build_image_response(width, height, image_bytes, filesize, decoded_exif, info)
+
+
 def get_image_properties(
     img: Any,  # path (str) or an already-opened PIL image
     skip_unknown_exif_tags: bool = True,
@@ -144,65 +202,31 @@ def get_image_properties(
 
     ``allow_truncated`` tolerates a truncated image for the duration of THIS call only. Pillow's
     ``ImageFile.LOAD_TRUNCATED_IMAGES`` is a process-global that changes decoding for every other
-    PIL user in the process, so it is restored on exit rather than left flipped on.
-    """
-    from PIL import ImageFile
+    PIL user in the process, so it is restored on exit rather than left flipped on. While such a call
+    runs, other threads that decode an image tolerate a truncated one too.
 
+    An image that you pass opened is left as it is, and open. Without Pillow the call raises ``ImportError``.
+    """
     if PIL is None:
-        raise ImportError("get_image_properties needs Pillow; install the imaging extra")
+        raise ImportError('get_image_properties needs Pillow: pip install "pyutilz[system]"', name="PIL")
 
     if skip_empty_exif is not None:
         logger.warning("get_image_properties: `skip_empty_exif` is a deprecated alias of `skip_unknown_exif_tags`; please rename the argument.")
         skip_unknown_exif_tags = skip_empty_exif
 
-    prev_load_truncated = ImageFile.LOAD_TRUNCATED_IMAGES
-    ImageFile.LOAD_TRUNCATED_IMAGES = allow_truncated
+    if not isinstance(img, str):
+        with _truncated_images(allow_truncated):
+            return _read_properties(img, skip_unknown_exif_tags, filesize, img)
 
-    orig_img = img
-
-    # filesize
-
-    opened_here = False
-    if isinstance(img, str):
-        if filesize is None:
-            filesize = getsize(img)
+    if filesize is None:
+        filesize = getsize(img)
+    with _truncated_images(allow_truncated):  # also while the file is opened: the PNG reader looks at the switch there
         try:
-            img = PIL.Image.open(img)  # audit-exempt: resource_handle_safety -- handle ownership is tracked in opened_here and closed on the exit path
-            opened_here = True
+            opened = PIL.Image.open(img)  # audit-exempt: resource_handle_safety -- closed in the finally below
         except Exception as e:
             logger.exception(e)
-            ImageFile.LOAD_TRUNCATED_IMAGES = prev_load_truncated
             return None, None
-
-    try:
-        # get exif
-
         try:
-            exifdata = img.getexif()
-        except Exception as e:
-            logger.exception(e)
-            exifdata = {}
-
-        # decode exif
-
-        decoded_exif = _decode_exif(exifdata, skip_unknown_exif_tags, orig_img)
-
-        width, height = img.size
-
-        info = img.info
-
-        if info:
-            decoded_exif = _normalize_info(info, decoded_exif)
-
-        # convert to bytes
-
-        image_bytes = img.tobytes()
-
-        # construct response object
-
-        res = _build_image_response(width, height, image_bytes, filesize, decoded_exif, info)
-        return image_bytes, res
-    finally:
-        ImageFile.LOAD_TRUNCATED_IMAGES = prev_load_truncated
-        if opened_here:
-            img.close()
+            return _read_properties(opened, skip_unknown_exif_tags, filesize, img)
+        finally:
+            opened.close()

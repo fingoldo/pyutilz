@@ -361,10 +361,17 @@ class TestImageProperties:
         assert res == {"height": 0, "width": 0, "size": 0}
         assert image_bytes == b""
 
-    def test_a_missing_pillow_raises_with_the_install_hint(self, monkeypatch, tmp_path):
-        monkeypatch.setattr(image_mod, "PIL", None)
-        with pytest.raises(ImportError, match="get_image_properties needs Pillow; install the imaging extra"):
-            image_mod.get_image_properties(_FakeImage())
+    def test_without_pillow_the_error_names_the_extra_that_brings_it(self, monkeypatch):
+        import importlib.util
+
+        for name in ("PIL", "PIL.Image", "PIL.ExifTags", "PIL.ImageFile"):
+            monkeypatch.setitem(sys.modules, name, None)  # an import of it fails, as where Pillow is not installed
+        spec = importlib.util.spec_from_file_location("image_without_pillow", image_mod.__file__)
+        without_pillow = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(without_pillow)
+        with pytest.raises(ImportError, match=r'needs Pillow: pip install "pyutilz\[system\]"') as raised:
+            without_pillow.get_image_properties(_FakeImage())
+        assert raised.value.name == "PIL"
 
     def test_unknown_tags_do_not_end_the_decoding(self):
         exif = {_UNKNOWN_TAG: "x", _MAKE_TAG: "Acme"}
@@ -422,15 +429,15 @@ def _real_pillow_fixture(monkeypatch):
 
 @pytest.mark.usefixtures("_real_pillow_fixture")
 class TestImageSecondRound:
-    def test_an_undecodable_bytes_warning_names_the_field_then_its_value(self, caplog):
+    def test_an_undecodable_bytes_warning_names_the_field_and_the_size_of_its_value(self, caplog):
         with caplog.at_level(_logging.WARNING):
             image_mod.ensure_bytes_converted({"a": b"\x80\x81"})
-        assert [r.getMessage() for r in caplog.records] == ["Error when decoding byte property a: b'\\x80\\x81'"]
+        assert [r.getMessage() for r in caplog.records] == ["Error when decoding byte property a: 2 bytes are not UTF-8 text"]
 
-    def test_an_undecodable_exif_bytes_warning_names_the_tag_the_value_and_the_image(self, caplog):
+    def test_an_undecodable_exif_bytes_warning_names_the_tag_the_size_and_the_image(self, caplog):
         with caplog.at_level(_logging.WARNING):
             image_mod._decode_exif({_MAKE_TAG: b"\xff\xfe"}, True, "img.jpg")
-        assert [r.getMessage() for r in caplog.records] == ["Error when decoding byte property Make: b'\\xff\\xfe' in image img.jpg"]
+        assert [r.getMessage() for r in caplog.records] == ["Error when decoding byte property Make: 2 bytes are not UTF-8 text in image img.jpg"]
 
     def test_an_undecodable_exif_value_from_a_non_path_image_names_no_image(self, caplog):
         with caplog.at_level(_logging.WARNING):
