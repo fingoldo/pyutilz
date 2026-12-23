@@ -242,18 +242,14 @@ def test_f30_gemini_cache_hits_are_billed_at_the_cache_rate():
 # ---------------------------------------------------------------------------
 
 
-def test_f36_every_priced_openai_model_has_the_other_table_entries():
-    from pyutilz.llm.openai_provider import _CACHE_HIT_COST, _CONTEXT_WINDOW, _MAX_TOKENS, _PRICING
+def test_f36_a_pro_model_has_no_discount_for_cached_input():
+    """Its cached input was priced at the rate of gpt-5-mini, because a table of its own for these rates lacked the row."""
+    from pyutilz.llm._openai_models import OPENAI_MODELS
 
-    assert not set(_PRICING) - set(_CACHE_HIT_COST)
-    assert not set(_PRICING) - set(_MAX_TOKENS)
-    assert not set(_PRICING) - set(_CONTEXT_WINDOW)
-
-
-def test_f36_o1_pro_cache_rate_is_not_borrowed_from_gpt5_mini():
-    from pyutilz.llm.openai_provider import _CACHE_HIT_COST, _PRICING
-
-    assert _CACHE_HIT_COST["o1-pro"] > _PRICING["gpt-5-mini"][0]
+    pro = {name: spec for name, spec in OPENAI_MODELS.items() if name.endswith("-pro")}
+    assert {"o1-pro", "o3-pro", "gpt-5-pro", "gpt-5.5-pro"} <= set(pro)
+    for name, spec in pro.items():
+        assert spec.cached_per_1m == spec.input_per_1m, name
 
 
 def test_f36_dated_snapshot_inherits_its_family_budget():
@@ -267,21 +263,23 @@ def test_f36_dated_snapshot_inherits_its_family_budget():
 
 
 def test_f54_unknown_xai_model_warns_once(caplog):
-    """It silently took the cheapest tariff in the table, under-reporting session cost several times over with nothing in the log."""
+    """It silently took the cheapest tariff in the table, under-reporting session cost several times over with nothing in the log.
+    That tariff belonged to a retired model: the newest one stands for an unknown one now."""
     from pyutilz.llm.xai_provider import XAIProvider
 
     reset_log_throttles()
     p = XAIProvider.__new__(XAIProvider)
     with caplog.at_level("WARNING"):
-        assert p._input_cost_per_1m("totally-unknown-model") == 0.20
+        assert p._input_cost_per_1m("totally-unknown-model") == 2.00
     assert any("unknown" in r.getMessage() for r in caplog.records)
 
 
-def test_f54_dated_grok_snapshot_resolves_by_prefix():
+def test_f54_dated_grok_snapshot_resolves_to_its_model():
+    """xAI has answered the name grok-4 with grok-4.3, at the price of that one, since 2026-05-15."""
     from pyutilz.llm.xai_provider import XAIProvider
 
     p = XAIProvider.__new__(XAIProvider)
-    assert p._input_cost_per_1m("grok-4-0709-2026-01-01") == 3.00
+    assert p._input_cost_per_1m("grok-4-0709-2026-01-01") == 1.25
 
 
 # ---------------------------------------------------------------------------

@@ -64,8 +64,8 @@ class TestProv25GeminiBlockReasons:
 
     @pytest.mark.asyncio
     async def test_pro_long_context_call_bills_the_upper_tier(self) -> None:
-        p, _ = _gemini("gemini-2.5-pro", _gem_response(prompt_tokens=300_000))
+        p, _ = _gemini("gemini-3.1-pro-preview", _gem_response(prompt_tokens=300_000))
         await p.generate.__wrapped__(p, "q", max_tokens=100)
         cost = p.get_session_cost()
-        # 300K input at $2.50 (not $1.25) + 3 output tokens at $15 (not $10).
-        assert cost["total_cost_usd"] == pytest.approx((300_000 * 2.50 + 3 * 15.0) / 1_000_000)
+        # 300K input at $4 (not $2) + 3 output tokens at $18 (not $12).
+        assert cost["total_cost_usd"] == pytest.approx((300_000 * 4.00 + 3 * 18.0) / 1_000_000)

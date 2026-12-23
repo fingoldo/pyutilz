@@ -754,7 +754,7 @@ def test_the_post_passes_that_timeout_rather_than_the_clients_construction_time_
 
     with pytest.raises(RuntimeError):
         asyncio.run(probe._post_and_unwrap({"max_tokens": 30_000}))
-    assert seen["timeout"] == pytest.approx(1000.0)
+    assert seen["timeout"] == httpx.Timeout(1000.0, connect=10.0)
 
 
 @pytest.mark.asyncio
@@ -795,8 +795,8 @@ async def test_a_streamed_call_gets_the_same_derived_timeout_as_a_buffered_one()
         async for _ in probe.generate_stream("p", max_tokens=54_853):
             pass
 
-    assert seen["timeout"] == probe._timeout_for(body), "the stream must not fall back to the client default"
-    assert seen["timeout"] > 240.0
+    assert seen["timeout"] == httpx.Timeout(probe._timeout_for(body), connect=10.0), "the stream must not fall back to the client default"
+    assert seen["timeout"].read > 240.0
 
 
 class TestAnErrorInsideA200EnvelopeIsTheStatusItNames:

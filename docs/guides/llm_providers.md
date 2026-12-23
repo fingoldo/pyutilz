@@ -153,6 +153,11 @@ first writing, it killed every capture from the one model that emits 70,783 toke
 largest clean emission across the fleet is 85,694 (`finish_reason="stop"`), needing 2,856 s, so the cap is
 3,000 s. Only the derived half is clamped — a slow-tier model keeps whatever `_get_timeout` grants it.
 
+Neither the name nor `max_tokens` tells how long a model thinks before its first word, and nothing arrives
+meanwhile. A request with an effort of `medium` or more, or to a model that thinks unasked, therefore waits
+for at least 20 minutes, on xAI for the hour that its documentation asks for. DeepSeek sends signs of life
+while it thinks and needs no such time. The connection itself has 10 seconds in every case.
+
 **Stream a long generation: `generate_stream`, not `generate`.** A non-streamed call receives its answer only
 at the end, so its read timeout has to cover the whole generation, and no sizing of that timeout rescues a
 route that is merely slow. Measured: `qwen/qwen3.8-flash` pinned to alibaba spent three non-streamed attempts

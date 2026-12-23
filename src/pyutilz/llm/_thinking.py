@@ -14,9 +14,11 @@ from __future__ import annotations
 
 import logging
 import re
+from collections.abc import Collection
 from typing import Any
 
 from pyutilz.dev.logginglib import ONCE, log_throttle
+from pyutilz.llm._gemini_models import gemini_model_spec
 from pyutilz.llm.base import normalize_thinking
 
 logger = logging.getLogger(__name__)
@@ -36,6 +38,26 @@ THINKING_BUDGETS: dict[str, int] = {
 }
 #: Anthropic's minimum accepted budget; the answer needs at least as much again.
 MIN_THINKING_BUDGET = 1024
+
+#: Every level of thinking that a vendor has a word for, in rising order. No model takes all of them.
+EFFORT_ORDER = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
+#: How OpenAI ends the refusal of a level: "Supported values are: 'none', 'low', 'medium', and 'high'."
+_NAMED_LEVELS = re.compile(r"supported values are:?([^.]*)", re.IGNORECASE)
+
+
+def nearest_level(effort: str, levels: Collection[str]) -> str | None:
+    """The one of a model's ``levels`` for ``effort``: the same one, else the next one above it, else the highest. None for a word that no vendor has."""
+    if effort not in EFFORT_ORDER or not levels:
+        return None
+    above = [level for level in EFFORT_ORDER[EFFORT_ORDER.index(effort) :] if level in levels]
+    return above[0] if above else max(levels, key=EFFORT_ORDER.index)
+
+
+def levels_named_in(refusal: str) -> tuple[str, ...]:
+    """The levels that a refusal says the model takes, in rising order. Empty when it names none."""
+    named = _NAMED_LEVELS.search(refusal)
+    words = set(re.findall(r"[a-z]+", named[1].lower())) if named is not None else set()
+    return tuple(level for level in EFFORT_ORDER if level in words)
 
 
 def thinking_tokens(thinking: bool | str | int | None) -> int | None:
@@ -131,70 +153,27 @@ def claude_code_thinking_tokens(thinking: bool | str | int | None) -> int | None
     return max(budget, MIN_THINKING_BUDGET)
 
 
-#: Gemini 3 ``thinking_level`` values (https://ai.google.dev/gemini-api/docs/thinking). Levels above ``high`` have no
-#: Gemini counterpart and clamp to it.
-GEMINI_THINKING_LEVELS: dict[str, str] = {
-    "minimal": "minimal",
-    "low": "low",
-    "medium": "medium",
-    "high": "high",
-    "xhigh": "high",
-    "max": "high",
-}
-_GEMINI_LEVEL_ORDER = ("minimal", "low", "medium", "high")
-#: The Gemini 3 models that do not take all four levels, per the thinking guide fetched 2026-09-26 and 2026-12-23.
-_GEMINI_FEWER_LEVELS: dict[str, tuple[str, ...]] = {
-    "gemini-3-pro": ("low", "high"),
-    "gemini-3.1-pro": ("low", "medium", "high"),
-    "gemini-3.7-flash": ("low", "medium", "high"),
-    "gemini-3.8-flash": ("low", "medium", "high"),
-}
-#: The least and the most ``thinking_budget`` that a Gemini 2.5 model takes besides 0 (same guide). One outside is refused with a 400.
-_GEMINI_BUDGET_RANGES: dict[str, tuple[int, int]] = {
-    "gemini-2.5-pro": (128, 32_768),
-    "gemini-2.5-flash-lite": (512, 24_576),
-    "gemini-2.5-flash": (1, 24_576),
-}
-
-
-def _gemini_name(model: str) -> str:
-    """``model`` in lower case, without the ``models/`` that the API puts in front."""
-    return model.lower().rpartition("models/")[2]
-
-
-def _gemini_row(model: str, table: dict[str, Any], default: Any) -> Any:
-    """The entry of ``table`` for the family that ``model`` belongs to. A longer name stands before the one that it begins with."""
-    return next((row for prefix, row in table.items() if _gemini_name(model).startswith(prefix)), default)
-
-
-def _uses_thinking_level(model: str) -> bool:
-    """Gemini 3 and later are configured by ``thinking_level``; 2.x by ``thinking_budget``."""
-    match = re.match(r"gemini-(\d+)", _gemini_name(model))
-    return match is not None and int(match.group(1)) >= 3
-
-
 def gemini_thinking_config(thinking: bool | str | int | None, model: str) -> dict[str, Any] | None:
     """The ``ThinkingConfig`` keyword arguments for a ``thinking=`` request, or None to send no thinking config.
 
-    Gemini 3 is steered by ``thinking_level`` and cannot switch thinking off: "off" becomes the lowest level the model
-    documents (``minimal``, or ``low`` where there is none). A number of tokens counts as the nearest level.
-    Gemini 2.5 keeps the budget form, see :func:`gemini_thinking_budget`.
+    Gemini 3 and later, and Gemma, are steered by ``thinking_level`` and cannot switch thinking off: "off" becomes the lowest level that the model
+    documents (``minimal``, or ``low`` where there is none). A number of tokens counts as the nearest level, and a level that the model lacks becomes
+    the next one above it. The 2.5 models keep the budget form, see :func:`gemini_thinking_budget`.
     """
     if thinking is None:
         return None
-    if not _uses_thinking_level(model):
+    levels = gemini_model_spec(model).levels
+    if not levels:
         budget = gemini_thinking_budget(thinking, model)
         return None if budget is None else {"thinking_budget": budget}
-    levels = _gemini_row(model, _GEMINI_FEWER_LEVELS, _GEMINI_LEVEL_ORDER)
     enabled, effort = thinking_level(thinking, model, levels)
     if not enabled:
         return {"thinking_level": levels[0]}
-    level = "medium" if effort is None else GEMINI_THINKING_LEVELS.get(effort)
+    level = nearest_level("medium" if effort is None else effort, levels)
     if level is None:
-        logger.warning("Unknown thinking effort %r for %s; using medium", effort, model)
-        level = "medium"
-    # A level that the model lacks becomes the next one above it. All models have ``high``.
-    return {"thinking_level": next(name for name in _GEMINI_LEVEL_ORDER[_GEMINI_LEVEL_ORDER.index(level) :] if name in levels)}
+        level = nearest_level("medium", levels)
+        logger.warning("Unknown thinking effort %r for %s; using %s", effort, model, level)
+    return {"thinking_level": level}
 
 
 def gemini_thinking_budget(thinking: bool | str | int | None, model: str) -> int | None:
@@ -202,15 +181,14 @@ def gemini_thinking_budget(thinking: bool | str | int | None, model: str) -> int
 
     The effort budgets are the Claude providers' (``THINKING_BUDGETS``), so one effort name costs about the same
     reasoning on each. A number of tokens is the budget itself. Either is moved into the range that the model takes.
-    Off is budget 0, except on a Pro model, which cannot turn thinking off (the API rejects 0):
+    Off is budget 0, except on 2.5 Pro, which cannot turn thinking off (the API rejects 0):
     there the request is not sent and a warning says the model thinks anyway.
     """
     if thinking is None:
         return None
+    spec = gemini_model_spec(model)
     if not normalize_thinking(thinking)[0]:
-        # Only 2.5 Pro refuses budget 0 among the budget-configured models; a substring test for "pro" also caught
-        # any future id that merely contains it.
-        if _gemini_name(model).startswith("gemini-2.5-pro"):
+        if not spec.takes_budget_0:
             logger.warning("%s cannot turn thinking off; thinking=%r is not sent and the model uses its default", model, thinking)
             return None
         return 0
@@ -218,8 +196,8 @@ def gemini_thinking_budget(thinking: bool | str | int | None, model: str) -> int
     if budget is None:
         logger.warning("Unknown thinking effort %r for %s; using the medium budget %d", thinking, model, THINKING_BUDGETS["medium"])
         return THINKING_BUDGETS["medium"]
-    least, most = _gemini_row(model, _GEMINI_BUDGET_RANGES, (1, THINKING_BUDGETS["max"]))
-    fitted = int(min(max(budget, least), most))
+    least, most = spec.budget
+    fitted = min(max(budget, least), most)
     if fitted != budget:
         logger.info("%s takes a thinking budget from %d to %d; sending %d instead of %d", model, least, most, fitted, budget)
     return fitted

@@ -4,6 +4,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 import pyutilz.llm.gemini_provider as gemini_provider_module
+from pyutilz.llm._gemini_models import GEMINI_MODELS, GeminiModelSpec
 from pyutilz.llm.exceptions import LLMSafetyBlockError
 from pyutilz.llm.gemini_provider import GeminiProvider
 
@@ -103,6 +104,13 @@ class TestRaiseIfBlockedSurvivors:
         response = SimpleNamespace(candidates=[SimpleNamespace()])
         assert p._raise_if_blocked(response, "STOP") is None
 
+@pytest.fixture
+def plain_row(monkeypatch):
+    """A model named ``m`` in the price table, at $2 / $8 and $0.50 for cached input, on every day."""
+    monkeypatch.setitem(GEMINI_MODELS, "m", GeminiModelSpec(2.0, 8.0, 0.5))
+
+
+@pytest.mark.usefixtures("plain_row")
 class TestSessionCostArithmeticSurvivors:
     """get_session_cost splits the prompt into cache hits and misses (hits capped at the prompt size), prices each part,
     adds reasoning to the output, and reports the surcharge and its call count (gemini_provider.py 322-351)."""
@@ -110,8 +118,6 @@ class TestSessionCostArithmeticSurvivors:
     def _priced(self, **tokens):
         p = _make_provider()
         p.model_name = "m"
-        p._get_pricing = lambda: (2.0, 8.0)
-        p._CACHE_HIT_COST = {"m": 0.5}
         p.total_prompt_tokens = tokens.get("prompt", 1_000_000)
         p.total_cached_content_tokens = tokens.get("cached", 400_000)
         p.total_completion_tokens = tokens.get("completion", 500_000)
@@ -219,7 +225,7 @@ class TestEstimateCostThresholdSurvivors:
 
     def test_the_threshold_itself_is_still_priced_at_the_base_rate(self):
         p = _make_provider()
-        p.model_name = "gemini-2.5-pro"
+        p.model_name = "gemini-3.1-pro-preview"
         in_rate, _out_rate = p._get_pricing()
         assert p.estimate_cost(200_000, 0) == pytest.approx(200_000 / 1_000_000 * in_rate)
 
@@ -227,7 +233,7 @@ class TestEstimateCostThresholdSurvivors:
         from pyutilz.llm.gemini_provider import price_call
 
         p = _make_provider()
-        p.model_name = "gemini-2.5-pro"
+        p.model_name = "gemini-3.1-pro-preview"
         in_rate, _out_rate = p._get_pricing()
         base = 200_001 / 1_000_000 * in_rate
         assert p.estimate_cost(200_001, 0) == pytest.approx(sum(price_call(p._current_pricing(), 200_001, 0)))
@@ -310,6 +316,7 @@ class TestGenerateConfigSurvivors:
         cfg = p._build_generate_config(max_tokens=0, temperature=0.7, system=None, json_mode=False, json_schema=None, thinking=True)
         assert cfg["thinking_config"] == {"tc": {"thinking_budget": 512}}
 
+@pytest.mark.usefixtures("plain_row")
 class TestSessionCostDefaultsAndKeysSurvivors:
     """get_session_cost with exact tolerance on the per-million prices, the keys of its token counts, and the defaults used
     when the surcharge or the long-context call count was never recorded (gemini_provider.py 329-349)."""
@@ -317,8 +324,6 @@ class TestSessionCostDefaultsAndKeysSurvivors:
     def _priced(self):
         p = _make_provider()
         p.model_name = "m"
-        p._get_pricing = lambda: (2.0, 8.0)
-        p._CACHE_HIT_COST = {"m": 0.5}
         p.total_prompt_tokens = 1_000_000
         p.total_cached_content_tokens = 400_000
         p.total_completion_tokens = 500_000
@@ -702,45 +707,11 @@ class TestGenerateJsonForwardingSurvivors:
         prompt, system, temperature, max_tokens, *_rest = self._record(monkeypatch, system="be brief", temperature=0.9)
         assert (prompt, system, temperature, max_tokens) == ("hi", "be brief", 0.9, 0)
 
-class TestModelFamilyLimitsSurvivors:
-    """Each model family reports its exact context window and output ceiling, a model outside the families reports the
-    default window and no ceiling, and the first matching prefix wins (gemini_provider.py 214-233)."""
-
-    @pytest.mark.parametrize(
-        ("model", "window", "output"),
-        [
-            ("gemini-2.5-flash", 1_048_576, 65536),
-            ("gemini-2.0-flash", 1_048_576, 8192),
-            ("gemini-3-pro-preview", 1_048_576, 65536),
-        ],
-    )
-    def test_each_family_reports_its_window_and_output_ceiling(self, model, window, output):
-        p = _make_provider()
-        p.model_name = model
-        assert p.context_window == window
-        assert p.max_output_tokens == output
-
-    def test_a_model_outside_the_families_reports_the_default_window_and_no_ceiling(self):
-        p = _make_provider()
-        p.model_name = "gemini-1.5-pro"
-        assert p.context_window == 1_048_576
-        assert p.max_output_tokens is None
-
-    def test_the_first_matching_prefix_wins_and_the_default_is_used_when_none_matches(self):
-        p = _make_provider()
-        table = (("ab", 1), ("a", 2))
-        p.model_name = "abc"
-        assert p._family_limit(table, 9) == 1
-        p.model_name = "ax"
-        assert p._family_limit(table, 9) == 2
-        p.model_name = "z"
-        assert p._family_limit(table, 9) == 9
-
 class TestLongContextSurchargeAccumulationSurvivors:
     """The surcharge is charged only above the threshold on a model with a tier, starts from zero and accumulates across
     calls, and counts each charged call (gemini_provider.py 277-284)."""
 
-    def _provider(self, monkeypatch, model="gemini-2.5-pro"):
+    def _provider(self, monkeypatch, model="gemini-3.1-pro-preview"):
         from pyutilz.llm import gemini_provider as gp
 
         monkeypatch.setattr(gp, "long_context_surcharge", lambda pricing, prompt, output, cache_read=0: (0.5, 0.25))
@@ -830,14 +801,14 @@ class TestGenerateDefaultsAndBudgetSurvivors:
         assert fitted == [(5, "hi", "s")]
 
 class TestProviderIdentityAndTimeoutSurvivors:
-    """The provider names itself Gemini in its messages, and every request is bounded by its ten-minute timeout, since a
-    thinking model can take minutes (gemini_provider.py 94, 155)."""
+    """The provider names itself Gemini in its messages, and every request is bounded, since the SDK itself waits without an end."""
 
     def test_the_provider_is_named_gemini(self):
         assert GeminiProvider._provider_name == "Gemini"
 
-    def test_a_request_is_bounded_by_ten_minutes(self):
-        assert GeminiProvider._request_timeout_seconds == 600.0
+    def test_a_request_is_bounded_by_twenty_minutes(self):
+        """Google asks for "at least 15 minutes" where Carbon thinks. After ten the answer was thrown away and bought again."""
+        assert GeminiProvider._request_timeout_seconds == 1200.0
 
 class TestReasoningTotalsAndCallResetSurvivors:
     """Reasoning tokens accumulate across calls, and each generate call starts from a clean per-call state, so the last

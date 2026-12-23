@@ -113,8 +113,15 @@ def error_object(payload: dict[str, Any]) -> dict[str, Any] | None:
 
 
 def error_message(error: dict[str, Any]) -> str:
-    """The text of an ``error`` object. OpenRouter wraps the answer of the upstream: the reason is then in ``metadata.raw``, and is added."""
+    """The text of an ``error`` object, with what stands beside it.
+
+    OpenAI names the field that it refuses in ``param``, and often only there. OpenRouter wraps the answer of the upstream: the reason is then in
+    ``metadata.raw``.
+    """
     message = str(error.get("message") or error)
+    param = error.get("param")
+    if isinstance(param, str) and param and param not in message:
+        message = f"{message} (param: {param})"
     metadata = error.get("metadata")
     raw = metadata.get("raw") if isinstance(metadata, dict) else None
     return f"{message}: {raw}" if isinstance(raw, str) and raw.strip() else message

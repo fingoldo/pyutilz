@@ -14,7 +14,10 @@ class TestProv21XaiEffortAndTier:
             ("grok-4.5", "xhigh", {"reasoning_effort": "xhigh"}),
             ("grok-4.6", False, {"reasoning_effort": "low"}),
             ("grok-4.6", "minimal", {"reasoning_effort": "low"}),
-            ("grok-4-1-fast-reasoning", "high", None),
+            # Answered by grok-4.3, which takes the effort that a request asks for.
+            ("grok-4-1-fast-reasoning", "high", {"reasoning_effort": "high"}),
+            ("grok-4-1-fast-non-reasoning", False, {"reasoning_effort": "none"}),
+            ("grok-4.20-0309-reasoning", "high", None),
         ],
     )
     def test_effort(self, model: str, thinking: Any, expected: Any) -> None:

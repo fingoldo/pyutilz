@@ -9,6 +9,7 @@ a price, a request field, or whether an error is retried.
 from __future__ import annotations
 
 import asyncio
+from datetime import date
 from pyutilz.core import jsonlib
 import logging
 from typing import Any
@@ -30,7 +31,8 @@ class TestClaudeTableMatchesTheModelsEndpoint:
         with caplog.at_level(logging.WARNING):
             spec = claude_model_spec("claude-sonnet-5-5")
         assert (spec.input_per_1m, spec.output_per_1m, spec.max_output, spec.context_window) == (2.0, 10.0, 128_000, 1_000_000)
-        assert spec.cache_read_multiplier == 0.10
+        # The price page has $0.10 for a million cached tokens.
+        assert spec.input_per_1m * spec.cache_read_multiplier == pytest.approx(0.10)
         assert not caplog.records
         assert resolve_claude_model("claude-sonnet-5-5") is not None
 
@@ -124,11 +126,11 @@ class TestOpenAIExhaustedCreditIsNotRetried:
 class TestOpenAIGpt6Table:
     @pytest.mark.parametrize(
         ("model", "effort"),
-        [("gpt-6-sol", "low"), ("gpt-6.1-sol", "low"), ("gpt-6-astra", "low"), ("gpt-6-luna", "none"), ("gpt-5.6-sol", "none")],
+        [("gpt-6-sol", "none"), ("gpt-6.1-sol", "low"), ("gpt-6-astra", "low"), ("gpt-6-luna", "none"), ("gpt-5.6-sol", "none")],
     )
     def test_off_is_the_lowest_effort_the_model_accepts(self, model: str, effort: str) -> None:
-        # Only Luna takes "none" in the GPT-6 family; "none" to Sol drew a 400 whose repair dropped reasoning_effort,
-        # so "off" ran at the model's default effort.
+        # "none" to a model that lacks it drew a 400 whose repair dropped reasoning_effort, so "off" ran at the model's default
+        # effort. GPT-6 Sol refused it on 2026-10-03; its page names it since (read on 2026-12-23).
         from pyutilz.llm.openai_provider import OpenAIProvider
 
         p = OpenAIProvider(api_key="sk-fake", model=model)  # pragma: allowlist secret -- dummy key
@@ -369,13 +371,17 @@ class TestGeminiLive:
             ("gemini-3.1-flash-lite", (0.25, 1.50, 0.025)),
         ],
     )
-    def test_served_models_have_their_own_rows(self, model: str, rates: tuple[float, float, float], caplog: pytest.LogCaptureFixture) -> None:
+    def test_served_models_have_their_own_rows(
+        self, model: str, rates: tuple[float, float, float], caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         pytest.importorskip("google.genai")
+        # From 2027-01-01 on the Flash models cost twice as much.
+        monkeypatch.setattr("pyutilz.llm._model_names.today", lambda: date(2026, 12, 23))
         from pyutilz.llm.gemini_provider import GeminiProvider
 
         p = GeminiProvider.__new__(GeminiProvider)
         p.model_name = model
         with caplog.at_level(logging.WARNING):
             assert p._get_pricing() == rates[:2]
+            assert p._current_pricing().cache_hit == rates[2]
         assert not caplog.records
-        assert GeminiProvider._CACHE_HIT_COST[model] == rates[2]

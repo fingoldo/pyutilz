@@ -8,14 +8,17 @@ import re
 from collections.abc import Mapping
 from typing import Any
 
+from pyutilz.dev.logginglib import ONCE, log_throttle
+from pyutilz.llm import _model_names
 from pyutilz.llm.config import get_llm_settings, resolve_api_key
 from pyutilz.llm.exceptions import LLMSafetyBlockError, LLMTruncationError
 from pyutilz.llm._client_errors import is_transport_error
+from pyutilz.llm._gemini_models import GEMINI_MODELS, GeminiModelSpec, gemini_model_spec, gemini_row_name, known_gemini_model, nearest_gemini_model
 from pyutilz.llm._retry import lazy_retry, retry_if
 from pyutilz.llm._messages import build_gemini_parts
-from pyutilz.llm._pricing import LongContextTier, Pricing, long_context_surcharge, price_call
+from pyutilz.llm._pricing import Pricing, long_context_surcharge, price_call
 from pyutilz.llm._tls import tls_context
-from pyutilz.llm.base import LLMProvider, PerCallAttr, PerLoopHTTPClient, longest_prefix_lookup
+from pyutilz.llm.base import LLMProvider, PerCallAttr, PerLoopHTTPClient
 from pyutilz.llm._thinking import gemini_thinking_budget  # noqa: F401 -- re-exported: callers import it from here
 from pyutilz.llm._thinking import gemini_thinking_config
 
@@ -95,66 +98,17 @@ class GeminiProvider(LLMProvider):
     _provider_name = "Gemini"
     client = PerLoopHTTPClient(close=_close_sdk_client)
 
-    # Pricing per 1M tokens: (input, output)
-    # Source: https://ai.google.dev/gemini-api/docs/pricing
-    # Verified 2026-05-01.
-    #
-    # NOTE: Gemini Pro models (2.5-pro and 3.1-pro-preview) have TIERED
-    # pricing — prompts ≤200K tokens billed at the lower tier, >200K at
-    # the higher tier. This table holds the lower tier; the upper one is
-    # ``_LONG_CONTEXT_TIERS`` below, applied per call and by ``estimate_cost``.
-    _PRICING: dict[str, tuple[float, float]] = {  # noqa: RUF012 -- intentional shared class-level pricing table, not a per-instance mutable-default bug
-        # Re-checked 2026-09-26 against the same page. 3.7 / 3.8 Flash are priced through 2026-12-31; the page
-        # announces $1.50 / $7.50 from 2027-01-01.
-        "gemini-3.8-flash": (0.75, 3.75),
-        "gemini-3.7-flash": (0.75, 3.75),
-        # Re-checked 2026-10-03; these three are served (GET /v1beta/models) but had no row: 3.6 Flash took the
-        # $0.25/$1.50 default, 3.5 Flash-Lite matched the 3.5 Flash prefix (5x its price), and the GA 3.1 Flash-Lite id
-        # only resolved through the preview row's prefix with a warning.
-        "gemini-3.6-flash": (0.75, 3.75),
-        "gemini-3.5-flash-lite": (0.30, 2.50),
-        "gemini-3.1-flash-lite": (0.25, 1.50),
-        "gemini-3.5-flash": (1.50, 9.00),
-        # Tier-2 (>200K): ($4.00, $18.00) — 2x input, 1.5x output.
-        "gemini-3.1-pro-preview": (2.00, 12.00),
-        "gemini-3.1-flash-lite-preview": (0.25, 1.50),
-        "gemini-3-flash-preview": (0.50, 3.00),
-        # Tier-2 (>200K): ($2.50, $15.00).
-        "gemini-2.5-pro": (1.25, 10.00),
-        "gemini-2.5-flash": (0.30, 2.50),
-        "gemini-2.5-flash-lite": (0.10, 0.40),
-    }
-    # Cached input prices per 1M tokens (90% discount on input miss).
-    # Plus storage at $1-4.50/hour depending on model.
-    _CACHE_HIT_COST: dict[str, float] = {  # noqa: RUF012 -- intentional shared class-level pricing table, not a per-instance mutable-default bug
-        "gemini-3.8-flash": 0.075,
-        "gemini-3.7-flash": 0.075,
-        "gemini-3.6-flash": 0.075,
-        "gemini-3.5-flash-lite": 0.03,
-        "gemini-3.1-flash-lite": 0.025,
-        "gemini-3.5-flash": 0.15,
-        "gemini-3.1-pro-preview": 0.20,
-        "gemini-3.1-flash-lite-preview": 0.025,
-        "gemini-3-flash-preview": 0.05,
-        "gemini-2.5-pro": 0.125,
-        "gemini-2.5-flash": 0.03,
-        "gemini-2.5-flash-lite": 0.01,
-    }
-    _DEFAULT_PRICING = (0.25, 1.50)
-
-    # The >200K-prompt tier of the Pro models, as multipliers on the <=200K rates (input x2, output x1.5, cached x2):
-    # 2.5 Pro $2.50 / $15 / $0.25 against $1.25 / $10 / $0.125, 3.1 Pro $4 / $18 / $0.40 against $2 / $12 / $0.20,
-    # applied to the whole request. Gemini bills no cache writes, so the write multiplier is never used.
-    # A request's tier is set by ITS prompt size, so it is charged per call (``_add_long_context_surcharge``).
-    _LONG_CONTEXT_THRESHOLD = 200_000
-    _LONG_CONTEXT_TIERS: dict[str, LongContextTier] = {  # noqa: RUF012 -- intentional shared class-level pricing table
-        "gemini-2.5-pro": LongContextTier(_LONG_CONTEXT_THRESHOLD, 2.0, 1.5, 2.0, 2.0),
-        "gemini-3.1-pro-preview": LongContextTier(_LONG_CONTEXT_THRESHOLD, 2.0, 1.5, 2.0, 2.0),
-    }
+    #: The key in the table of the model that answered (see ``_note_served_model``); None before the first answer.
+    _served_model: str | None = None
+    #: What the calls of the session cost beyond the prices in the table (see ``_add_price_change``).
+    _extra_input_usd: float = 0.0
+    _extra_output_usd: float = 0.0
+    total_cache_write_tokens: int = 0
 
     # Per-request timeout. google-genai's own default is none at all, so a stalled connection held its semaphore
-    # slot indefinitely; every other provider here pins one. Generous because a thinking model can think for minutes.
-    _request_timeout_seconds: float = 600.0
+    # slot indefinitely; every other provider here pins one. Generous because a thinking model can think for minutes:
+    # Google asks for "at least 15 minutes" for Gemini Carbon.
+    _request_timeout_seconds: float = 1200.0
 
     # Per-call "last successful call" state -- backed by contextvars via PerCallAttr, NOT plain
     # instance attributes. Regression fix (2026-07-21 audit round 2, HIGH): see identical
@@ -178,7 +132,7 @@ class GeminiProvider(LLMProvider):
     def __init__(
         self,
         api_key: str | None = None,
-        model: str = "gemini-3.1-flash-lite-preview",
+        model: str = "gemini-3.5-flash-lite",
         max_concurrent: int = 10,
         candidate_count: int = 1,
         cached_content: str | None = None,
@@ -190,6 +144,8 @@ class GeminiProvider(LLMProvider):
 
         _ = self.client  # makes the first one, so that settings which the SDK refuses are reported here
         self.model_name = model
+        known = known_gemini_model(model)
+        _model_names.announce_shutdown(self._provider_name, model, None if known is None else GEMINI_MODELS[known].shutdown)
         self._max_concurrent = max_concurrent
         # Per-call usage/safety/grounding/citation/function-call/candidate metadata:
         # PerCallAttr class-level descriptors (declared above __init__) provide the defaults;
@@ -206,7 +162,7 @@ class GeminiProvider(LLMProvider):
         self._long_context_calls = 0
         # Phase-4 multi-candidate + cache support.
         # ``candidate_count``: how many response candidates to ask for in
-        # one call (Gemini supports up to ~8). The first is returned by
+        # one call (up to 8 on the 2.5 models; Gemini 3 and later do not support it). The first is returned by
         # ``generate()``; ``last_all_candidates`` holds the rest.
         # ``cached_content``: pass a Cached Content resource name (from
         # the Caching API) to skip re-paying the prompt-input rate on
@@ -237,23 +193,16 @@ class GeminiProvider(LLMProvider):
         client.given_http_client = http_client
         return client
 
-    def _family_limit(self, limits: "tuple[tuple[str, int], ...]", default: int | None) -> int | None:
-        """The limit of the first model-name prefix in ``limits`` that the configured model matches, else ``default``."""
-        for prefix, limit in limits:
-            if self.model_name.startswith(prefix):
-                return limit
-        return default
-
     @property
     def context_window(self) -> int:
-        """Maximum input context size in tokens for the configured model."""
-        limit = self._family_limit((("gemini-2.5", 1_048_576), ("gemini-2.0", 1_048_576), ("gemini-3", 1_048_576)), None)
-        return limit if limit is not None else 1_048_576
+        """How many tokens the configured model reads at most."""
+        return gemini_model_spec(self.model_name).context_window
 
     @property
     def max_output_tokens(self) -> int | None:
-        """The configured model's output ceiling for the families listed here, else None (``max_tokens`` is then omitted)."""
-        return self._family_limit((("gemini-3", 65536), ("gemini-2.5", 65536), ("gemini-2.0", 8192)), None)
+        """How many tokens one answer of the configured model has at most, its thinking included; None when that is not known."""
+        known = known_gemini_model(self.model_name) is not None or nearest_gemini_model(self.model_name) is not None
+        return gemini_model_spec(self.model_name).max_output if known else None
 
     def supports_json_mode(self) -> bool:
         """Gemini 2.0+ accepts ``response_mime_type="application/json"``
@@ -267,51 +216,64 @@ class GeminiProvider(LLMProvider):
         """Gemini constrains output to a JSON schema (``response_json_schema``) on the 2.x and 3.x models this provider targets."""
         return True
 
-    def _get_pricing(self) -> tuple[float, float]:
-        """``(input, output)`` per 1M, warning ONCE per unknown model before the default is used.
+    def _priced_as(self) -> GeminiModelSpec:
+        """The row whose prices apply: that of the model which answered, or of the configured one before the first answer.
 
-        The shared resolver warns on a prefix match but returns the default silently on a complete miss, so an
-        unknown model was priced at the Flash-Lite default with nothing in the log.
+        A model that the table lacks is priced as the nearest one, with one warning.
         """
-        model = self.model_name
-        if longest_prefix_lookup(model, self._PRICING, None) is None and model not in GeminiProvider._warned_unknown_models:
-            GeminiProvider._warned_unknown_models.add(model)
-            logger.warning("Gemini pricing for %r is unknown; using the default %s per 1M. Cost estimates may be off.", model, self._DEFAULT_PRICING)
-        return super()._get_pricing()
-
-    _warned_unknown_models: set[str] = set()  # noqa: RUF012 -- intentional shared class-level dedupe set (warn once per model name)
+        if self._served_model is not None:
+            return GEMINI_MODELS[self._served_model]
+        name = gemini_row_name(self.model_name)
+        if known_gemini_model(self.model_name) is None and log_throttle(f"gemini.unknown_model:{self.model_name}", ONCE):
+            logger.warning("Gemini pricing for %r is unknown; pricing it at %s rates. Cost estimates may be off.", self.model_name, name)
+        return GEMINI_MODELS[name]
 
     def _current_pricing(self) -> Pricing:
-        """The current model's :class:`Pricing`: ``_get_pricing`` rates, the prefix-matched cached rate, and the Pro tier."""
-        in_rate, out_rate = self._get_pricing()
-        cache_rate = longest_prefix_lookup(self.model_name, self._CACHE_HIT_COST, in_rate)
-        return Pricing(in_rate, out_rate, cache_rate, long_context=self._long_context_tier())
+        """What the model costs today, with its rates for long prompts and for cache writes."""
+        return self._priced_as().pricing(_model_names.today())
 
-    def _long_context_tier(self) -> LongContextTier | None:
-        """The current model's tier: its own row or a versioned id of it (``gemini-2.5-pro-002``), never a sibling.
+    def _get_pricing(self) -> tuple[float, float]:
+        """``(input, output)`` per 1M tokens, as of today."""
+        pricing = self._current_pricing()
+        return pricing.input, pricing.output
 
-        Not ``longest_prefix_lookup``: its trimmed-prefix stage turns ``gemini-2.5-pro`` into ``gemini-2.5`` and so gave
-        every 2.5 Flash / Flash-Lite call above 200K the Pro surcharge, though Flash has no long-context tier.
+    def _note_served_model(self, response: Any) -> None:
+        """Remember which model answered, since its prices are the ones that are billed.
+
+        Google answers the names of several older models with a newer one "at" the rates of that one, and moves an alias such as ``gemini-flash-latest``
+        from model to model.
         """
-        model = self.model_name
-        keys = [k for k in self._LONG_CONTEXT_TIERS if model == k or model.startswith(k + "-")]
-        return self._LONG_CONTEXT_TIERS[max(keys, key=len)] if keys else None
+        version = getattr(response, "model_version", None)
+        served = known_gemini_model(version) if isinstance(version, str) else None
+        if served is None or served == self._served_model:
+            return
+        self._served_model = served
+        if GEMINI_MODELS[served].listed != gemini_model_spec(self.model_name).listed:
+            logger.warning("Gemini answered %r with %r; pricing this session at %s rates.", self.model_name, version, served)
 
     def _add_long_context_surcharge(self, prompt_tokens: int, cached: int, output_tokens: int) -> None:
-        """Charge a >200K-prompt call the difference between the Pro long-context tier and the base rates."""
-        tier = self._long_context_tier()
-        if tier is None or not tier.applies(prompt_tokens):
+        """Charge a call with a long prompt the difference between the dearer rates of its model and the usual ones."""
+        pricing = self._current_pricing()
+        if pricing.long_context is None or not pricing.long_context.applies(prompt_tokens):
             return
-        extra_in, extra_out = long_context_surcharge(self._current_pricing(), prompt_tokens, output_tokens, cache_read=cached)
+        extra_in, extra_out = long_context_surcharge(pricing, prompt_tokens, output_tokens, cache_read=cached)
         self._long_context_surcharge_usd = getattr(self, "_long_context_surcharge_usd", 0.0) + extra_in + extra_out
         self._long_context_calls = getattr(self, "_long_context_calls", 0) + 1
 
+    def _add_price_change(self, prompt_tokens: int, cached: int, output_tokens: int) -> None:
+        """Add what a call costs today beyond the prices in the table: an announced change that applies by now, and tokens written to the cache."""
+        spec, day = self._priced_as(), _model_names.today()
+        written = spec.tokens_written(prompt_tokens, cached, day)
+        usual_in, usual_out = price_call(spec.listed._replace(long_context=None), prompt_tokens, output_tokens, cached)
+        now_in, now_out = price_call(spec.pricing(day)._replace(long_context=None), prompt_tokens, output_tokens, cached, written)
+        self.total_cache_write_tokens += written
+        self._extra_input_usd += now_in - usual_in
+        self._extra_output_usd += now_out - usual_out
+
     def estimate_cost(self, input_tokens: int, output_tokens: int) -> float:
-        """Estimate cost in USD (cache-miss pricing), at the Pro long-context tier when ``input_tokens`` exceeds 200K."""
-        tier = self._long_context_tier()
-        if tier is not None and tier.applies(input_tokens):
-            return sum(price_call(self._current_pricing(), input_tokens, output_tokens))
-        return super().estimate_cost(input_tokens, output_tokens)
+        """What a call costs today in USD when nothing of its prompt is in the cache."""
+        spec, day = self._priced_as(), _model_names.today()
+        return sum(price_call(spec.pricing(day), input_tokens, output_tokens, cache_write=spec.tokens_written(input_tokens, 0, day)))
 
     async def generate_json(
         self,
@@ -343,27 +305,26 @@ class GeminiProvider(LLMProvider):
         return await self._generate_json_via(prompt, system, temperature, max_tokens, json_mode=True, **extra)
 
     def get_session_cost(self) -> dict[str, Any]:
-        """Return cumulative token usage and cost breakdown for this session.
+        """Return cumulative token usage and cost breakdown for this session, each call at the prices of its day.
 
-        Cached prompt tokens are billed at the ``_CACHE_HIT_COST`` rate (which was otherwise
-        unreferenced dead code) rather than the full input rate.
+        Cached prompt tokens are billed at the cached rate. ``cache_write_tokens`` are those among the ``cache_miss_tokens`` that count as written to the
+        cache at the dearer rate for that (from 2027-01-12, on Gemini 4): the API does not report them.
         """
-        in_rate, out_rate = self._get_pricing()
         cache_hit = min(self.total_cached_content_tokens, self.total_prompt_tokens)
-        cache_miss = self.total_prompt_tokens - cache_hit
-        # Prefix-matched, like the base rates from ``_get_pricing`` just above: an exact
-        # ``dict.get`` silently fell back to the FULL input rate for any versioned id
-        # (``gemini-2.5-flash-002``), over-reporting a heavily cached session ~10x with no log
-        # line (2026-09-03 audit F33).
-        cache_rate = longest_prefix_lookup(self.model_name, self._CACHE_HIT_COST, in_rate)
-        input_cost = (cache_miss / 1_000_000) * in_rate + (cache_hit / 1_000_000) * cache_rate
-        output_cost = ((self.total_completion_tokens + self.total_reasoning_tokens) / 1_000_000) * out_rate
+        # The listed prices on the totals are exact, since they are linear. What depends on the prompt or the day of a call was added call by call.
+        listed = self._priced_as().listed._replace(long_context=None)
+        input_cost, output_cost = price_call(
+            listed, self.total_prompt_tokens, self.total_completion_tokens, cache_read=cache_hit, reasoning=self.total_reasoning_tokens
+        )
+        input_cost += self._extra_input_usd
+        output_cost += self._extra_output_usd
         surcharge = getattr(self, "_long_context_surcharge_usd", 0.0)
         return {
             "calls": self._call_count,
             "prompt_tokens": self.total_prompt_tokens,
             "cache_hit_tokens": cache_hit,
-            "cache_miss_tokens": cache_miss,
+            "cache_miss_tokens": self.total_prompt_tokens - cache_hit,
+            "cache_write_tokens": self.total_cache_write_tokens,
             "completion_tokens": self.total_completion_tokens,
             "reasoning_tokens": self.total_reasoning_tokens,
             "input_cost_usd": input_cost,
@@ -406,6 +367,7 @@ class GeminiProvider(LLMProvider):
 
     def _record_gemini_usage(self, response: Any) -> None:
         """Fold the response's ``usage_metadata`` into the last-call usage and the running totals (no-op when absent)."""
+        self._note_served_model(response)
         um = getattr(response, "usage_metadata", None)
         if um:
             self._last_usage = {
@@ -420,11 +382,13 @@ class GeminiProvider(LLMProvider):
             self.total_prompt_tokens += self._last_usage["input_tokens"]
             self.total_completion_tokens += self._last_usage["output_tokens"]
             self.total_reasoning_tokens += self._last_usage["reasoning_tokens"]
-            self._add_long_context_surcharge(
+            billed = (
                 self._last_usage["input_tokens"],
                 self._last_usage["cached_content_token_count"],
                 self._last_usage["output_tokens"] + self._last_usage["reasoning_tokens"],
             )
+            self._add_long_context_surcharge(*billed)
+            self._add_price_change(*billed)
 
     def _raise_if_blocked(self, response: Any, fr: str) -> None:
         """Raise LLMSafetyBlockError when the prompt or the response was blocked by a safety filter (``fr`` is the upper-cased finish reason)."""
@@ -478,10 +442,10 @@ class GeminiProvider(LLMProvider):
                 neither the OpenAI ``image_url`` shape nor Anthropic's ``source`` block, both of
                 which this SDK rejects. Absent or empty, ``contents`` stays the plain string it has
                 always been and the request body is unchanged.
-            thinking: Reasoning request (see `normalize_thinking`). Gemini 3 takes it as ``thinking_level``
-                (minimal/low/medium/high; "off" is the model's lowest level, since Gemini 3 cannot disable thinking),
-                Gemini 2.5 as ``thinking_budget`` with the budgets the Claude providers use. None leaves the model's
-                default. See `gemini_thinking_config`.
+            thinking: Reasoning request (see `normalize_thinking`). Gemini 3 and later take it as ``thinking_level``
+                (minimal/low/medium/high/xhigh; one that the model lacks becomes the next one that it has, and "off" is its
+                lowest level, since these models cannot disable thinking), Gemini 2.5 as ``thinking_budget`` with the budgets
+                the Claude providers use. None leaves the model's default. See `gemini_thinking_config`.
             json_schema: A JSON schema (bare, or OpenAI's ``{"name", "strict", "schema"}`` wrapper) the answer is
                 constrained to, sent as ``response_json_schema`` with ``application/json``.
 

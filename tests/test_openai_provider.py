@@ -57,6 +57,24 @@ class TestRequestBody:
         out = provider._openai_body({"model": "gpt-5-mini", "temperature": 0.7})
         assert "temperature" not in out
 
+    def test_temperature_is_kept_while_the_model_does_not_reason(self):
+        """OpenAI: "When reasoning effort is not `none`, remove `temperature`". At ``none`` the model takes it."""
+        provider = op.OpenAIProvider(api_key=_FAKE_KEY, model="gpt-6-luna")
+        assert provider._openai_body({"temperature": 0.7, "reasoning_effort": "none"}) == {"temperature": 0.7, "reasoning_effort": "none"}
+        assert provider._openai_body({"temperature": 0.7, "reasoning_effort": "low"}) == {"reasoning_effort": "low"}
+
+    @pytest.mark.parametrize("model", ["gpt-6-sol", "gpt-6-luna"])
+    def test_tools_switch_off_the_reasoning_of_a_model_that_takes_them_only_without(self, model):
+        """OpenAI: these two "support function calling in Chat Completions only with `reasoning_effort: "none"`"; their default is ``medium``, a 400."""
+        provider = op.OpenAIProvider(api_key=_FAKE_KEY, model=model)
+        assert provider._openai_body({"tools": [{}]}) == {"tools": [{}], "reasoning_effort": "none"}
+        assert provider._openai_body({"tools": [{}], "reasoning_effort": "high"}) == {"tools": [{}], "reasoning_effort": "high"}, "what the caller asks for counts"
+        assert provider._openai_body({"tools": []}) == {"tools": []}
+
+    @pytest.mark.parametrize("model", ["gpt-5.5", "gpt-4o", "zzz-unknown"])
+    def test_tools_change_nothing_for_the_other_models(self, model):
+        assert op.OpenAIProvider(api_key=_FAKE_KEY, model=model)._openai_body({"tools": [{}]}) == {"tools": [{}]}
+
     def test_the_caller_body_is_not_mutated(self, provider):
         original = {"max_tokens": 10, "temperature": 0.1}
         provider._openai_body(original)
@@ -67,9 +85,44 @@ class TestThinkingField:
     def test_thinking_on_a_reasoning_model_asks_for_medium_effort(self, provider):
         assert provider._thinking_request_field(True) == {"reasoning_effort": "medium"}
 
-    def test_thinking_off_asks_for_the_lowest_effort_the_family_supports(self, provider):
-        field = provider._thinking_request_field(False)
-        assert field is not None and set(field) == {"reasoning_effort"}
+    @pytest.mark.parametrize(
+        "model, lowest",
+        [
+            ("gpt-6-luna", "none"),
+            ("gpt-6.1-terra", "none"),
+            ("gpt-6.1-sol", "low"),
+            ("gpt-6.2-astra", "low"),
+            ("gpt-6.3-astra", "low"),
+            ("gpt-5.5-2026-04-23", "none"),
+            ("gpt-5-mini", "minimal"),
+            ("gpt-5.5-pro", "medium"),
+            ("gpt-5-pro", "high"),
+            ("o3", "low"),
+            ("gpt-9-unheard", "low"),
+        ],
+    )
+    def test_thinking_off_asks_for_the_lowest_effort_that_the_model_takes(self, model, lowest):
+        """A model that has no such level answers it with a 400, and the repair of that would leave the effort at its default, which is far above "off"."""
+        provider = op.OpenAIProvider(api_key=_FAKE_KEY, model=model)
+        assert provider._thinking_request_field(False) == {"reasoning_effort": lowest}
+
+    @pytest.mark.parametrize(
+        "model, asked, sent",
+        [
+            ("gpt-6-luna", "minimal", "low"),
+            ("gpt-5-mini", "minimal", "minimal"),
+            ("gpt-6.2-sol", "max", "max"),
+            ("gpt-6.3-astra", "max", "xhigh"),
+            ("gpt-5.5", "max", "xhigh"),
+            ("o3", "xhigh", "high"),
+            ("gpt-5.5-pro", "low", "medium"),
+            ("gpt-6-luna", "deepest", "deepest"),
+        ],
+    )
+    def test_an_effort_that_the_model_lacks_becomes_the_next_one_that_it_has(self, model, asked, sent):
+        """OpenAI: "If your existing request uses `minimal`, start with `low`." A word that nobody knows goes out as it is: the API may know it."""
+        provider = op.OpenAIProvider(api_key=_FAKE_KEY, model=model)
+        assert provider._thinking_request_field(asked) == {"reasoning_effort": sent}
 
     def test_a_non_reasoning_model_sends_no_reasoning_field(self, monkeypatch):
         plain = op.OpenAIProvider(api_key=_FAKE_KEY, model="gpt-4o")
@@ -109,177 +162,6 @@ class TestConstruction:
         monkeypatch.setattr(op, "get_llm_settings", lambda: _Settings())
         with pytest.raises(ValueError, match="OPENAI_API_KEY"):
             op.OpenAIProvider(api_key=None)
-
-class TestPriceAndLimitTablesArePinned:
-    """Every price, cache rate, output cap and context window is pinned as a whole table, so a changed row or a
-    misplaced number fails here, not only where a test happens to name the model (openai_provider 35-290). Values
-    are the pricing page of 2026-10-03 as the module records them."""
-
-    def test_the_price_cache_cap_and_context_tables_are_exact(self):
-        expected = {
-    '_PRICING': {'gpt-4.1': (2.0, 8.0),
- 'gpt-4.1-mini': (0.4, 1.6),
- 'gpt-4.1-nano': (0.1, 0.4),
- 'gpt-4o': (2.5, 10.0),
- 'gpt-4o-2024-05-13': (5.0, 15.0),
- 'gpt-4o-mini': (0.15, 0.6),
- 'gpt-5': (1.25, 10.0),
- 'gpt-5-chat': (1.25, 10.0),
- 'gpt-5-codex': (1.25, 10.0),
- 'gpt-5-mini': (0.25, 2.0),
- 'gpt-5-nano': (0.05, 0.4),
- 'gpt-5-pro': (15.0, 120.0),
- 'gpt-5.1': (1.25, 10.0),
- 'gpt-5.1-codex': (1.25, 10.0),
- 'gpt-5.2': (1.75, 14.0),
- 'gpt-5.2-pro': (21.0, 168.0),
- 'gpt-5.4': (2.5, 15.0),
- 'gpt-5.4-mini': (0.75, 4.5),
- 'gpt-5.4-nano': (0.2, 1.25),
- 'gpt-5.4-pro': (30.0, 180.0),
- 'gpt-5.5': (5.0, 30.0),
- 'gpt-5.5-pro': (30.0, 180.0),
- 'gpt-5.6-luna': (0.2, 1.2),
- 'gpt-5.6-sol': (4.0, 20.0),
- 'gpt-5.6-terra': (2.0, 12.0),
- 'gpt-6-astra': (10.0, 50.0),
- 'gpt-6-luna': (0.1, 0.5),
- 'gpt-6-sol': (2.0, 10.0),
- 'gpt-6.1-sol': (2.0, 10.0),
- 'o1': (15.0, 60.0),
- 'o1-pro': (150.0, 600.0),
- 'o3': (2.0, 8.0),
- 'o3-mini': (1.1, 4.4),
- 'o3-pro': (20.0, 80.0),
- 'o4-mini': (1.1, 4.4)},
-    '_CACHE_HIT_COST': {'gpt-4.1': 0.5,
- 'gpt-4.1-mini': 0.1,
- 'gpt-4.1-nano': 0.025,
- 'gpt-4o': 1.25,
- 'gpt-4o-2024-05-13': 5.0,
- 'gpt-4o-mini': 0.075,
- 'gpt-5': 0.125,
- 'gpt-5-chat': 0.125,
- 'gpt-5-codex': 0.125,
- 'gpt-5-mini': 0.025,
- 'gpt-5-nano': 0.005,
- 'gpt-5-pro': 15.0,
- 'gpt-5.1': 0.125,
- 'gpt-5.1-codex': 0.125,
- 'gpt-5.2': 0.175,
- 'gpt-5.2-pro': 21.0,
- 'gpt-5.4': 0.25,
- 'gpt-5.4-mini': 0.075,
- 'gpt-5.4-nano': 0.02,
- 'gpt-5.4-pro': 30.0,
- 'gpt-5.5': 0.5,
- 'gpt-5.5-pro': 30.0,
- 'gpt-5.6-luna': 0.02,
- 'gpt-5.6-sol': 0.4,
- 'gpt-5.6-terra': 0.2,
- 'gpt-6-astra': 1.0,
- 'gpt-6-luna': 0.01,
- 'gpt-6-sol': 0.2,
- 'gpt-6.1-sol': 0.1,
- 'o1': 7.5,
- 'o1-pro': 150.0,
- 'o3': 0.5,
- 'o3-mini': 0.55,
- 'o3-pro': 20.0,
- 'o4-mini': 0.275},
-    '_CACHE_WRITE_COST': {'gpt-5.6-luna': 0.25,
- 'gpt-5.6-sol': 5.0,
- 'gpt-5.6-terra': 2.5,
- 'gpt-6-astra': 12.5,
- 'gpt-6-luna': 0.125,
- 'gpt-6-sol': 2.5,
- 'gpt-6.1-sol': 2.5},
-    '_MAX_TOKENS': {'gpt-4.1': 32000,
- 'gpt-4.1-mini': 32000,
- 'gpt-4.1-nano': 32000,
- 'gpt-4o': 16384,
- 'gpt-4o-2024-05-13': 4096,
- 'gpt-4o-mini': 16384,
- 'gpt-5': 128000,
- 'gpt-5-chat': 128000,
- 'gpt-5-codex': 128000,
- 'gpt-5-mini': 128000,
- 'gpt-5-nano': 128000,
- 'gpt-5-pro': 128000,
- 'gpt-5.1': 128000,
- 'gpt-5.1-codex': 128000,
- 'gpt-5.2': 128000,
- 'gpt-5.2-pro': 128000,
- 'gpt-5.4': 128000,
- 'gpt-5.4-mini': 128000,
- 'gpt-5.4-nano': 128000,
- 'gpt-5.4-pro': 128000,
- 'gpt-5.5': 128000,
- 'gpt-5.5-pro': 128000,
- 'gpt-5.6-luna': 128000,
- 'gpt-5.6-sol': 128000,
- 'gpt-5.6-terra': 128000,
- 'gpt-6-astra': 128000,
- 'gpt-6-luna': 128000,
- 'gpt-6-sol': 128000,
- 'gpt-6.1-sol': 128000,
- 'o1': 100000,
- 'o1-pro': 100000,
- 'o3': 100000,
- 'o3-mini': 100000,
- 'o3-pro': 100000,
- 'o4-mini': 100000},
-    '_CONTEXT_WINDOW': {'gpt-4.1': 1000000,
- 'gpt-4.1-mini': 1000000,
- 'gpt-4.1-nano': 1000000,
- 'gpt-4o': 128000,
- 'gpt-4o-mini': 128000,
- 'gpt-5': 400000,
- 'gpt-5-chat': 400000,
- 'gpt-5-codex': 400000,
- 'gpt-5-mini': 400000,
- 'gpt-5-nano': 400000,
- 'gpt-5-pro': 400000,
- 'gpt-5.1': 400000,
- 'gpt-5.1-codex': 400000,
- 'gpt-5.2': 400000,
- 'gpt-5.2-pro': 400000,
- 'gpt-5.4': 400000,
- 'gpt-5.4-mini': 400000,
- 'gpt-5.4-nano': 400000,
- 'gpt-5.4-pro': 400000,
- 'gpt-5.5': 400000,
- 'gpt-5.5-pro': 400000,
- 'gpt-5.6-luna': 400000,
- 'gpt-5.6-sol': 400000,
- 'gpt-5.6-terra': 400000,
- 'gpt-6-astra': 1050000,
- 'gpt-6-luna': 1050000,
- 'gpt-6-sol': 1050000,
- 'gpt-6.1-sol': 1050000,
- 'o1': 200000,
- 'o1-pro': 200000,
- 'o3': 200000,
- 'o3-mini': 200000,
- 'o3-pro': 200000,
- 'o4-mini': 200000},
-}
-        for name, value in expected.items():
-            assert getattr(op, name) == value, name
-
-    def test_the_long_context_model_set_is_exact(self):
-        assert sorted(op._LONG_CONTEXT_MODELS) == ['gpt-5.4',
- 'gpt-5.5',
- 'gpt-5.6-luna',
- 'gpt-5.6-sol',
- 'gpt-5.6-terra',
- 'gpt-6-astra',
- 'gpt-6-luna',
- 'gpt-6-sol',
- 'gpt-6.1-sol']
-
-    def test_the_long_context_tier_is_exact(self):
-        assert tuple(op._LONG_CONTEXT_TIER) == (272000, 2.0, 1.5, 2.0, 2.0, False)
 
 
 class TestErrorBodiesAndEndpoint:
@@ -359,14 +241,8 @@ class TestErrorBodiesAndEndpoint:
         import inspect
 
         params = inspect.signature(op.OpenAIProvider.__init__).parameters
-        assert params["model"].default == "gpt-5-mini"
+        assert params["model"].default == "gpt-6-luna"
         assert params["max_concurrent"].default == 10
-
-    def test_dated_snapshots_and_latest_are_stripped_but_not_other_suffixes(self):
-        assert op._SNAPSHOT_SUFFIX.search("gpt-5-2026-01-15")
-        assert op._SNAPSHOT_SUFFIX.search("gpt-5-20260115")
-        assert op._SNAPSHOT_SUFFIX.search("gpt-5-latest")
-        assert op._SNAPSHOT_SUFFIX.search("gpt-5-mini") is None
 
 
 class TestQuotaRefusalDetails:
@@ -422,60 +298,62 @@ def price_log(monkeypatch):
     reset_log_throttles()
 
 
-class TestPricingLookupAndUnknownModels:
-    """A model resolves to its row exactly or as a dated/latest snapshot, a family match prices as its family, a genuine miss prices at gpt-5-mini; only an unknown model warns, once (openai_provider 408-472)."""
+_UNKNOWN = "OpenAI pricing for %r is unknown; pricing it at %s rates. Cost estimates may be off."
 
-    def _provider(self, model="gpt-5-mini"):
+
+class TestPricingLookupAndUnknownModels:
+    """A model has the prices of its row, also with a snapshot date behind its name. One that the table lacks is priced as the nearest, with one warning."""
+
+    def _provider(self, model="gpt-6-luna"):
         return op.OpenAIProvider(api_key="sk-test", model=model)  # pragma: allowlist secret
 
-    def test_an_exact_row_or_its_snapshot_resolves_to_that_row(self):
-        assert op.OpenAIProvider._known_row("gpt-5-mini", op._PRICING) == "gpt-5-mini"
-        assert op.OpenAIProvider._known_row("gpt-5-mini-2026-01-15", op._PRICING) == "gpt-5-mini"
-        assert op.OpenAIProvider._known_row("gpt-5-mini-20260115", op._PRICING) == "gpt-5-mini"
-        assert op.OpenAIProvider._known_row("gpt-5-mini-latest", op._PRICING) == "gpt-5-mini"
-
-    def test_a_family_prefix_or_a_typo_is_not_a_known_row(self):
-        assert op.OpenAIProvider._known_row("gpt-5-typo", op._PRICING) is None
-        assert op.OpenAIProvider._known_row("gpt-5-mini-x", op._PRICING) is None
-
-    def test_a_known_row_is_priced_with_its_rates_and_no_warning(self, price_log):
-        priced = self._provider()._resolve_pricing("gpt-5.5")
-        assert (priced.input, priced.output) == (5.0, 30.0)
+    @pytest.mark.parametrize("model", ["gpt-5.5", "gpt-5.5-2026-02-01", "gpt-5.5-20260201", "gpt-5.5-latest"])
+    def test_a_known_model_has_the_prices_of_its_row_without_a_word(self, price_log, model):
+        priced = self._provider()._resolve_pricing(model)
+        assert (priced.input, priced.output, priced.cache_hit, priced.cache_write) == (5.0, 30.0, 0.5, None)
         assert price_log.calls == []
 
-    def test_a_dated_snapshot_of_a_known_row_is_priced_silently(self, price_log):
-        priced = self._provider()._resolve_pricing("gpt-5.5-2026-02-01")
-        assert (priced.input, priced.output) == (5.0, 30.0)
-        assert price_log.calls == []
-
-    def test_a_family_match_is_priced_as_its_family_and_warned_once(self, price_log):
+    def test_a_name_that_continues_a_known_one_is_priced_like_it_with_one_warning(self, price_log):
         provider = self._provider()
         priced = provider._resolve_pricing("gpt-5.5-typo")
-        assert (priced.input, priced.output) == (5.0, 30.0)
+        assert (priced.input, priced.output, priced.cache_hit) == (5.0, 30.0, 0.5)
         provider._resolve_pricing("gpt-5.5-typo")
-        assert price_log.calls == [("OpenAI pricing for %r is unknown; pricing it at %s rates. Cost estimates may be off.", ("gpt-5.5-typo", "its family's"))]
+        assert provider._long_context_tier("gpt-5.5-typo") is not None
+        assert price_log.calls == [(_UNKNOWN, ("gpt-5.5-typo", "gpt-5.5"))]
 
-    def test_a_model_with_no_known_family_is_priced_at_gpt_five_mini_and_warned(self, price_log):
+    def test_a_name_like_none_in_the_table_is_priced_at_the_middle_of_the_current_generation(self, price_log):
         priced = self._provider()._resolve_pricing("zzz-unknown")
-        assert (priced.input, priced.output) == (0.25, 2.0)
-        assert price_log.calls[0][1] == ("zzz-unknown", "gpt-5-mini")
+        assert (priced.input, priced.output, priced.cache_hit) == (1.0, 5.0, 0.05)
+        assert price_log.calls == [(_UNKNOWN, ("zzz-unknown", "gpt-6.1-terra"))]
 
-    def test_the_cache_write_rate_is_only_known_for_a_listed_row(self):
-        provider = self._provider()
-        assert provider._resolve_pricing("gpt-5.5").cache_write == op._CACHE_WRITE_COST.get("gpt-5.5")
-        assert provider._resolve_pricing("gpt-5.5-typo").cache_write is None
+    def test_a_new_model_is_priced_like_the_newest_one_of_its_size(self, price_log):
+        priced = self._provider()._resolve_pricing("gpt-7-luna")
+        assert (priced.input, priced.output) == (0.1, 0.5)
+        assert price_log.calls == [(_UNKNOWN, ("gpt-7-luna", "gpt-6-luna"))]
 
-    def test_the_cache_hit_rate_is_the_row_value_or_the_family_or_gpt_five_mini(self, price_log):
-        provider = self._provider()
-        assert provider._cache_hit_cost_per_1m("gpt-5.5") == op._CACHE_HIT_COST["gpt-5.5"]
-        assert provider._cache_hit_cost_per_1m("gpt-5.5-typo") == op._CACHE_HIT_COST["gpt-5.5"]
-        assert provider._cache_hit_cost_per_1m("zzz-unknown") == op._CACHE_HIT_COST["gpt-5-mini"]
+    def test_the_warning_is_throttled_for_each_model_under_its_own_key(self, price_log):
+        from pyutilz.dev import logginglib as ll
 
-    def test_the_long_context_tier_applies_to_listed_models_and_their_snapshots_only(self):
         provider = self._provider()
-        assert provider._long_context_tier("gpt-5.5") is op._LONG_CONTEXT_TIER
-        assert provider._long_context_tier("gpt-5.5-2026-02-01") is op._LONG_CONTEXT_TIER
-        assert provider._long_context_tier("gpt-5-mini") is None
+        provider._priced_as("zzz-keyed")
+        provider._priced_as("zzz-keyed")
+        assert "openai.unknown_model:zzz-keyed" in ll._log_throttle_last
+        assert len(price_log.calls) == 1
+
+    def test_a_model_that_bills_cache_writes_has_a_rate_for_them(self):
+        assert self._provider()._resolve_pricing("gpt-6-astra").cache_write == 12.50
+
+    def test_the_dearer_rates_for_long_prompts_go_by_model(self):
+        provider = self._provider()
+        for model in ("gpt-5.5", "gpt-5.5-2026-02-01", "gpt-6.2-sol"):
+            tier = provider._long_context_tier(model)
+            assert tier is not None and tuple(tier) == (272_000, 2.0, 1.5, 2.0, 2.0, False), model
+        assert provider._long_context_tier("gpt-5.4-mini") is None
+
+    def test_the_rate_accessors_use_the_same_row(self):
+        provider = self._provider()
+        assert (provider._input_cost_per_1m("gpt-6.1-sol"), provider._output_cost_per_1m("gpt-6.1-sol")) == (2.0, 10.0)
+        assert provider._cache_hit_cost_per_1m("gpt-6.1-sol") == 0.1
 
 
 class TestRejectedParametersAndReasoningField:
@@ -509,11 +387,6 @@ class TestRejectedParametersAndReasoningField:
         assert provider._thinking_request_field(True) == {"reasoning_effort": "medium"}
         assert provider._thinking_request_field("high") == {"reasoning_effort": "high"}
 
-    def test_thinking_off_on_a_reasoning_model_asks_for_the_family_lowest_effort(self):
-        provider = self._provider("gpt-5.5")
-        expected = str(op.longest_prefix_lookup("gpt-5.5", op._LOWEST_EFFORT, "low"))
-        assert provider._thinking_request_field(False) == {"reasoning_effort": expected}
-
     def test_thinking_on_a_non_reasoning_model_is_warned_and_not_sent(self, monkeypatch):
         log = _PriceWarnLog()
         monkeypatch.setattr(op, "logger", log)
@@ -528,27 +401,24 @@ class TestRejectedParametersAndReasoningField:
 
 
 class TestOutputAndContextLimits:
-    """The output cap and context window of a model: its row, a dated snapshot of it, a family prefix, or the default for an unlisted model (openai_provider 457-463)."""
+    """The output limit and the context window of a model come from its row, or from the row of the nearest model."""
 
     def _provider(self, model):
         return op.OpenAIProvider(api_key="sk-test", model=model)  # pragma: allowlist secret
 
-    def test_the_output_cap_is_the_row_value_for_a_listed_model_and_its_snapshot(self):
-        assert self._provider("gpt-5.5").max_output_tokens == op._MAX_TOKENS["gpt-5.5"]
-        assert self._provider("gpt-5.5-2026-02-01").max_output_tokens == op._MAX_TOKENS["gpt-5.5"]
+    @pytest.mark.parametrize("model", ["gpt-5.5", "gpt-5.5-2026-02-01", "gpt-5.5-typo"])
+    def test_a_model_and_what_continues_its_name_have_the_limits_of_its_row(self, model):
+        provider = self._provider(model)
+        assert (provider.max_output_tokens, provider.context_window) == (128_000, 1_050_000)
 
-    def test_the_output_cap_of_a_family_prefix_is_the_longest_matching_row(self):
-        assert self._provider("gpt-5.5-typo").max_output_tokens == op._MAX_TOKENS["gpt-5.5"]
+    def test_an_older_model_keeps_its_smaller_limits(self):
+        provider = self._provider("gpt-4o-2024-08-06")
+        assert (provider.max_output_tokens, provider.context_window) == (16_384, 128_000)
 
-    def test_an_unlisted_model_has_no_output_cap(self):
-        assert self._provider("zzz-unknown").max_output_tokens is None
-
-    def test_the_context_window_is_the_row_value_for_a_listed_model_and_its_snapshot(self):
-        assert self._provider("gpt-5.5").context_window == op._CONTEXT_WINDOW["gpt-5.5"]
-        assert self._provider("gpt-5.5-2026-02-01").context_window == op._CONTEXT_WINDOW["gpt-5.5"]
-
-    def test_an_unlisted_model_gets_the_class_default_context_window(self):
-        assert self._provider("zzz-unknown").context_window == op.OpenAIProvider._default_context_window == 128_000
+    def test_a_model_like_none_in_the_table_has_no_known_output_limit_and_the_window_of_the_current_generation(self):
+        """A window of 128,000 tokens, as assumed before, refused prompts that every current model reads."""
+        provider = self._provider("zzz-unknown")
+        assert (provider.max_output_tokens, provider.context_window) == (None, 1_050_000)
 
 
 class TestOpenAIBodyShaping:
@@ -582,13 +452,9 @@ class TestOpenAIBodyShaping:
         assert out["max_completion_tokens"] == 50
         assert "max_tokens" not in out
 
-    def test_a_family_without_a_lowest_effort_row_asks_for_low(self, monkeypatch):
-        monkeypatch.setattr(op, "_LOWEST_EFFORT", {})
-        assert self._provider("gpt-5.5")._thinking_request_field(False) == {"reasoning_effort": "low"}
 
-
-class TestCreditHintAndUnknownModelThrottle:
-    """The credit query refuses with the exact billing hint, and an unknown model's warning is throttled per model under its own key (openai_provider 388, 393)."""
+class TestCreditHint:
+    """The credit query refuses with the exact billing hint."""
 
     def test_the_credit_query_refuses_with_the_exact_billing_hint(self):
         provider = op.OpenAIProvider(api_key="sk-test")  # pragma: allowlist secret
@@ -598,34 +464,9 @@ class TestCreditHintAndUnknownModelThrottle:
             "OpenAI has no public API to fetch remaining credit. Check platform.openai.com/usage or platform.openai.com/account/billing/overview."
         )
 
-    def test_an_unknown_model_warning_is_throttled_under_its_own_key(self, price_log):
-        from pyutilz.dev import logginglib as ll
 
-        provider = op.OpenAIProvider(api_key="sk-test")  # pragma: allowlist secret
-        provider._warn_unknown_model_once("zzz-keyed")
-        assert "openai.unknown_model:zzz-keyed" in ll._log_throttle_last
-        provider._warn_unknown_model_once("zzz-keyed")
-        assert len(price_log.calls) == 1
-        assert price_log.calls[0][1] == ("zzz-keyed", "gpt-5-mini")
-
-
-class TestUnknownModelWarningPerPath:
-    """The pricing path and the cache-hit path each warn about an unknown model on their own (openai_provider 429, 471)."""
-
-    def test_the_pricing_path_warns_by_itself_when_the_cache_rate_is_stubbed(self, price_log, monkeypatch):
-        provider = op.OpenAIProvider(api_key="sk-test")  # pragma: allowlist secret
-        monkeypatch.setattr(provider, "_cache_hit_cost_per_1m", lambda model: 0.1)
-        provider._resolve_pricing("gpt-5.5-typo")
-        assert price_log.calls == [("OpenAI pricing for %r is unknown; pricing it at %s rates. Cost estimates may be off.", ("gpt-5.5-typo", "its family's"))]
-
-    def test_the_cache_hit_path_warns_by_itself_for_an_unknown_model(self, price_log):
-        provider = op.OpenAIProvider(api_key="sk-test")  # pragma: allowlist secret
-        provider._cache_hit_cost_per_1m("gpt-5.5-typo")
-        assert price_log.calls == [("OpenAI pricing for %r is unknown; pricing it at %s rates. Cost estimates may be off.", ("gpt-5.5-typo", "its family's"))]
-
-
-class TestRemainingRepairAndCachePaths:
-    """A reasoning-effort mention in the error text repairs only a body that carries the field; repairing defaults to False; a model with a cache-write rate keeps it, and the cache-hit path names gpt-5-mini for a model with no family (openai_provider 343, 359, 432, 471)."""
+class TestRemainingRepairPaths:
+    """An error that names the effort repairs only a body that carries the field, and a request is not a repaired one unless told so."""
 
     def test_an_error_that_names_reasoning_effort_repairs_nothing_when_the_body_lacks_it(self):
         provider = op.OpenAIProvider(api_key="sk-test")  # pragma: allowlist secret
@@ -636,44 +477,12 @@ class TestRemainingRepairAndCachePaths:
 
         assert inspect.signature(op.OpenAIProvider._post_and_unwrap).parameters["repairing"].default is False
 
-    def test_a_listed_row_with_a_cache_write_rate_keeps_it(self):
-        provider = op.OpenAIProvider(api_key="sk-test", model="gpt-6-astra")  # pragma: allowlist secret
-        assert provider._resolve_pricing("gpt-6-astra").cache_write == 12.50
-        assert op.OpenAIProvider(api_key="sk-test", model="gpt-5.5")._resolve_pricing("gpt-5.5").cache_write is None  # pragma: allowlist secret
 
-    def test_the_cache_hit_path_names_gpt_five_mini_for_a_model_with_no_family(self, price_log):
-        provider = op.OpenAIProvider(api_key="sk-test")  # pragma: allowlist secret
-        assert provider._cache_hit_cost_per_1m("zzz-unknown") == op._CACHE_HIT_COST["gpt-5-mini"]
-        assert price_log.calls == [("OpenAI pricing for %r is unknown; pricing it at %s rates. Cost estimates may be off.", ("zzz-unknown", "gpt-5-mini"))]
-
-
-class TestLowestEffortQuotaAndSnapshotConstants:
-    """The lowest reasoning effort per family, the quota codes and the snapshot suffix are pinned exactly, and the suffix is anchored at the end (openai_provider 230-247)."""
-
-    def test_the_lowest_effort_table_is_exact(self):
-        assert op._LOWEST_EFFORT == {
-            "gpt-5": "minimal",
-            "gpt-5.1": "none",
-            "gpt-5.2": "none",
-            "gpt-5.4": "none",
-            "gpt-5.5": "none",
-            "gpt-5.6": "none",
-            "gpt-6": "none",
-            "gpt-6-astra": "low",
-            "gpt-6-sol": "low",
-            "gpt-6.1-sol": "low",
-            "o1": "low",
-            "o3": "low",
-            "o4": "low",
-        }
+class TestQuotaCodes:
+    """The error codes that say that the money is gone, and not that a window is momentarily full."""
 
     def test_the_quota_codes_are_exactly_the_two_documented_ones(self):
         assert op._QUOTA_EXHAUSTED_CODES == frozenset({"insufficient_quota", "credit_balance_exhausted"})
-
-    def test_the_snapshot_suffix_is_anchored_at_the_end(self):
-        assert op._SNAPSHOT_SUFFIX.pattern == r"-(?:\d{4}-\d{2}-\d{2}|\d{8}|latest)$"
-        assert op._SNAPSHOT_SUFFIX.search("gpt-5-latestx") is None
-        assert op._SNAPSHOT_SUFFIX.search("gpt-5-2026-01-15x") is None
 
 
 class TestReasoningEffortRepairNeedsTheMention:

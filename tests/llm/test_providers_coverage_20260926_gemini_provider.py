@@ -12,7 +12,7 @@ class TestProv23GeminiTransport:
         with patch.object(gp.genai, "Client") as client_cls:
             gp.GeminiProvider(api_key="g-fake")  # pragma: allowlist secret -- dummy key
         options = client_cls.call_args.kwargs["http_options"]
-        assert options.timeout == 600_000
+        assert options.timeout == 1_200_000
 
 
 class TestProv22Prov24GeminiRequest:

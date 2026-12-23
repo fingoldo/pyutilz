@@ -33,10 +33,10 @@ def _each_warning_is_new() -> Any:
 #: What the request says about thinking: provider -> the value of ``thinking=`` -> the fields.
 _FIELDS: dict[str, dict[Any, dict[str, Any]]] = {
     "OpenAI": {
-        1_500: {"reasoning_effort": "low"},
+        1_500: {"reasoning_effort": "minimal"},
         5_000: {"reasoning_effort": "medium"},
         50_000: {"reasoning_effort": "high"},
-        1: {"reasoning_effort": "low"},
+        1: {"reasoning_effort": "minimal"},
         0: {"reasoning_effort": "minimal"},
         " High ": {"reasoning_effort": "high"},
     },
@@ -92,7 +92,8 @@ def test_a_level_in_place_of_the_number_is_said_once(monkeypatch: pytest.MonkeyP
         run(two_calls())
 
     said = [record.getMessage() for record in caplog.records if "level of thinking" in record.getMessage()]
-    expected = f"{provider.model_name} takes a level of thinking, not a number of tokens; 1500 tokens count as 'low'."
+    nearest = "minimal" if name == "OpenAI" else "low"
+    expected = f"{provider.model_name} takes a level of thinking, not a number of tokens; 1500 tokens count as '{nearest}'."
     assert said == ([] if name == "OpenRouter" else [expected])
 
 
@@ -170,15 +171,15 @@ def test_claude_code_gets_both(thinking: Any, effort: str | None, tokens: int) -
         ("gemini-3.8-flash", 1_100, "low"),
         ("gemini-3.8-flash", "minimal", "low"),
         ("gemini-3.1-pro-preview", "medium", "medium"),
-        ("gemini-3-pro-preview", "medium", "high"),
-        ("gemini-3-pro-preview", True, "high"),
-        ("gemini-3-pro-preview", 4_000, "low"),
-        ("models/gemini-3-pro-preview", "minimal", "low"),
-        ("gemini-3-pro-preview", 0, "low"),
+        ("gemma-4-31b-it", "low", "high"),
+        ("gemma-4-31b-it", 4_000, "minimal"),
+        ("gemma-4-31b-it", 5_000, "high"),
+        ("models/gemini-3.1-pro-preview", "minimal", "low"),
+        ("gemini-3.1-pro-preview", 0, "low"),
     ],
 )
 def test_gemini(model: str, thinking: Any, expected: Any) -> None:
-    key = "thinking_level" if "gemini-3" in model else "thinking_budget"
+    key = "thinking_budget" if "gemini-2" in model else "thinking_level"
 
     assert gemini_thinking_config(thinking, model) == (None if expected is None else {key: expected})
 

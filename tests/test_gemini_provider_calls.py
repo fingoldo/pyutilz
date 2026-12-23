@@ -56,7 +56,7 @@ class TestGeminiSessionCostSummary:
     def _session(self):
         from pyutilz.llm import gemini_provider as gp
 
-        provider = gp.GeminiProvider(api_key="test-key", model="gemini-2.5-pro")  # pragma: allowlist secret
+        provider = gp.GeminiProvider(api_key="test-key", model="gemini-3.1-pro-preview")  # pragma: allowlist secret
         provider._call_count = 4
         provider.total_prompt_tokens = 2_000_000
         provider.total_cached_content_tokens = 500_000
@@ -70,10 +70,10 @@ class TestGeminiSessionCostSummary:
         summary = self._session().get_session_cost()
         assert summary["cache_hit_tokens"] == 500_000
         assert summary["cache_miss_tokens"] == 1_500_000
-        assert summary["input_cost_usd"] == pytest.approx(1.9375, abs=1e-12)
-        assert summary["output_cost_usd"] == pytest.approx(1.5, abs=1e-12)
+        assert summary["input_cost_usd"] == pytest.approx(3.1, abs=1e-12)
+        assert summary["output_cost_usd"] == pytest.approx(1.8, abs=1e-12)
         assert summary["long_context_surcharge_usd"] == 3.0
-        assert summary["total_cost_usd"] == pytest.approx(6.4375, abs=1e-12)
+        assert summary["total_cost_usd"] == pytest.approx(7.9, abs=1e-12)
 
     def test_the_session_summary_has_its_documented_keys_and_counts(self):
         summary = self._session().get_session_cost()
@@ -82,6 +82,7 @@ class TestGeminiSessionCostSummary:
             "prompt_tokens",
             "cache_hit_tokens",
             "cache_miss_tokens",
+            "cache_write_tokens",
             "completion_tokens",
             "reasoning_tokens",
             "input_cost_usd",
@@ -175,7 +176,7 @@ class TestGeminiUsageRecording:
         assert provider.total_prompt_tokens == 0
 
     def test_a_long_prompt_on_pro_is_surcharged_and_a_flash_one_is_not(self):
-        pro = self._provider("gemini-2.5-pro")
+        pro = self._provider("gemini-3.1-pro-preview")
         pro._record_gemini_usage(_UsageResponse(_UsageMeta(250_000, 1000, 0, 0)))
         assert pro._long_context_calls == 1
         flash = self._provider("gemini-2.5-flash")

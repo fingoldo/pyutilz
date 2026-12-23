@@ -7,7 +7,7 @@ import re
 from collections.abc import AsyncGenerator, Mapping
 from typing import Any
 
-
+from pyutilz.llm._model_names import announce_shutdown
 from pyutilz.llm._openai_compat_http import (
     error_message,
     error_object,
@@ -22,117 +22,18 @@ from pyutilz.llm._openai_compat_http import (
 )
 from pyutilz.llm._progress import note_stream_progress
 from pyutilz.llm._retry import lazy_retry
-from pyutilz.llm._thinking import thinking_level
-from pyutilz.llm.base import longest_prefix_lookup, normalize_thinking
+from pyutilz.llm._thinking import nearest_level, thinking_level
+from pyutilz.llm.base import normalize_thinking
 from pyutilz.llm.config import get_llm_settings, resolve_api_key
 from pyutilz.dev.logginglib import ONCE, log_throttle
 from pyutilz.llm.exceptions import LLMProviderError, LLMSafetyBlockError, LLMStreamInterruptedError, LLMTruncationError
 from pyutilz.llm._pricing import LongContextTier
+from pyutilz.llm._xai_models import XAI_LONG_PROMPT, XAI_MODELS, XAIModelSpec, known_xai_model, xai_model_spec, xai_row_name
 from pyutilz.llm.openai_compat import OpenAICompatibleProvider, Pricing
 
 logger = logging.getLogger(__name__)
 
-# Pricing per 1M tokens (USD): (input, output), the <200K-token tier.
-# Source: https://docs.x.ai/docs/models (fetched 2026-09-26). Every model there bills a request of 200K prompt
-# tokens or more at DOUBLE every rate (input, cached input and output); see `_LONG_CONTEXT_THRESHOLD`.
-# The grok-4.20 "-beta" and grok-4 / grok-3 rows are no longer on that page; last published rates kept for old logs.
-_MAX_TOKENS: dict[str, int] = {
-    "grok-4.7": 30000,
-    "grok-4.6": 30000,
-    "grok-4.5": 30000,
-    "grok-4.3": 30000,
-    "grok-4.20-0309-reasoning": 30000,
-    "grok-4.20-0309-non-reasoning": 30000,
-    "grok-4.20-multi-agent-0309": 30000,
-    "grok-build-0.1": 30000,
-    "grok-4.20-beta": 30000,
-    "grok-4.20-multi-agent-beta-0309": 30000,
-    "grok-4.20-beta-0309-reasoning": 30000,
-    "grok-4.20-beta-0309-non-reasoning": 30000,
-    "grok-4-1-fast-reasoning": 30000,
-    "grok-4-1-fast-non-reasoning": 30000,
-    "grok-4-fast-reasoning": 30000,
-    "grok-4-fast-non-reasoning": 30000,
-    "grok-4": 30000,
-    "grok-4-0709": 30000,
-    "grok-code-fast-1": 30000,
-    "grok-3": 30000,
-    "grok-3-mini": 30000,
-}
-
-_PRICING: dict[str, tuple[float, float]] = {
-    # Current lineup (docs.x.ai/docs/models, 2026-09-26).
-    "grok-4.7": (2.00, 6.00),
-    "grok-4.6": (2.00, 6.00),
-    "grok-4.5": (2.00, 6.00),
-    "grok-4.3": (1.25, 2.50),
-    "grok-4.20-0309-reasoning": (1.25, 2.50),
-    "grok-4.20-0309-non-reasoning": (1.25, 2.50),
-    "grok-4.20-multi-agent-0309": (1.25, 2.50),
-    "grok-build-0.1": (1.00, 2.00),
-    # grok-4.20 beta ids: ALIASES of the 0309 releases in GET /v1/language-models (2026-10-03), billed at their rates.
-    # They used to be priced at the old $2/$6 beta tariff.
-    "grok-4.20-beta": (1.25, 2.50),
-    "grok-4.20-multi-agent-beta-0309": (1.25, 2.50),
-    "grok-4.20-beta-0309-reasoning": (1.25, 2.50),
-    "grok-4.20-beta-0309-non-reasoning": (1.25, 2.50),
-    # grok-4 fast family — cheapest, 2M context
-    "grok-4-1-fast-reasoning": (0.20, 0.50),
-    "grok-4-1-fast-non-reasoning": (0.20, 0.50),
-    "grok-4-fast-reasoning": (0.20, 0.50),
-    "grok-4-fast-non-reasoning": (0.20, 0.50),
-    # grok-4 premium reasoning, 256K context (pricing increases >128K)
-    "grok-4": (3.00, 15.00),
-    "grok-4-0709": (3.00, 15.00),
-    # Legacy Grok 3
-    "grok-3": (3.00, 15.00),
-    "grok-3-mini": (0.30, 0.50),
-    # An alias of grok-build-0.1 in GET /v1/language-models (2026-10-03): served AND billed as it (a live call
-    # returned "model": "grok-build-0.1" and cost_in_usd_ticks at the build rates, 1.7x what the old row said).
-    "grok-code-fast-1": (1.00, 2.00),
-}
-
-_CACHE_HIT_COST: dict[str, float] = {
-    "grok-4.7": 0.50,
-    "grok-4.6": 0.50,
-    "grok-4.5": 0.30,
-    "grok-4.3": 0.20,
-    "grok-4.20-0309-reasoning": 0.20,
-    "grok-4.20-0309-non-reasoning": 0.20,
-    "grok-4.20-multi-agent-0309": 0.20,
-    "grok-build-0.1": 0.20,
-    "grok-4.20-beta": 0.20,
-    "grok-4.20-multi-agent-beta-0309": 0.20,
-    "grok-4.20-beta-0309-reasoning": 0.20,
-    "grok-4.20-beta-0309-non-reasoning": 0.20,
-    "grok-4-1-fast-reasoning": 0.05,
-    "grok-4-1-fast-non-reasoning": 0.05,
-    "grok-4-fast-reasoning": 0.05,
-    "grok-4-fast-non-reasoning": 0.05,
-    "grok-4": 0.75,
-    "grok-4-0709": 0.75,
-    "grok-3": 0.75,
-    "grok-3-mini": 0.07,
-    "grok-code-fast-1": 0.20,
-}
-
-# A request with this many prompt tokens or more is billed at the long-context tier: every rate doubled, for all tokens
-# of the request (https://docs.x.ai/docs/models; the threshold is GET /v1/language-models' ``long_context_threshold``).
-_LONG_CONTEXT_THRESHOLD = 200_000
-_LONG_CONTEXT_TIER = LongContextTier(_LONG_CONTEXT_THRESHOLD, 2.0, 2.0, 2.0, 2.0, inclusive=True)
-
-# `reasoning_effort` levels as GET /v1/language-models reports them (``capabilities.reasoning_effort``, 2026-10-03):
-# grok-4.5 / 4.6 / 4.7 take low|medium|high|xhigh (reasoning is mandatory, so "off" becomes ``low``); grok-4.3 also
-# takes ``none``, which is what "off" becomes there. grok-4.3 had no row, so ``thinking=`` was never sent to it.
-# grok-4.20-multi-agent also accepts the field but it sets the AGENT COUNT there, so it is never sent to it.
-_EFFORT_LEVELS: dict[str, tuple[str, ...]] = {
-    "grok-4.7": ("low", "medium", "high", "xhigh"),
-    "grok-4.6": ("low", "medium", "high", "xhigh"),
-    "grok-4.5": ("low", "medium", "high", "xhigh"),
-    "grok-4.3": ("none", "low", "medium", "high", "xhigh"),
-}
-
-# Server-side tool prices, USD per invocation or per fetched item (https://docs.x.ai/docs/pricing, 2026-10-03:
+# Server-side tool prices, USD per invocation or per fetched item (https://docs.grok.com/developers/pricing, verified 2026-12-23:
 # web search $5 / 1k calls, code execution $5 / 1k, collections/file search $2.50 / 1k, X search $5 / 1k posts and
 # $10 / 1k profiles). Keyed by the ``usage.server_side_tool_usage_details`` field that counts them.
 _TOOL_PRICES_USD: dict[str, float] = {
@@ -172,25 +73,15 @@ class XAIProvider(OpenAICompatibleProvider):
         return_citations: Whether to capture citations into ``last_citations``.
     """
 
+    # The documentation names https://api.grok.com/v1 since the autumn of 2026. Both addresses lead to the same servers.
     _base_url = "https://api.x.ai/v1"
     _provider_name = "xAI"
-    _max_tokens_map = _MAX_TOKENS
-    _default_max_tokens = None  # unlisted model: max_tokens is omitted, the provider decides
-    _context_window_map = {  # noqa: RUF012 -- intentional shared class-level lookup table (overrides base class default), not a per-instance mutable-default bug
-        "grok-4.7": 500_000,
-        "grok-4.6": 500_000,
-        "grok-4.5": 500_000,
-        "grok-4.3": 1_000_000,
-        "grok-4.20-0309-reasoning": 1_000_000,
-        "grok-4.20-0309-non-reasoning": 1_000_000,
-        "grok-4.20-multi-agent-0309": 1_000_000,
-        "grok-build-0.1": 256_000,
-        "grok-4": 256_000,
-        "grok-4-0709": 256_000,
-        "grok-3": 131_000,
-        "grok-3-mini": 131_000,
-    }
-    _default_context_window = 2_000_000
+    # The API has no limit of the output, so `max_output_tokens` stays None.
+    # "Override default timeout with longer timeout for reasoning models": an hour in every example of
+    # https://docs.grok.com/developers/model-capabilities/text/reasoning.
+    _thinking_timeout_s = 3600.0
+    #: The key in the table of the model that answered (see ``_track_provider_specific_response``); None before the first answer.
+    _served_model: str | None = None
 
     # Live search is another endpoint, with tools that read the web.
     _ROUTE_KEYWORDS: Mapping[str, Any] = {"live_search": False}
@@ -211,6 +102,8 @@ class XAIProvider(OpenAICompatibleProvider):
     ):
         resolved_key = resolve_api_key("xAI", "XAI_API_KEY", api_key, get_llm_settings().xai_api_key)
         super().__init__(api_key=resolved_key, model=model, max_concurrent=max_concurrent)
+        known = known_xai_model(model)
+        announce_shutdown(self._provider_name, model, None if known is None else XAI_MODELS[known].shutdown)
         self._live_search = live_search not in (False, None, "", "off")
         if self._live_search and live_search_max_sources is not None:
             logger.warning("xAI search tools take no source cap; live_search_max_sources=%r is ignored", live_search_max_sources)
@@ -219,19 +112,10 @@ class XAIProvider(OpenAICompatibleProvider):
         # Server-side tool spend (live search), and the total xAI itself reported (``cost_in_usd_ticks``).
         self._tool_cost_usd = 0.0
         self._reported_cost_usd = 0.0
-        # The model the API says served the requests, when it differs from the requested id (see `_resolve_pricing`).
-        self._served_model: str | None = None
 
     def _get_timeout(self, model: str) -> float:
-        """Return the request timeout in seconds, using a longer timeout for reasoning-mode models whose chain-of-thought generation can be slow."""
-        # Reasoning-mode variants need long timeout (chain-of-thought can be slow).
-        # Note: substring check would mistakenly match "non-reasoning" to reasoning,
-        # so explicitly exclude that suffix first.
-        if model.endswith("-non-reasoning"):
-            return 240.0
-        if "reasoning" in model or model in ("grok-4", "grok-4-0709", "grok-4.20-beta") or model in _EFFORT_LEVELS:
-            return 1200.0
-        return 240.0
+        """Seconds to wait for ``model``: the time that xAI asks for where it reasons, 240 where it does not."""
+        return self._thinking_timeout_s if xai_model_spec(model).reasons and "non-reasoning" not in model else 240.0
 
     def _compute_billed_output(self, completion_tokens: int, reasoning_tokens: int) -> int:
         """Return the total output tokens billed by xAI: completion plus reasoning.
@@ -246,22 +130,21 @@ class XAIProvider(OpenAICompatibleProvider):
     def _thinking_request_field(self, thinking: bool | str | int) -> dict[str, Any] | None:
         """``{"reasoning_effort": ...}`` on the models that take it; None elsewhere (with a warning when reasoning was asked for).
 
-        ``thinking=`` used to be dropped for xAI entirely. Off becomes ``low``, the lowest level: reasoning cannot be
-        disabled on these models. An effort above what the model takes clamps to its highest level.
+        Off becomes the lowest effort of the model: ``none`` on Grok 4.3, ``low`` on the others, whose reasoning cannot be
+        disabled. An effort that the model lacks becomes the next one above it, or its highest.
         """
-        levels = longest_prefix_lookup(self.model_name, _EFFORT_LEVELS, None)
-        if levels is None:
+        levels = xai_model_spec(self.model_name).efforts
+        if not levels:
             if normalize_thinking(thinking)[0]:
                 logger.warning("xAI %r takes no reasoning_effort; thinking=%r is not sent.", self.model_name, thinking)
             return None
         enabled, effort = thinking_level(thinking, self.model_name, levels)
         if not enabled:
             return {"reasoning_effort": levels[0]}
-        requested = "high" if effort is None else effort
-        wanted = {"minimal": "low", "max": "xhigh"}.get(requested, requested)
-        if wanted not in levels:
-            wanted = levels[-1] if wanted == "xhigh" else "high"
-        return {"reasoning_effort": wanted}
+        level = nearest_level("high" if effort is None else effort, levels)
+        if level is None:
+            logger.warning("Unknown thinking effort %r for xAI %r; using high", effort, self.model_name)
+        return {"reasoning_effort": "high" if level is None else level}
 
     def _track_provider_specific_response(self, data: dict[str, Any]) -> None:
         """Note the model that actually served the request when it is not the one asked for.
@@ -271,12 +154,13 @@ class XAIProvider(OpenAICompatibleProvider):
         session priced by the requested id understated a redirected grok-4-1-fast call fivefold.
         """
         super()._track_provider_specific_response(data)
-        served = data.get("model")
-        if not isinstance(served, str) or not served or served == self.model_name:
+        name = data.get("model")
+        served = known_xai_model(name) if isinstance(name, str) else None
+        if served is None or served == self._served_model:
             return
-        if getattr(self, "_served_model", None) != served:
-            logger.warning("xAI served %r with %r; pricing this session at %r rates", self.model_name, served, served)
         self._served_model = served
+        if served != known_xai_model(self.model_name):
+            logger.warning("xAI served %r with %r; pricing this session at %r rates", self.model_name, name, served)
 
     def _track_provider_specific_usage(self, usage: dict[str, Any]) -> None:
         """Record the billed total xAI reports (the long-context tier is charged by the shared base, `_pricing`)."""
@@ -287,7 +171,7 @@ class XAIProvider(OpenAICompatibleProvider):
 
     def _long_context_tier(self, model: str) -> LongContextTier:  # unused-ok: Override of the base hook: every xAI model shares the one 200K tier, so the model id does not change the answer.
         """Every xAI model doubles every rate for a request whose prompt reaches 200K tokens."""
-        return _LONG_CONTEXT_TIER._replace()
+        return XAI_LONG_PROMPT
 
     def get_session_cost(self) -> dict[str, Any]:
         """Session cost including the long-context tier (summed per call by the base) and server-side tool calls.
@@ -372,7 +256,7 @@ class XAIProvider(OpenAICompatibleProvider):
     async def _generate_with_search(
         self, prompt: str, system: str | None, temperature: float | None, max_tokens: int, thinking: bool | str | int | None, extra_body: dict[str, Any] | None = None
     ) -> str:
-        """One ``POST /responses`` with the search tools (https://docs.x.ai/docs/guides/tools/search-tools)."""
+        """One ``POST /responses`` with the search tools (https://docs.grok.com/developers/tools/web-search)."""
         self._reset_per_call_state()
         await self._async_prepare()
         budget: int | None = max_tokens if max_tokens > 0 else None  # no ceiling substituted: the field is omitted and the route decides
@@ -393,7 +277,7 @@ class XAIProvider(OpenAICompatibleProvider):
         if extra_body:
             body = merge_extra_body(body, extra_body)
         async with self.semaphore:
-            resp = await self._client.post("/responses", json=body, timeout=self._timeout_for({"max_tokens": budget, "model": self.model_name}))
+            resp = await self._client.post("/responses", json=body, timeout=self._request_timeout({**body, "max_tokens": budget}))
             self._capture_rate_limit_headers(resp.headers)
             self._handle_special_status(resp)
             if resp.status_code >= 300 and not status_is_transient(resp.status_code):
@@ -494,49 +378,27 @@ class XAIProvider(OpenAICompatibleProvider):
     # check_account_limits is inherited: every xAI response carries x-ratelimit-{limit,remaining}-{requests,tokens}
     # (live, 2026-10-03), which the base captures. The override that always raised NotImplementedError hid them.
 
-    def _warn_unknown_model_once(self, model: str) -> None:
-        """Log a one-time warning that pricing for ``model`` is unknown and the fast-tier fallback is used."""
-        if not log_throttle(f"xai.unknown_model:{model}", ONCE):
-            return
-        logger.warning(
-            "xAI pricing for %r is unknown; falling back to the grok-4-fast tariff. Cost estimates may be off.",
-            model,
-        )
+    @property
+    def context_window(self) -> int:
+        """How many tokens the configured model reads and writes at most. A model that the table lacks counts as one of the current generation."""
+        return xai_model_spec(self.model_name).context_window
+
+    def _priced_as(self, model: str) -> XAIModelSpec:
+        """The row whose prices apply to ``model``: for the configured one that of the model which answered, else its own.
+
+        A model that the table lacks is priced as the one whose id it continues, or as the current flagship, with one warning.
+        """
+        if self._served_model is not None and model == self.model_name:
+            return XAI_MODELS[self._served_model]
+        name = xai_row_name(model)
+        if known_xai_model(model) is None and log_throttle(f"xai.unknown_model:{model}", ONCE):
+            logger.warning("xAI pricing for %r is unknown; pricing it at %s rates. Cost estimates may be off.", model, name)
+        return XAI_MODELS[name]
 
     def _resolve_pricing(self, model: str) -> Pricing:
-        """Return the :class:`Pricing` record (input, output, cache_hit) USD per 1M for ``model``.
-
-        Longest-prefix resolution, then the fast-tier default WITH a one-time warning: an
-        unrecognized or dated snapshot id used to silently take the cheapest tariff in the table,
-        so session cost under-reported by several times with nothing in the log.
-        """
-        model = self._billed_model(model)
-        pair = _PRICING.get(model)
-        if pair is None:
-            pair = longest_prefix_lookup(model, _PRICING, None)
-        if pair is None:
-            self._warn_unknown_model_once(model)
-            pair = (0.20, 0.50)
-        return Pricing(float(pair[0]), float(pair[1]), self._resolve_cache_hit(model), long_context=_LONG_CONTEXT_TIER)
-
-    def _billed_model(self, model: str) -> str:
-        """The id to price ``model`` by: the model xAI reported serving this session's requests when ``model`` is the
-        requested one and the tables know the served id, else ``model`` itself."""
-        served = getattr(self, "_served_model", None)
-        if served and model == getattr(self, "model_name", None) and longest_prefix_lookup(served, _PRICING, None) is not None:
-            return str(served)
-        return model
-
-    def _resolve_cache_hit(self, model: str) -> float:
-        """Return the cached-input price per 1M for ``model`` from xAI's separate cache-hit table."""
-        model = self._billed_model(model)
-        resolved = _CACHE_HIT_COST.get(model)
-        if resolved is None:
-            resolved = longest_prefix_lookup(model, _CACHE_HIT_COST, None)
-        if resolved is None:
-            self._warn_unknown_model_once(model)
-            return 0.05
-        return float(resolved)
+        """The prices of ``model`` in USD per 1M tokens, with its rates for cached input and for long prompts."""
+        spec = self._priced_as(model)
+        return Pricing(spec.input_per_1m, spec.output_per_1m, spec.cached_per_1m, long_context=XAI_LONG_PROMPT)
 
     def _input_cost_per_1m(self, model: str) -> float:  # audit-exempt: duplicate_function_body -- identical by coincidence: the tuples differ in arity and meaning, sharing would couple price tables
         """Return the input token price per 1M tokens for the given model."""

@@ -162,11 +162,17 @@ request at the tier once its own prompt crosses the threshold. The tier depends 
 charged per call and `get_session_cost()` reports it as `long_context_surcharge_usd` with a `long_context_calls`
 count; `estimate_cost()` applies it as well. For the OpenAI-compatible providers `get_session_cost()` also counts, in
 `calls_without_usage`, the answers that came without token counts; the totals do not include them. Tiers: Claude
-Haiku 5.5 bills every rate x5 above 100K prompt tokens; xAI doubles every rate at >=200K; Gemini 2.5 Pro and 3.1 Pro
-bill input and cached input x2, output x1.5 above 200K; OpenAI gpt-6-astra / 6.1-sol / 6-sol / 6-luna, gpt-5.6-sol /
-terra / luna, gpt-5.5 and gpt-5.4 bill input, cached input and cache writes x2, output x1.5 above 272K (whole request
-assumed; OpenAI's page does not say). Cache writes: Anthropic 1.25x input (5 min) / 2x (1 h); OpenAI 1.25x on GPT-5.6
-and later, read from `cache_write_tokens` in the usage block; OpenRouter prices them from its catalogue per served model.
+Haiku 5.5 bills every rate x5 above 100K prompt tokens; xAI doubles every rate at >=200K; Gemini 3.1 Pro bills input
+and cached input x2, output x1.5 above 200K; OpenAI bills input, cached input and cache writes x2, output x1.5 above
+272K on GPT-5.4, 5.5, 5.6 and 6 except the `-mini` and `-nano` sizes. Cache writes: Anthropic 1.25x input (5 min) / 2x
+(1 h); OpenAI 1.25x on GPT-5.6 and later, read from `cache_write_tokens` in the usage block; Gemini 4 1.25x from
+2027-01-12 on, assumed for prompts of 4,096 tokens and more, because the API does not report them; OpenRouter prices
+them from its catalogue per served model.
+
+**Models come and go.** The tables of prices and limits name the pages of the vendors and the day of the last check.
+A price that a vendor has announced applies from its day on. A model that a table lacks is priced as the nearest one,
+and one that OpenAI, Google or xAI switches off is announced, each with one warning in the log. The default models
+change with the tables: name the model that a program relies on.
 
 **OpenRouter health-aware model selection** — two-stage lookup
 (offline catalogue → concurrent live `/endpoints` health check) drops

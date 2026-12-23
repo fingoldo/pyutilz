@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Behaviour change
 
+- Default models: `gemini-3.5-flash-lite` for `GeminiProvider`, `gpt-6-luna` for `OpenAIProvider` and `OpenRouterProvider`; the vendors switched the earlier ones off or will do so in January 2027.
+- `XAIProvider.max_output_tokens` is None, because xAI sets no such limit; it said 30,000.
 - `AnthropicProvider` turns thinking off for `thinking=False`, its default, also on Sonnet 5, Sonnet 5.5, Opus 5 and Haiku 5.5, which thought nevertheless; `None` leaves the choice to the model.
 - `AnthropicProvider` sends a `temperature` only to models that take one, up to Claude 4.6, and not while they think.
 - `GeminiProvider` does not follow a redirect any more, because the API key went along to the other address.
@@ -76,6 +78,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `OpenAIProvider`, `GeminiProvider` and `XAIProvider` warn once when the vendor has announced that it switches the model off.
 - `AnthropicProvider.collect_message_batch` gets the answers of a message batch by its id, which is in the log and in every error.
 - Prices and limits of Claude Fable 5.2, Mythos 5.2, Opus 5.6, Sonnet 5.6, Sonnet 5.5 and Haiku 5.5, whose long prompts cost five times as much.
 - `pyutilz.llm.__all__` lists the speech client and `fetch_generation_metadata`, so `from pyutilz.llm import *` binds them.
@@ -143,6 +146,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Prices and limits of the OpenAI, Gemini and xAI models are those of December 2026; many were outdated or missing. Google's announced prices of 2027 apply from their day on.
+- OpenAI, Gemini and xAI models that the price tables lack cost as much as the nearest listed one; they were priced as a cheap model that is gone.
+- LLM requests that let the model think wait at least 20 minutes, on xAI an hour; they were cut after four minutes, repeated and billed again.
+- `thinking=False` asks GPT-6.2 and 6.3 for the lowest effort they take; the API refused `none`, and the model thought at its default effort.
+- `OpenAIProvider` sends the `temperature` together with `thinking=False` where the model takes both; it left the temperature out.
+- `tools=` works with `gpt-6-sol` and `gpt-6-luna`, which take tools only without thinking; the API refused each such request.
+- Gemma 4 in `GeminiProvider`: a thinking level instead of a budget, no price, and a window of 262,144 tokens.
+- OpenAI-compatible LLM providers give up connecting after 10 seconds; the long limit for the answer applied to the connection as well.
 - `GeminiProvider` always asks version `v1beta` of the API: with `google-genai` 3 cached contents and models such as `gemini-flash-latest` were refused.
 - `AnthropicProvider` works with `anthropic` 1.x and 2.x, where almost every call failed; the `llm` extra needs at least 0.41.
 - `GeminiProvider` uses `httpx` even where `aiohttp` is installed: before `aiohttp` 3.10 every API error came out as an `AttributeError` and was not repeated.

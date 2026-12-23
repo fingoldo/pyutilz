@@ -34,7 +34,9 @@ def base(monkeypatch):
 
 
 def _retrying(max_attempts: int = 3, pause: float = 7.5) -> OpenRouterProvider:
-    return OpenRouterProvider(api_key="k", retry_routing_404=True, routing_404_max_attempts=max_attempts, routing_404_pause_sec=pause)
+    return OpenRouterProvider(
+        api_key="k", model="openai/gpt-4o-mini", retry_routing_404=True, routing_404_max_attempts=max_attempts, routing_404_pause_sec=pause
+    )
 
 
 def test_without_the_opt_in_a_routing_404_is_raised_at_once(base):

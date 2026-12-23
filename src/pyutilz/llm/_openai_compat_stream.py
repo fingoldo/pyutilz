@@ -128,7 +128,7 @@ class StreamingMixin(StreamAttemptsMixin):
             """Fetch what the limits of the model need. (typing stub)"""
         def _build_stream_body(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
             """The request body of a streamed call. (typing stub)"""
-        def _timeout_for(self, body: dict[str, Any]) -> float:
+        def _request_timeout(self, body: dict[str, Any]) -> Any:
             """Seconds that a request may take. (typing stub)"""
         def _capture_rate_limit_headers(self, headers: Any) -> None:
             """Keep the rate-limit headers of a reply. (typing stub)"""
@@ -265,7 +265,7 @@ class StreamingMixin(StreamAttemptsMixin):
             # client's 240 s and dies mid-thought (glm-5.3-flash thinks 393 s before its first
             # content byte, 2026-09-13). See `_timeout_for` -- written for this same model.
             async with self._client.stream(
-                "POST", "/chat/completions", json=body, timeout=self._timeout_for(body),
+                "POST", "/chat/completions", json=body, timeout=self._request_timeout(body),
             ) as resp:
                 await self._raise_for_refused_stream(resp)
                 attempt_state["response_started"] = True

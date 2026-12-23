@@ -80,7 +80,7 @@ def test_every_class_that_has_a_client_per_loop_is_tried_here():
     assert owners == set(KINDS.values())
 
 
-@pytest.mark.parametrize(("kind", "path"), [("shared client", "chat/completions"), ("Gemini", "v1beta/models/gemini-3.1-flash-lite-preview:generateContent")])
+@pytest.mark.parametrize(("kind", "path"), [("shared client", "chat/completions"), ("Gemini", "v1beta/models/gemini-3.5-flash-lite:generateContent")])
 def test_the_client_of_every_event_loop_goes_through_the_proxy(monkeypatch, kind, path):
     with LoopbackServer() as proxy:
         monkeypatch.setenv("HTTP_PROXY", proxy.url)

@@ -167,31 +167,31 @@ async def _run(p: Any, n: int) -> None:
 
 
 class TestGeminiTier:
-    # gemini-2.5-pro: input 1.25, cached 0.125, output 10; tier >200K: x2 / x2 / x1.5.
+    # gemini-3.1-pro-preview: input 2, cached 0.20, output 12; tier >200K: x2 / x2 / x1.5.
 
     @pytest.mark.asyncio
     async def test_at_200k_exactly_is_still_the_short_tier(self) -> None:
-        p = _gemini("gemini-2.5-pro", _gem(200_000))
+        p = _gemini("gemini-3.1-pro-preview", _gem(200_000))
         await _run(p, 1)
-        # 200,000 * 1.25 = 250,000 + 100 * 10 = 1,000 -> 0.251
-        assert p.get_session_cost()["total_cost_usd"] == pytest.approx(0.251, rel=1e-12)
+        # 200,000 * 2 = 400,000 + 100 * 12 = 1,200 -> 0.4012
+        assert p.get_session_cost()["total_cost_usd"] == pytest.approx(0.4012, rel=1e-12)
         assert p.get_session_cost()["long_context_calls"] == 0
 
     @pytest.mark.asyncio
     async def test_just_above_200k_the_whole_request_is_long(self) -> None:
-        p = _gemini("gemini-2.5-pro", _gem(200_001, cached=1))
+        p = _gemini("gemini-3.1-pro-preview", _gem(200_001, cached=1))
         await _run(p, 1)
-        # 200,000 * 2.5 = 500,000 + 1 * 0.25 + 100 * 15 = 1,500 -> 0.50150025
+        # 200,000 * 4 = 800,000 + 1 * 0.4 + 100 * 18 = 1,800 -> 0.8018004
         cost = p.get_session_cost()
-        assert cost["total_cost_usd"] == pytest.approx(0.50150025, rel=1e-12)
+        assert cost["total_cost_usd"] == pytest.approx(0.8018004, rel=1e-12)
         assert cost["long_context_calls"] == 1
 
     @pytest.mark.asyncio
     async def test_session_is_the_sum_of_per_call_costs(self) -> None:
-        p = _gemini("gemini-2.5-pro", _gem(200_000), _gem(200_001, cached=1))
+        p = _gemini("gemini-3.1-pro-preview", _gem(200_000), _gem(200_001, cached=1))
         await _run(p, 2)
         cost = p.get_session_cost()
-        assert cost["total_cost_usd"] == pytest.approx(0.251 + 0.50150025, rel=1e-12)
+        assert cost["total_cost_usd"] == pytest.approx(0.4012 + 0.8018004, rel=1e-12)
         assert cost["long_context_calls"] == 1
 
     @pytest.mark.asyncio
@@ -205,28 +205,29 @@ class TestGeminiTier:
     def test_estimate_cost_applies_the_tier(self) -> None:
         gp = pytest.importorskip("pyutilz.llm.gemini_provider")
         p = gp.GeminiProvider.__new__(gp.GeminiProvider)
-        p.model_name = "gemini-2.5-pro"
-        assert p.estimate_cost(200_000, 100) == pytest.approx(0.251, rel=1e-12)
-        # 200,001 * 2.5 = 500,002.5 + 100 * 15 = 1,500 -> 0.5015025
-        assert p.estimate_cost(200_001, 100) == pytest.approx(0.5015025, rel=1e-12)
+        p.model_name = "gemini-3.1-pro-preview"
+        assert p.estimate_cost(200_000, 100) == pytest.approx(0.4012, rel=1e-12)
+        # 200,001 * 4 = 800,004 + 100 * 18 = 1,800 -> 0.801804
+        assert p.estimate_cost(200_001, 100) == pytest.approx(0.801804, rel=1e-12)
         p.model_name = "gemini-3.1-pro-preview-06-05"
         # A versioned 3.1 Pro id keeps its tier: 300,000 * 4 = 1.2
         assert p.estimate_cost(300_000, 0) == pytest.approx(1.2, rel=1e-12)
 
 
 def _old_gemini_surcharge(model: str, prompt_tokens: int, cached: int, output_tokens: int) -> float:
-    """``GeminiProvider._add_long_context_surcharge`` before the migration (423fdc4), on its two Pro rows."""
-    gp = pytest.importorskip("pyutilz.llm.gemini_provider")
-    mult = {"gemini-2.5-pro": (2.0, 1.5, 2.0), "gemini-3.1-pro-preview": (2.0, 1.5, 2.0)}[model]
+    """``GeminiProvider._add_long_context_surcharge`` before the migration (423fdc4), on the Pro row that still has such rates."""
+    from pyutilz.llm._gemini_models import GEMINI_MODELS
+
+    mult = (2.0, 1.5, 2.0)
     if prompt_tokens <= 200_000:
         return 0.0
-    in_rate, out_rate = gp.GeminiProvider._PRICING[model]
-    cache_rate = gp.GeminiProvider._CACHE_HIT_COST[model]
+    spec = GEMINI_MODELS[model]
+    in_rate, out_rate, cache_rate = spec.input_per_1m, spec.output_per_1m, spec.cached_per_1m
     cached = min(cached, prompt_tokens)
     return ((prompt_tokens - cached) * in_rate * (mult[0] - 1) + cached * cache_rate * (mult[2] - 1) + output_tokens * out_rate * (mult[1] - 1)) / 1_000_000
 
 
-@pytest.mark.parametrize("model", ["gemini-2.5-pro", "gemini-3.1-pro-preview"])
+@pytest.mark.parametrize("model", ["gemini-3.1-pro-preview", "gemini-3.1-pro-preview-customtools"])
 @pytest.mark.parametrize(
     ("prompt", "cached", "output"),
     [(0, 0, 0), (200_000, 5, 77), (200_001, 0, 0), (250_000, 100_000, 4_321), (987_654, 987_654, 1), (1_048_576, 2_000_000, 65_536)],
@@ -238,7 +239,7 @@ def test_gemini_equivalence_with_the_pre_change_surcharge(model: str, prompt: in
     p._long_context_surcharge_usd = 0.0
     p._long_context_calls = 0
     p._add_long_context_surcharge(prompt, cached, output)
-    assert p._long_context_surcharge_usd == pytest.approx(_old_gemini_surcharge(model, prompt, cached, output), rel=1e-12, abs=0.0)
+    assert p._long_context_surcharge_usd == pytest.approx(_old_gemini_surcharge("gemini-3.1-pro-preview", prompt, cached, output), rel=1e-12, abs=0.0)
 
 
 # ─── OpenAI ────────────────────────────────────────────────────────────────────────────────────────
@@ -283,7 +284,7 @@ class TestOpenAITier:
         p._record_usage(_oa_usage(272_001, completion=1000, cached=72_001))
         assert p.get_session_cost()["total_cost_usd"] == pytest.approx(0.695 + 1.0585005, rel=1e-12)
 
-    @pytest.mark.parametrize("model", ["gpt-5.4-mini", "gpt-5.5-pro", "gpt-5.2", "gpt-4.1"])
+    @pytest.mark.parametrize("model", ["gpt-5.4-mini", "gpt-5.2-pro", "gpt-5.2", "gpt-4.1"])
     def test_models_without_a_long_column_get_no_tier(self, model: str) -> None:
         p = _openai(model)
         p._record_usage(_oa_usage(300_000))
@@ -333,7 +334,7 @@ class TestOpenAICacheWrites:
 
     @pytest.mark.parametrize(
         ("model", "write"),
-        [("gpt-6-astra", 12.50), ("gpt-6.1-sol", 2.50), ("gpt-6-luna", 0.125), ("gpt-5.6-sol", 5.00), ("gpt-5.6-terra", 2.50), ("gpt-5.6-luna", 0.25)],
+        [("gpt-6-astra", 12.50), ("gpt-6.1-sol", 2.50), ("gpt-6-luna", 0.125), ("gpt-5.6-sol", 6.25), ("gpt-5.6-terra", 2.50), ("gpt-5.6-luna", 0.25)],
     )
     def test_write_rates_are_1_25x_input(self, model: str, write: float) -> None:
         pricing = _openai(model)._resolve_pricing(model)

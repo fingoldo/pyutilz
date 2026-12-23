@@ -13,7 +13,7 @@ try:
 except ImportError:  # optional extra 'llm': absent in a core-only install
     httpx = None
 
-from pyutilz.llm._thinking import thinking_level
+from pyutilz.llm._thinking import EFFORT_ORDER, nearest_level, thinking_level
 from pyutilz.llm.config import get_llm_settings, resolve_api_key
 from pyutilz.dev.logginglib import ONCE, log_throttle
 from pyutilz.llm.exceptions import LLMProviderError
@@ -22,7 +22,7 @@ from pyutilz.llm.openai_compat import OpenAICompatibleProvider, Pricing
 logger = logging.getLogger(__name__)
 
 # PEAK pricing per 1M tokens (USD): (input_cache_miss, input_cache_hit, output).
-# Source: https://api-docs.deepseek.com/quick_start/pricing (fetched 2026-09-26).
+# Source: https://api-docs.deepseek.com/quick_start/pricing (verified 2026-12-23).
 # Off-peak is half of every figure; see `deepseek_price_multiplier`.
 _PRICING = {
     # DeepSeek-V4.1-Flash, the current Flash model.
@@ -60,16 +60,7 @@ _CONTEXT_WINDOW = {
 }
 
 # ``reasoning_effort`` takes low | high | max, default high (https://api-docs.deepseek.com/guides/thinking_mode and
-# GET /models ``effort.supported_levels``, 2026-10-03). The caller's vocabulary maps onto the nearest documented level;
-# ``medium`` is not documented, so it takes the default rather than an undocumented value.
-_DEEPSEEK_EFFORTS: dict[str, str] = {
-    "minimal": "low",
-    "low": "low",
-    "medium": "high",
-    "high": "high",
-    "xhigh": "max",
-    "max": "max",
-}
+# GET /models ``effort.supported_levels``, 2026-10-03).
 _DEEPSEEK_LEVELS = ("low", "high", "max")
 
 # "Peak hours are 01:00 - 04:00 and 06:00 - 10:00 UTC, Monday through Friday, excluding Chinese public holidays."
@@ -106,6 +97,8 @@ class DeepSeekProvider(OpenAICompatibleProvider):
     _default_max_tokens = _V4_MAX_OUTPUT
     _context_window_map = _CONTEXT_WINDOW
     _default_context_window = _V4_CONTEXT
+    # The API sends signs of life while the model thinks (empty lines, or comments in a stream), so a silence is a broken connection here.
+    _thinking_timeout_s = 0.0
 
     _ROUTE_EXCLUDED: Mapping[str, str] = {
         **OpenAICompatibleProvider._ROUTE_EXCLUDED,
@@ -171,14 +164,15 @@ class DeepSeekProvider(OpenAICompatibleProvider):
         Every model takes the toggle, the legacy ``deepseek-chat`` / ``deepseek-reasoner`` aliases included: live on
         2026-10-03 both are served by deepseek-flash and honour ``thinking.type`` either way, so the refusal this used
         to apply to them ignored a working setting. An effort string used to be collapsed to "enabled", which runs at
-        DeepSeek's default ``high``: ``thinking="low"`` asked for less reasoning and was billed for more.
+        DeepSeek's default ``high``: ``thinking="low"`` asked for less reasoning and was billed for more. A level that
+        DeepSeek lacks becomes the next one above it (``medium`` becomes ``high``).
         """
         enabled, effort = thinking_level(thinking, self.model_name, _DEEPSEEK_LEVELS)
         field: dict[str, Any] = {"thinking": {"type": "enabled" if enabled else "disabled"}}
         if enabled and effort is not None:
-            level = _DEEPSEEK_EFFORTS.get(effort)
+            level = nearest_level(effort, _DEEPSEEK_LEVELS)
             if level is None:
-                logger.warning("Unknown thinking effort %r for DeepSeek; using the model's default. Known: %s", effort, sorted(_DEEPSEEK_EFFORTS))
+                logger.warning("Unknown thinking effort %r for DeepSeek; using the model's default. Known: %s", effort, ", ".join(EFFORT_ORDER[1:]))
             else:
                 field["reasoning_effort"] = level
         return field

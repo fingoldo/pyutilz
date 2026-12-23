@@ -76,6 +76,7 @@ _UP_TO_4_1: dict[str, Any] = {**_UP_TO_4_5, "supports_effort": False, "supports_
 
 # Keys are the dateless API IDs (from 4.6 on the dateless ID IS the pinned snapshot) or, for older models,
 # the alias a dated snapshot extends: ``claude-opus-4-5`` matches ``claude-opus-4-5-20251101``.
+# Verified 2026-12-23 against https://platform.claude.com/docs/en/about-claude/pricing and the other pages named at the top of this module.
 CLAUDE_MODELS: dict[str, ClaudeModelSpec] = {
     "claude-fable-5-2": ClaudeModelSpec(8.0, 40.0, 128_000, _1M, cache_read_multiplier=0.025),
     "claude-mythos-5-2": ClaudeModelSpec(8.0, 40.0, 128_000, _1M, cache_read_multiplier=0.025),

@@ -93,7 +93,7 @@ class OpenRouterProvider(OpenRouterAccountingMixin, OpenRouterEndpointsMixin, Op
     ...     model="anthropic/claude-sonnet-4.6",
     ...     provider_order=("anthropic", "openai"),
     ...     provider_sort="throughput",
-    ...     models_fallback=("openai/gpt-4o", "google/gemini-2.0-flash"),
+    ...     models_fallback=("openai/gpt-6-luna", "google/gemini-3.5-flash-lite"),
     ... )
 
     See the class and module docstrings; the routing/request options are documented in the README's OpenRouter section.
@@ -163,7 +163,7 @@ class OpenRouterProvider(OpenRouterAccountingMixin, OpenRouterEndpointsMixin, Op
     def __init__(
         self,
         api_key: str | None = None,
-        model: str = "openai/gpt-4o-mini",
+        model: str = "openai/gpt-6-luna",
         max_concurrent: int = 10,
         app_name: str | None = None,
         site_url: str | None = None,

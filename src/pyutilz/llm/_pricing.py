@@ -13,9 +13,8 @@ Design (2026-10-03, research in ``audits/implemented/2026-09-26/provider_pricing
   positional ``Pricing(...)`` call and every 2/3/4-field use keeps working). A tier is a prompt-size threshold and four
   multipliers on the short-context rates. Every vendor that has one prices the WHOLE request at the long rates once
   that request's own prompt crosses the threshold: xAI says so in words ("billed at the higher rate for all tokens in
-  the request") and Gemini's Pro rows are documented the same way. OpenAI's page lists a short and a long column per
-  model (">272K input tokens") without saying whether the long rate covers the whole request or only the excess; the
-  whole-request reading is the one implemented, and it is UNVERIFIED for OpenAI.
+  the request"), so does OpenAI ("Long rates apply to all input and output tokens in that request"), and Gemini's Pro
+  rows are documented the same way.
 * **Where the tier is decided.** It depends on ONE request's prompt size, so a session total cannot price it: two
   150K calls and one 300K call have the same 300K total and different bills. Below the threshold pricing is linear in
   the token counts, so pricing the pooled totals at the short rates equals summing per-call costs exactly; the tier is

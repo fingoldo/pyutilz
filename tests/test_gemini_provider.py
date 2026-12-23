@@ -66,7 +66,7 @@ class TestInitAndConfig:
 
     def test_default_model_and_candidate_count(self):
         p = _make_provider()
-        assert p.model_name == "gemini-3.1-flash-lite-preview"
+        assert p.model_name == "gemini-3.5-flash-lite"
         assert p._candidate_count == 1
 
     def test_candidate_count_clamped_to_at_least_one(self):
@@ -82,9 +82,9 @@ class TestContextAndOutputLimits:
         p = _make_provider(model="gemini-2.5-flash")
         assert p.context_window == 1_048_576
 
-    def test_max_output_tokens_gemini_2_0(self):
-        p = _make_provider(model="gemini-2.0-flash")
-        assert p.max_output_tokens == 8192
+    def test_max_output_tokens_of_carbon(self):
+        p = _make_provider(model="gemini-4-carbon")
+        assert p.max_output_tokens == 32768, "what Google gives a request that is not streamed"
 
     def test_max_output_tokens_gemini_3(self):
         p = _make_provider(model="gemini-3-flash-preview")
@@ -329,58 +329,6 @@ def test_missing_api_key_error_names_pass_api_key_fallback():
             GeminiProvider(api_key=None)
 
 
-_PRICING_PIN = {'gemini-2.5-flash': (0.3, 2.5),
- 'gemini-2.5-flash-lite': (0.1, 0.4),
- 'gemini-2.5-pro': (1.25, 10.0),
- 'gemini-3-flash-preview': (0.5, 3.0),
- 'gemini-3.1-flash-lite': (0.25, 1.5),
- 'gemini-3.1-flash-lite-preview': (0.25, 1.5),
- 'gemini-3.1-pro-preview': (2.0, 12.0),
- 'gemini-3.5-flash': (1.5, 9.0),
- 'gemini-3.5-flash-lite': (0.3, 2.5),
- 'gemini-3.6-flash': (0.75, 3.75),
- 'gemini-3.7-flash': (0.75, 3.75),
- 'gemini-3.8-flash': (0.75, 3.75)}
-_CACHE_HIT_PIN = {'gemini-2.5-flash': 0.03,
- 'gemini-2.5-flash-lite': 0.01,
- 'gemini-2.5-pro': 0.125,
- 'gemini-3-flash-preview': 0.05,
- 'gemini-3.1-flash-lite': 0.025,
- 'gemini-3.1-flash-lite-preview': 0.025,
- 'gemini-3.1-pro-preview': 0.2,
- 'gemini-3.5-flash': 0.15,
- 'gemini-3.5-flash-lite': 0.03,
- 'gemini-3.6-flash': 0.075,
- 'gemini-3.7-flash': 0.075,
- 'gemini-3.8-flash': 0.075}
-_TIERS_PIN = {'gemini-2.5-pro': (200000, 2.0, 1.5, 2.0, 2.0, False),
- 'gemini-3.1-pro-preview': (200000, 2.0, 1.5, 2.0, 2.0, False)}
-
-
-class TestGeminiPriceTablesArePinned:
-    """Every Gemini price, cache rate and long-context tier is pinned as a whole table, so a changed row, a misplaced
-    number or an emptied model name fails here, not only where a test names one model (gemini_provider 93-232)."""
-
-    def test_the_pricing_table_and_its_default_are_exact(self):
-        from pyutilz.llm import gemini_provider as gp
-
-        assert gp.GeminiProvider._PRICING == _PRICING_PIN
-        assert tuple(gp.GeminiProvider._DEFAULT_PRICING) == (0.25, 1.5)
-
-    def test_the_cache_hit_table_is_exact(self):
-        from pyutilz.llm import gemini_provider as gp
-
-        assert gp.GeminiProvider._CACHE_HIT_COST == _CACHE_HIT_PIN
-
-    def test_the_long_context_tiers_and_threshold_are_exact(self):
-        from pyutilz.llm import gemini_provider as gp
-
-        tiers = {k: (v.threshold_tokens, v.input_mult, v.output_mult, v.cached_input_mult, v.cache_write_mult, v.inclusive)
-                 for k, v in gp.GeminiProvider._LONG_CONTEXT_TIERS.items()}
-        assert tiers == _TIERS_PIN
-        assert gp.GeminiProvider._LONG_CONTEXT_THRESHOLD == 200_000
-
-
 class TestGeminiRetryPredicateAndSafetyReasons:
     """The zero-quota pattern is a whole word, the retry predicate retries server errors and an ordinary 429 only, and the
     policy-withheld finish reasons are exact (gemini_provider 35-77). Uses the real google-genai error classes."""
@@ -457,7 +405,7 @@ class TestFreshGeminiProviderDefaults:
         from pyutilz.llm import gemini_provider as gp
 
         params = inspect.signature(gp.GeminiProvider.__init__).parameters
-        assert params["model"].default == "gemini-3.1-flash-lite-preview"
+        assert params["model"].default == "gemini-3.5-flash-lite"
         assert params["max_concurrent"].default == 10
 
 
@@ -470,73 +418,75 @@ class _GeminiWarnLog:
 
 
 class TestGeminiLimitsAndUnknownPricing:
-    """The context window and output ceiling come from the model's family prefix, the JSON support flags are on, and an
-    unknown model's price warns once with its exact text (gemini_provider 216-258)."""
+    """The window and the output limit come from the row of the model or of the nearest one, and an unknown model's price warns once with its exact text."""
 
     def _provider(self, model):
         from pyutilz.llm import gemini_provider as gp
 
         return gp.GeminiProvider(api_key="test-key", model=model)  # pragma: allowlist secret
 
-    def test_a_listed_family_has_its_context_window(self):
-        assert self._provider("gemini-2.5-flash").context_window == 1_048_576
-        assert self._provider("gemini-3.1-flash-lite-preview").context_window == 1_048_576
-
-    def test_an_unlisted_model_gets_the_one_million_token_default_window(self):
-        assert self._provider("gemma-unlisted").context_window == 1_048_576
-
-    def test_the_output_ceiling_is_per_family_and_none_for_an_unlisted_one(self):
-        assert self._provider("gemini-3.1-flash-lite-preview").max_output_tokens == 65536
-        assert self._provider("gemini-2.5-flash").max_output_tokens == 65536
-        assert self._provider("gemini-2.0-flash").max_output_tokens == 8192
-        assert self._provider("gemini-1.5-pro").max_output_tokens is None
+    @pytest.mark.parametrize(
+        "model, window, output",
+        [
+            ("gemini-2.5-flash", 1_048_576, 65_536),
+            ("gemini-3.1-flash-lite-preview", 1_048_576, 65_536),
+            ("gemini-4-carbon", 1_048_576, 32_768),
+            # An alias of Google's, and a size that the table knows in an older version.
+            ("gemini-flash-latest", 1_048_576, 65_536),
+            ("gemini-5-flash", 1_048_576, 65_536),
+            # Like none in the table: no limit of the output is known, and a call without max_tokens sends none.
+            ("gemini-4-krypton", 1_048_576, None),
+            ("some-future-model", 1_048_576, None),
+            # Google names a window for Gemma, but no limit of the output.
+            ("gemma-4-31b-it", 262_144, None),
+            ("gemma-unlisted", 262_144, None),
+        ],
+    )
+    def test_the_window_and_the_output_limit(self, model, window, output):
+        provider = self._provider(model)
+        assert (provider.context_window, provider.max_output_tokens) == (window, output)
 
     def test_json_mode_and_json_schema_are_supported(self):
         provider = self._provider("gemini-2.5-flash")
         assert provider.supports_json_mode() is True
         assert provider.supports_json_schema() is True
 
-    def test_an_unknown_model_price_warns_once_with_the_default_rates(self, monkeypatch):
+    @pytest.mark.parametrize("model, nearest, prices", [("gemini-4-krypton", "gemini-4-hydrogen", (1.5, 7.5)), ("gemini-3.1-pro-x", "gemini-3.1-pro-preview", (2.0, 12.0))])
+    def test_an_unknown_model_is_priced_as_the_nearest_one_with_one_warning(self, monkeypatch, model, nearest, prices):
         from pyutilz.llm import gemini_provider as gp
 
         log = _GeminiWarnLog()
         monkeypatch.setattr(gp, "logger", log)
-        gp.GeminiProvider._warned_unknown_models.discard("gemma-price-unknown")
-        provider = self._provider("gemma-price-unknown")
-        provider._get_pricing()
-        provider._get_pricing()
-        assert log.calls == [
-            ("Gemini pricing for %r is unknown; using the default %s per 1M. Cost estimates may be off.", ("gemma-price-unknown", (0.25, 1.5)))
-        ]
+        provider = self._provider(model)
+        assert provider._get_pricing() == provider._get_pricing() == prices
+        assert log.calls == [("Gemini pricing for %r is unknown; pricing it at %s rates. Cost estimates may be off.", (model, nearest))]
 
 
 class TestGeminiLongContextTierAndSurcharge:
-    """Only the Pro rows and their versioned ids have the long-context tier, and a surcharge is tallied only above the
-    prompt threshold, per call (gemini_provider 260-285)."""
+    """Only 3.1 Pro still has dearer rates for long prompts, and a surcharge is tallied only above the threshold, per call."""
 
     def _provider(self, model):
         from pyutilz.llm import gemini_provider as gp
 
         return gp.GeminiProvider(api_key="test-key", model=model)  # pragma: allowlist secret
 
-    def test_a_pro_row_and_its_versioned_id_have_the_tier_and_a_flash_row_does_not(self):
-        assert self._provider("gemini-2.5-pro")._long_context_tier() is not None
-        assert self._provider("gemini-2.5-pro-002")._long_context_tier() is not None
-        assert self._provider("gemini-2.5-flash")._long_context_tier() is None
-        assert self._provider("gemini-2.5-proish")._long_context_tier() is None
+    @pytest.mark.parametrize("model, has_it", [("gemini-3.1-pro-preview", True), ("gemini-3.1-pro-preview-customtools", True), ("gemini-2.5-pro", False), ("gemini-4-neon", False)])
+    def test_which_models_have_the_tier(self, model, has_it):
+        """The name gemini-2.5-pro had such rates of its own until it was routed to 3.8 Flash, which has none."""
+        assert (self._provider(model)._current_pricing().long_context is not None) is has_it
 
     def test_the_current_pricing_carries_the_cache_rate_and_the_tier_of_its_row(self):
-        priced = self._provider("gemini-2.5-pro")._current_pricing()
-        assert priced.cache_hit == pytest.approx(0.125)
-        assert priced.long_context is not None
+        priced = self._provider("gemini-3.1-pro-preview")._current_pricing()
+        assert priced.cache_hit == pytest.approx(0.2)
+        assert priced.long_context is not None and priced.long_context.threshold_tokens == 200_000
 
     def test_no_surcharge_is_tallied_below_the_threshold(self):
-        provider = self._provider("gemini-2.5-pro")
+        provider = self._provider("gemini-3.1-pro-preview")
         provider._add_long_context_surcharge(100, 0, 10)
         assert provider._long_context_calls == 0
 
     def test_a_surcharge_is_tallied_per_call_above_the_threshold_on_pro(self):
-        provider = self._provider("gemini-2.5-pro")
+        provider = self._provider("gemini-3.1-pro-preview")
         provider._add_long_context_surcharge(250_000, 0, 1000)
         provider._add_long_context_surcharge(250_000, 0, 1000)
         assert provider._long_context_calls == 2
@@ -567,36 +517,36 @@ class TestGeminiClientTimeoutAndCandidateCount:
 
 
 class TestGeminiSurchargeArithmetic:
-    """The Pro long-context surcharge is the extra input on the uncached tokens and on the cached reads, plus the extra output, at
-    the tier multipliers; estimate_cost charges the tiered rates above the threshold (gemini_provider 276-292)."""
+    """The surcharge of 3.1 Pro is the extra input on the uncached tokens and on the cached reads, plus the extra output, at
+    the tier multipliers; estimate_cost charges the tiered rates above the threshold."""
 
     def _pro(self):
         from pyutilz.llm import gemini_provider as gp
 
-        return gp.GeminiProvider(api_key="test-key", model="gemini-2.5-pro")  # pragma: allowlist secret
+        return gp.GeminiProvider(api_key="test-key", model="gemini-3.1-pro-preview")  # pragma: allowlist secret
 
     def test_an_uncached_long_prompt_is_surcharged_on_its_input_and_output(self):
         provider = self._pro()
         provider._add_long_context_surcharge(250_000, 0, 1000)
-        # extra input 250000 * 1.25 * (2.0 - 1) / 1e6 = 0.3125; extra output 1000 * 10.0 * (1.5 - 1) / 1e6 = 0.005
-        assert provider._long_context_surcharge_usd == pytest.approx(0.3175, abs=1e-12)
+        # extra input 250000 * 2.0 * (2.0 - 1) / 1e6 = 0.5; extra output 1000 * 12.0 * (1.5 - 1) / 1e6 = 0.006
+        assert provider._long_context_surcharge_usd == pytest.approx(0.506, abs=1e-12)
 
     def test_cached_reads_are_surcharged_at_the_cache_rate_and_only_the_misses_at_input(self):
         provider = self._pro()
         provider._add_long_context_surcharge(250_000, 100_000, 1000)
-        # miss 150000 * 1.25 * 1 / 1e6 = 0.1875; read 100000 * 0.125 * 1 / 1e6 = 0.0125; output 0.005
-        assert provider._long_context_surcharge_usd == pytest.approx(0.205, abs=1e-12)
+        # miss 150000 * 2.0 * 1 / 1e6 = 0.3; read 100000 * 0.2 * 1 / 1e6 = 0.02; output 0.006
+        assert provider._long_context_surcharge_usd == pytest.approx(0.326, abs=1e-12)
 
     def test_the_surcharge_accumulates_across_calls(self):
         provider = self._pro()
         provider._add_long_context_surcharge(250_000, 0, 1000)
         provider._add_long_context_surcharge(250_000, 0, 1000)
-        assert provider._long_context_surcharge_usd == pytest.approx(0.635, abs=1e-12)
+        assert provider._long_context_surcharge_usd == pytest.approx(1.012, abs=1e-12)
         assert provider._long_context_calls == 2
 
     def test_an_estimate_above_the_threshold_uses_the_tiered_rates(self):
-        # input 250000 * 1.25 * 2.0 / 1e6 = 0.625; output 1000 * 10.0 * 1.5 / 1e6 = 0.015
-        assert self._pro().estimate_cost(250_000, 1000) == pytest.approx(0.64, abs=1e-12)
+        # input 250000 * 2.0 * 2.0 / 1e6 = 1.0; output 1000 * 12.0 * 1.5 / 1e6 = 0.018
+        assert self._pro().estimate_cost(250_000, 1000) == pytest.approx(1.018, abs=1e-12)
 
 
 def test_without_google_genai_the_module_marks_it_unavailable_and_still_imports():

@@ -485,32 +485,24 @@ class TestF19VendorPrefixDegeneracy:
         # `_resolve_pricing` returns the shared `Pricing` record, so the fallback is read by field
         # name rather than by tuple position -- the two-vs-three-position divergence between sibling
         # providers is what the record replaced.
-        assert (rates.input, rates.output) == (0.20, 0.50)
+        assert (rates.input, rates.output) == (2.00, 6.00)
         assert any("grok-5" in record.getMessage() for record in caplog.records)
 
 
 class TestF20OpenAIDatedSnapshotPricing:
-    def test_dated_snapshot_is_priced_from_its_own_family(self):
+    @pytest.mark.parametrize("model, prices", [("gpt-5-pro", (15.0, 120.0)), ("gpt-5.5-pro", (30.0, 180.0)), ("gpt-5-mini", (0.25, 2.0))])
+    def test_dated_snapshot_is_priced_from_its_own_family(self, model, prices):
         openai_provider = pytest.importorskip("pyutilz.llm.openai_provider")
         provider = openai_provider.OpenAIProvider.__new__(openai_provider.OpenAIProvider)
-        pricing = openai_provider._PRICING
-        family = next((k for k in pricing if k.startswith("gpt-5-pro")), None)
-        if family is None:
-            pytest.skip("no gpt-5-pro row in the pricing table")
-        expected = pricing[family]
-        resolved = provider._resolve_pricing(family + "-2026-01-15")
-        assert (resolved.input, resolved.output) == expected
-        assert expected != pricing["gpt-5-mini"], "test model must differ from the fallback"
+        resolved = provider._resolve_pricing(f"{model}-2026-01-15")
+        assert (resolved.input, resolved.output) == prices
 
     def test_pricing_and_limits_agree_about_the_same_dated_id(self):
         openai_provider = pytest.importorskip("pyutilz.llm.openai_provider")
         provider = openai_provider.OpenAIProvider.__new__(openai_provider.OpenAIProvider)
-        pricing = openai_provider._PRICING
-        family = next((k for k in pricing if k.startswith("gpt-5-pro")), None)
-        if family is None:
-            pytest.skip("no gpt-5-pro row in the pricing table")
-        dated = family + "-2026-01-15"
-        assert provider._input_cost_per_1m(dated) == longest_prefix_lookup(dated, pricing, None)[0]
+        provider.model_name = "gpt-4o-mini-2024-07-18"
+        assert provider._input_cost_per_1m(provider.model_name) == 0.15
+        assert (provider.max_output_tokens, provider.context_window) == (16_384, 128_000)
 
 
 # ── F32: rate-limit / organization id are per-call ────────────────────────
@@ -556,20 +548,14 @@ class TestF33GeminiCacheRatePrefix:
     def test_versioned_id_keeps_the_cache_discount(self):
         gemini_provider = pytest.importorskip("pyutilz.llm.gemini_provider")
         provider = gemini_provider.GeminiProvider.__new__(gemini_provider.GeminiProvider)
-        cache_table = provider._CACHE_HIT_COST
-        family = next((k for k in cache_table if k.startswith("gemini-")), None)
-        if family is None:
-            pytest.skip("no gemini rows in the cache-hit table")
-        provider.model_name = family + "-002"
+        provider.model_name = "gemini-3.5-flash-lite-002"
         provider.total_cached_content_tokens = 1_000_000
         provider.total_prompt_tokens = 1_000_000
         provider.total_completion_tokens = 0
         provider.total_reasoning_tokens = 0
         provider._call_count = 1
-        cost = provider.get_session_cost()
-        in_rate = provider._get_pricing()[0]
-        assert cost["input_cost_usd"] == pytest.approx(cache_table[family])
-        assert cost["input_cost_usd"] < in_rate, "the cache discount silently vanished"
+        assert provider._get_pricing()[0] == 0.30
+        assert provider.get_session_cost()["input_cost_usd"] == pytest.approx(0.03), "the cache discount silently vanished"
 
 
 class TestF34GeminiTruncationPartialText:

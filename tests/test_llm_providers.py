@@ -169,15 +169,15 @@ class TestMaxOutputTokens:
         from pyutilz.llm.xai_provider import XAIProvider
         p = XAIProvider.__new__(XAIProvider)
         p.model_name = "grok-4-1-fast-reasoning"
-        assert p.max_output_tokens == 30000
+        assert p.max_output_tokens is None, "xAI limits the output of no model"
 
     def test_gemini_max_tokens(self):
         from pyutilz.llm.gemini_provider import GeminiProvider
         p = GeminiProvider.__new__(GeminiProvider)
         p.model_name = "gemini-3.1-flash-lite-preview"
         assert p.max_output_tokens == 65536
-        p.model_name = "gemini-2.0-flash"
-        assert p.max_output_tokens == 8192
+        p.model_name = "gemini-4-carbon"
+        assert p.max_output_tokens == 32768
 
     def test_gemini_max_tokens_dashed_gemini3(self):
         # Regression: "gemini-3-flash-preview" (dashed, no dot after "3")
@@ -362,25 +362,26 @@ class TestOpenAIProvider:
         resolution as ``max_output_tokens``/``context_window``, so an unrecognised ``gpt-5-*`` id is priced
         from the gpt-5 family it names rather than from the unrelated gpt-5-mini row - which understated a
         ``gpt-5-pro-<date>`` snapshot's spend ~60x. The one-time warning still fires for the miss."""
-        from pyutilz.llm.openai_provider import _CACHE_HIT_COST, _PRICING, OpenAIProvider
+        from pyutilz.llm._openai_models import OPENAI_MODELS
+        from pyutilz.llm.openai_provider import OpenAIProvider
 
         p = OpenAIProvider.__new__(OpenAIProvider)
         with caplog.at_level("WARNING"):
             inp = p._input_cost_per_1m("gpt-5-typo-does-not-exist")
             out = p._output_cost_per_1m("gpt-5-typo-does-not-exist")
             cache = p._cache_hit_cost_per_1m("gpt-5-typo-does-not-exist")
-        assert (inp, out) == _PRICING["gpt-5"]
-        assert cache == _CACHE_HIT_COST["gpt-5"]
+        family = OPENAI_MODELS["gpt-5"]
+        assert (inp, out, cache) == (family.input_per_1m, family.output_per_1m, family.cached_per_1m) == (1.25, 10.0, 0.125)
         assert any("unknown" in rec.message.lower() for rec in caplog.records)
 
-    def test_pricing_for_a_model_outside_every_family_falls_back_to_gpt5_mini(self, caplog):
-        from pyutilz.llm.openai_provider import _PRICING, OpenAIProvider
+    def test_pricing_for_a_model_outside_every_family_falls_back_to_a_current_one(self, caplog):
+        from pyutilz.llm.openai_provider import OpenAIProvider
 
         p = OpenAIProvider.__new__(OpenAIProvider)
         with caplog.at_level("WARNING"):
             inp = p._input_cost_per_1m("totally-unrelated-model")
             out = p._output_cost_per_1m("totally-unrelated-model")
-        assert (inp, out) == _PRICING["gpt-5-mini"]
+        assert (inp, out) == (1.0, 5.0), "GPT-6.1 Terra, the middle of the current generation"
         assert any("unknown" in rec.message.lower() for rec in caplog.records)
 
 
@@ -398,8 +399,7 @@ class TestGeminiProvider:
         p = GeminiProvider.__new__(GeminiProvider)
         p.model_name = "gemini-unknown"
         inp, out = p._get_pricing()
-        assert inp == 0.25
-        assert out == 1.50
+        assert (inp, out) == (1.50, 7.50), "Gemini 4 Hydrogen, the middle of the current generation"
 
     def test_missing_api_key_raises(self):
         from unittest.mock import patch, MagicMock

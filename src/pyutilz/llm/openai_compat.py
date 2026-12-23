@@ -23,7 +23,7 @@ from pyutilz.llm._openai_compat_stream import StreamingMixin
 from pyutilz.llm.exceptions import LLMProviderError, LLMRefusalError, LLMTruncationError
 from pyutilz.llm._retry import lazy_retry
 from pyutilz.llm._thinking import ThinkingControlMixin
-from pyutilz.llm._timeouts import DerivedTimeoutMixin
+from pyutilz.llm._timeouts import CONNECT_TIMEOUT_S, DerivedTimeoutMixin
 from pyutilz.llm._tls import tls_context
 from pyutilz.llm import _reasoning
 from pyutilz.llm.base import LLMProvider, PerCallAttr, PerLoopHTTPClient
@@ -151,7 +151,7 @@ class OpenAICompatibleProvider(RequestBodyMixin, _reasoning.ReasoningCaptureMixi
 
     def _new_client(self) -> httpx.AsyncClient:
         """An HTTP client for this provider; each event loop gets one (see ``PerLoopHTTPClient``)."""
-        timeout = httpx.Timeout(self._get_timeout(self.model_name), connect=10.0)
+        timeout = httpx.Timeout(self._get_timeout(self.model_name), connect=CONNECT_TIMEOUT_S)
         # Without limits, because httpx stops at 100 connections by itself, whatever ``max_concurrent`` admits.
         return httpx.AsyncClient(base_url=self._base_url, headers=self._client_headers(), timeout=timeout, verify=tls_context(), limits=httpx.Limits())
 
@@ -546,7 +546,7 @@ class OpenAICompatibleProvider(RequestBodyMixin, _reasoning.ReasoningCaptureMixi
         ``repairing`` marks the single re-issue `_body_after_rejected_request` is allowed, so a repaired body
         that is itself refused raises instead of looping.
         """
-        resp = await self._client.post("/chat/completions", json=body, timeout=self._timeout_for(body))
+        resp = await self._client.post("/chat/completions", json=body, timeout=self._request_timeout(body))
 
         # Snapshot rate-limit headers before any status check, so a
         # 429/5xx error response's headers are captured too — that's

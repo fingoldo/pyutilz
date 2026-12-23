@@ -56,7 +56,7 @@ def test_a_failing_endpoint_warm_up_is_swallowed_and_logged_at_debug(monkeypatch
 
     monkeypatch.setattr(_endpoint_prices, "warm_endpoint_cache", boom)
     caplog.set_level("DEBUG")
-    asyncio.run(OpenRouterProvider(api_key="k")._warm_endpoint_cache_async())
+    asyncio.run(OpenRouterProvider(api_key="k", model="openai/gpt-4o-mini")._warm_endpoint_cache_async())
     assert "endpoint cache warm-up skipped for openai/gpt-4o-mini: cache down" in caplog.text
 
 
@@ -73,7 +73,7 @@ def unknown_ceiling(monkeypatch):
 def test_a_cold_catalogue_gives_no_ceiling_and_says_the_warm_up_has_not_run(unknown_ceiling, monkeypatch, caplog):
     monkeypatch.setattr(unknown_ceiling, "_catalogue_is_loaded", lambda: False)
     caplog.set_level("WARNING")
-    assert OpenRouterProvider(api_key="k").max_output_tokens is None
+    assert OpenRouterProvider(api_key="k", model="openai/gpt-4o-mini").max_output_tokens is None
     assert caplog.records[-1].getMessage() == (
         "OpenRouter catalogue has not been read yet (asked from an event loop before the warm-up ran), "
         "so no output ceiling is known for 'openai/gpt-4o-mini': max_tokens is omitted and the provider decides."

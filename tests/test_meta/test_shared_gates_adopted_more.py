@@ -14,6 +14,7 @@ from py_ci_shared.caller_frame_mutation import assert_caller_frame_mutation
 from py_ci_shared.cli_flag_spelling import assert_cli_flag_spelling
 from py_ci_shared.definition_after_entry_guard import assert_definition_after_entry_guard
 from py_ci_shared.duplicate_test_body import assert_no_duplicate_test_bodies
+from py_ci_shared.external_fact_tables import assert_external_fact_tables_current
 from py_ci_shared.group_blind_split import assert_group_blind_split
 from py_ci_shared.loop_invariant_cast import assert_loop_invariant_cast
 from py_ci_shared.ml_api_contracts import assert_ml_api_contracts
@@ -31,6 +32,17 @@ from py_ci_shared.verified_then_reopened import assert_verified_then_reopened
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SRC = REPO_ROOT / "src" / "pyutilz"
 TESTS = REPO_ROOT / "tests"
+
+# Tables of what the vendors of the models charge and serve, and for how many days a check of them against the pages counts. OpenAI and Google shut
+# models down with a few months' notice: within a quarter two default models of this package were gone and the prices of three vendors outdated.
+VENDOR_TABLES = {
+    "src/pyutilz/llm/_claude_models.py:CLAUDE_MODELS": 45,
+    "src/pyutilz/llm/_gemini_models.py:GEMINI_MODELS": 45,
+    "src/pyutilz/llm/_openai_models.py:OPENAI_MODELS": 45,
+    "src/pyutilz/llm/_xai_models.py:XAI_MODELS": 45,
+    "src/pyutilz/llm/deepseek_provider.py:_PRICING": 45,
+    "src/pyutilz/llm/xai_provider.py:_TOOL_PRICES_USD": 45,
+}
 
 
 def test_no_duplicate_test_bodies():
@@ -111,6 +123,11 @@ def test_missing_seed_does_not_become_an_entropy_generator():
 def test_loop_invariant_casts_and_heavy_calls_are_hoisted():
     """A cast or heavy numpy call whose arguments never change across the loop belongs before it."""
     assert_loop_invariant_cast(SRC, min_files=150, heavy=True)
+
+
+def test_the_prices_of_the_vendors_were_checked_lately():
+    """A price table is right on the day of its check only: each names the pages it was read from and that day, and gets old after 45 days."""
+    assert_external_fact_tables_current(REPO_ROOT, VENDOR_TABLES, min_tables=len(VENDOR_TABLES))
 
 
 def test_dataframe_parameters_are_not_mutated_in_place():

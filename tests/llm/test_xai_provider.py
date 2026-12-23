@@ -10,9 +10,10 @@ from pyutilz.llm.xai_provider import XAIProvider
 
 
 class TestXAIConfig:
+    # xAI: "Override default timeout with longer timeout for reasoning models", with an hour in every example.
     def test_timeout_reasoning(self):
         p = XAIProvider.__new__(XAIProvider)
-        assert p._get_timeout("grok-4-1-fast-reasoning") == 1200.0
+        assert p._get_timeout("grok-4-1-fast-reasoning") == 3600.0
 
     def test_timeout_non_reasoning(self):
         # Regression: "non-reasoning" must NOT match "reasoning" substring.
@@ -23,8 +24,8 @@ class TestXAIConfig:
     def test_timeout_grok4(self):
         # Premium reasoning model — long timeout
         p = XAIProvider.__new__(XAIProvider)
-        assert p._get_timeout("grok-4") == 1200.0
-        assert p._get_timeout("grok-4-0709") == 1200.0
+        for model in ("grok-4", "grok-4-0709", "grok-4.7", "grok-4.7-latest", "grok-4.20-0309-reasoning", "grok-5"):
+            assert p._get_timeout(model) == 3600.0, model
 
     def test_timeout_code_model(self):
         p = XAIProvider.__new__(XAIProvider)
@@ -38,23 +39,13 @@ class TestXAIConfig:
         p = XAIProvider.__new__(XAIProvider)
         assert p._compute_billed_output(100, 50) == 150
 
-    def test_pricing_fast(self):
+    # The names that xAI has retired and answers with grok-4.3 "at grok-4.3 pricing".
+    @pytest.mark.parametrize(
+        "model", ["grok-4-1-fast-reasoning", "grok-4-1-fast-non-reasoning", "grok-4-fast-reasoning", "grok-4-0709", "grok-4", "grok-3", "grok-4.3-latest"]
+    )
+    def test_a_retired_name_costs_what_the_model_costs_that_answers_it(self, model):
         p = XAIProvider.__new__(XAIProvider)
-        p.model_name = "grok-4-1-fast-reasoning"
-        assert p._input_cost_per_1m("grok-4-1-fast-reasoning") == 0.20
-        assert p._output_cost_per_1m("grok-4-1-fast-reasoning") == 0.50
-
-    def test_pricing_grok4(self):
-        p = XAIProvider.__new__(XAIProvider)
-        p.model_name = "grok-4-0709"
-        assert p._input_cost_per_1m("grok-4-0709") == 3.00
-        assert p._output_cost_per_1m("grok-4-0709") == 15.00
-
-    def test_pricing_grok4_alias(self):
-        # grok-4 should be aliased to same pricing as grok-4-0709
-        p = XAIProvider.__new__(XAIProvider)
-        assert p._input_cost_per_1m("grok-4") == 3.00
-        assert p._output_cost_per_1m("grok-4") == 15.00
+        assert (p._input_cost_per_1m(model), p._output_cost_per_1m(model), p._cache_hit_cost_per_1m(model)) == (1.25, 2.50, 0.20)
 
     def test_pricing_grok420_beta(self):
         # Regression: prior code had $2000/$6000 (1000x error). These ids are now aliases of the grok-4.20-0309
@@ -72,33 +63,36 @@ class TestXAIConfig:
 
     def test_cache_hit_cost(self):
         p = XAIProvider.__new__(XAIProvider)
-        assert p._cache_hit_cost_per_1m("grok-4-1-fast-reasoning") == 0.05
-        assert p._cache_hit_cost_per_1m("grok-4-0709") == 0.75
-        assert p._cache_hit_cost_per_1m("grok-4") == 0.75
+        assert p._cache_hit_cost_per_1m("grok-4.7") == 0.50
+        assert p._cache_hit_cost_per_1m("grok-4.5") == 0.30
         assert p._cache_hit_cost_per_1m("grok-3-mini") == 0.07
         # grok-code-fast-1 is served and billed as grok-build-0.1 (live, 2026-10-03).
         assert p._cache_hit_cost_per_1m("grok-code-fast-1") == 0.20
 
-    def test_context_window_grok4(self):
+    @pytest.mark.parametrize(
+        "model, window",
+        [
+            ("grok-4.7", 500_000),
+            ("grok-4.7-latest", 500_000),
+            ("grok-4.3", 1_000_000),
+            ("grok-4-1-fast-reasoning", 1_000_000),
+            ("grok-4-0709", 1_000_000),
+            ("grok-code-fast-1", 256_000),
+            ("grok-5", 500_000),
+        ],
+    )
+    def test_context_window(self, model, window):
+        """An alias such as grok-4.7-latest and every unknown Grok had 2,000,000 tokens, so that a prompt too long was noticed by the API only."""
         p = XAIProvider.__new__(XAIProvider)
-        p.model_name = "grok-4-0709"
-        assert p.context_window == 256_000
+        p.model_name = model
+        assert p.context_window == window
 
-    def test_context_window_default_2m(self):
-        # Fast/cheap models (grok-4-fast etc.) get the 2M default
+    @pytest.mark.parametrize("model", ["grok-4.7", "grok-4-1-fast-reasoning", "future-model"])
+    def test_no_model_has_an_output_limit(self, model):
+        """xAI: "Defaults to 128,000 when unset; set a larger value to allow longer generations." 30,000 stood here."""
         p = XAIProvider.__new__(XAIProvider)
-        p.model_name = "grok-4-1-fast-reasoning"
-        assert p.context_window == 2_000_000
-
-    def test_max_tokens(self):
-        p = XAIProvider.__new__(XAIProvider)
-        p.model_name = "grok-4-1-fast-reasoning"
-        assert p.max_output_tokens == 30000
-
-    def test_max_tokens_unknown_model(self):
-        p = XAIProvider.__new__(XAIProvider)
-        p.model_name = "future-model"
-        assert p.max_output_tokens is None, "an unlisted model has no known ceiling: max_tokens is omitted"
+        p.model_name = model
+        assert p.max_output_tokens is None
 
     def test_provider_name(self):
         assert XAIProvider._provider_name == "xAI"
