@@ -66,6 +66,9 @@ def validate_sql_qualified_identifier(identifier: str) -> str:
 def construct_templates_and_values(mode: str, fields: Any, replace_values: Any, source: Any, jsonize: bool) -> Tuple[List[Any], List[str]]:
     """
     Helper sub to assist filling correct templates in db_command sub, based on mode passed.
+
+    A field that neither ``replace_values`` nor ``source`` knows is refused: as a NULL it would wipe the column, or
+    turn the WHERE condition into one that matches nothing. An explicit None is a value like any other.
     """
     values, templates = [], []
     for key in fields:
@@ -73,8 +76,10 @@ def construct_templates_and_values(mode: str, fields: Any, replace_values: Any, 
         validate_sql_identifier(key)
         if key in replace_values:
             value = replace_values[key]
+        elif key in source:
+            value = source[key]
         else:
-            value = source.get(key, None)
+            raise SQLValidationError(f"Field {key!r} is neither in source nor in replace_values; to write a NULL, pass it with the value None.")
 
         if jsonize:
             if type(value) in (dict, list):
@@ -165,11 +170,15 @@ def MakeSetExcludedClause(sFields: str, bAddUpdatedAtTimestamp: Optional[str] = 
     return make_set_excluded_clause(fields=sFields, add_updated_at_timestamp=bAddUpdatedAtTimestamp)
 
 
+# The word itself, as in "now()": a name such as "knowledge_at" contains the same letters.
+_NOW_RE = re.compile(r"\bnow\b", re.IGNORECASE)
+
+
 def update_if_now(added_at: str, clause: str) -> str:
     """
     builds an onconflict_clause. Updates existing data only if now is specified in added_at.
     """
-    if "now" in added_at.lower():
+    if _NOW_RE.search(added_at):
         # `clause` is an accepted raw SQL fragment by design (a full SET clause built by the caller), not an identifier
         onconflict_clause = f"""
             do update set

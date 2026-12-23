@@ -67,3 +67,45 @@ class TestInsert:
         rows = [{"id": 1, "name": "ok"}, {"id": 2, "name": None}]
         assert insert_sqllite_data("strict", rows, ["id", "name"], conn.cursor(), conn, verbose=0) == 0
         assert conn.execute("SELECT COUNT(*) FROM strict").fetchone() == (0,)
+
+
+class TestATransactionOfTheCaller:
+    @pytest.fixture
+    def family(self, conn):
+        """A parent row that the caller has inserted but not committed, and a table for the children."""
+        conn.execute("CREATE TABLE parents (id INTEGER)")
+        conn.execute("CREATE TABLE children (id INTEGER PRIMARY KEY, name TEXT NOT NULL)")
+        conn.commit()
+        conn.execute("INSERT INTO parents VALUES (1)")
+        return conn
+
+    def test_a_failing_batch_leaves_it_as_it_was(self, family):
+        """The batch rolled the whole connection back, and the parent row was gone after the caller's commit."""
+        children = [{"id": 1, "name": "ok"}, {"id": 2, "name": None}]
+        assert insert_sqllite_data("children", children, ["id", "name"], family.cursor(), family, verbose=0) == 0
+        assert family.in_transaction is True
+        family.commit()
+        assert family.execute("SELECT * FROM parents").fetchall() == [(1,)]
+        assert family.execute("SELECT * FROM children").fetchall() == []
+
+    def test_a_successful_batch_commits_it(self, family):
+        assert insert_sqllite_data("children", [{"id": 1, "name": "ok"}], ["id", "name"], family.cursor(), family, verbose=0) == 1
+        assert family.in_transaction is False
+        assert family.execute("SELECT * FROM parents").fetchall() == [(1,)]
+
+    def test_an_error_that_ends_the_transaction_itself_is_survived(self, family):
+        family.execute("CREATE TABLE unforgiving (id INTEGER UNIQUE ON CONFLICT ROLLBACK)")
+        family.commit()
+        family.execute("INSERT INTO parents VALUES (2)")
+        assert insert_sqllite_data("unforgiving", [{"id": 1}, {"id": 1}], ["id"], family.cursor(), family, verbose=0) == 0
+        assert family.in_transaction is False
+        assert family.execute("SELECT * FROM unforgiving").fetchall() == []
+
+    def test_a_connection_without_implicit_transactions_is_left_without_one(self):
+        connection = sqlite3.connect(":memory:", isolation_level=None)
+        connection.execute("CREATE TABLE items (id INTEGER PRIMARY KEY)")
+        assert insert_sqllite_data("items", [{"id": 1}], ["id"], connection.cursor(), connection, verbose=0) == 1
+        assert insert_sqllite_data("items", [{"id": 2}, {"id": 1}], ["id"], connection.cursor(), connection, verbose=0) == 0
+        assert connection.in_transaction is False
+        assert connection.execute("SELECT id FROM items").fetchall() == [(1,)]
+        connection.close()

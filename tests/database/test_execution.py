@@ -174,6 +174,19 @@ class TestWhatTheServerRefuses:
         assert postgres.count("update") == 2
 
 
+class TestATableThatExistsAlready:
+    def test_creating_it_again_is_not_an_error(self, db, postgres):
+        postgres.react("create table", error("42P07"))
+        assert db.safe_execute("create table t(a int)") == []
+
+    def test_inside_a_transaction_it_is(self, db, postgres):
+        """The server has given the transaction up. Its COMMIT rolls back without an error, so all rows were lost in silence."""
+        db.safe_execute("begin")
+        postgres.react("create table", error("42P07"))
+        with pytest.raises(psycopg2.errors.DuplicateTable):
+            db.safe_execute("create table t(a int)")
+
+
 class TestCursors:
     def test_a_returned_cursor_keeps_its_rows(self, db):
         """It used to be the shared cursor of the thread, so the next statement replaced the rows under the caller."""

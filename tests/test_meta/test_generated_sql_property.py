@@ -146,6 +146,10 @@ def assert_sql_invariants(sql: str, context: str, *, expect_conflict_target: boo
             schema = insert.this
             if isinstance(schema, exp.Schema):
                 assert schema.expressions, f"{context}: INSERT with an empty column list -- invalid SQL\nSQL: {sql}"
+        read_names = {table.name for table in tree.find_all(exp.Table)}
+        for cte in tree.find_all(exp.CTE):
+            writes_silently = isinstance(cte.this, (exp.Insert, exp.Update, exp.Delete)) and not cte.this.args.get("returning")
+            assert not (writes_silently and cte.alias in read_names), f"{context}: {cte.alias} is read from but has no RETURNING -- PostgreSQL refuses it\nSQL: {sql}"
         empty_projections = [s for s in tree.find_all(exp.Select) if not s.expressions]
         assert not empty_projections, f"{context}: SELECT with an empty projection -- invalid SQL\nSQL: {sql}"
 
@@ -181,8 +185,9 @@ def upsert_param_grid() -> Iterator[dict]:
         "on_conflict_update_fields": (None, ["payload"]),
         "custom_onconflict": (None, "on conflict (id) do nothing "),
         "history_table_name": (None, HISTORY_TABLE),
-        "history_fields": (None, ["payload"]),
+        "history_fields": (None, ["payload"], ["id", "payload"]),
         "hash_fields": ("", ["hash_col"]),
+        "returning_fields": (None, ["id"]),
     }
     names = list(dimensions)
     for combination in itertools.product(*dimensions.values()):

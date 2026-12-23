@@ -46,6 +46,39 @@ class TestPoll:
         assert "for update skip locked" in text
         assert "taken_by" in text and "started_at" in text
 
+    def test_the_claim_is_the_first_ping(self, executed):
+        """Without it the job looked abandoned until its first heartbeat, so the next poll gave it to a second node."""
+        regjobs.regjobs_poll("nightly", "node-7")
+        text = repr(executed[0][0])
+        assert "set taken_by=%(taken_by)s,started_at=now() at time zone 'utc',last_ping_at=now() at time zone 'utc'" in text
+
+    def test_the_timeout_counts_from_the_start_when_the_last_ping_is_older(self, executed):
+        """It is the ping of the run before, or there is none."""
+        regjobs.regjobs_poll("nightly", "node-7")
+        assert "greatest(last_ping_at,started_at)<(now() at time zone 'utc'-ping_timeout_minutes * interval '1 minute')" in repr(executed[0][0])
+
+
+class TestOwnership:
+    @pytest.mark.parametrize("report", [regjobs.regjobs_progress, regjobs.regjobs_finalize])
+    def test_a_node_can_report_only_for_a_job_it_still_owns(self, executed, report):
+        """A node that lost its claim could finish the run of the node that has taken over."""
+        report("nightly", {}, taken_by="node-7")
+        query, params = executed[0]
+        assert " and taken_by=%(taken_by)s" in repr(query)
+        assert params["taken_by"] == "node-7"
+
+    @pytest.mark.parametrize("report", [regjobs.regjobs_progress, regjobs.regjobs_finalize])
+    def test_without_a_name_the_owner_is_not_compared(self, executed, report):
+        report("nightly", {})
+        query, params = executed[0]
+        assert "taken_by" not in repr(query)
+        assert set(params) == {"job_name", "result"}
+
+    @pytest.mark.parametrize("report", [regjobs.regjobs_progress, regjobs.regjobs_finalize])
+    def test_the_caller_learns_whether_the_job_was_updated(self, executed, report):
+        report("nightly", {})
+        assert "returning name" in repr(executed[0][0])
+
 
 class TestProgress:
     def test_a_heartbeat_stamps_the_ping_and_stores_the_interim_result(self, executed):

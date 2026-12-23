@@ -161,7 +161,7 @@ def _open_cursor(call: Call) -> Any:
 
 
 def _run_statement(call: Call, data: Any) -> Any:
-    """Send the statement, again where that is safe, and return its cursor; None when it creates something that exists already."""
+    """Send the statement, again where that is safe, and return its cursor; None when it creates a table that exists already."""
     attempts = _DEFAULT_ATTEMPTS if call.max_retries is None else call.max_retries
     attempt = 0
     while True:
@@ -181,6 +181,9 @@ def _run_statement(call: Call, data: Any) -> Any:
         except DuplicateTable as e:
             logger.warning("DuplicateTable (statement=%s): %s", call.preview, e)
             _close_local_named_cursor(call.cursor_name, local_cur)
+            if inside_transaction:
+                # The error has ended the transaction. Its COMMIT would roll everything back without an error, so the caller has to know.
+                raise
             return None
         except Exception as e:
             if not is_cursor_collision(e, call):
@@ -263,7 +266,8 @@ def basic_db_execute(
     ``max_retries`` bounds the attempts, those to reconnect included. None means 5 attempts for the statement, while
     reconnecting goes on for as long as ``connect_to_db`` was told to: by default until the database is back.
 
-    A statement with no result set yields an empty list. ``execute_values`` sends the rows in pages of ``page_size``, each
+    A statement with no result set yields an empty list, and so does one that creates a table that exists already; inside a
+    transaction the latter raises, because the server has ended the transaction. ``execute_values`` sends the rows in pages of ``page_size``, each
     of them a statement of its own that is committed on its own: after an error the earlier pages stay applied. The rows
     returned are those of all pages. A cursor handed back with ``return_cursor`` belongs to the caller, and after several
     pages it holds the rows of the last one. Server-side cursors this function does not hand back to the caller are closed

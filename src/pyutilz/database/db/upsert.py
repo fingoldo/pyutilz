@@ -9,10 +9,15 @@ module-level connection globals. Re-exported by the db.__init__ facade.
 # module-level connection globals. Re-exported by the db.__init__ facade.
 # ----------------------------------------------------------------------------------------------------------------------------
 
+import re
+
 from pyutilz.database.db.sql_helpers import validate_sql_identifier
 from typing import Iterable, Optional, TypeVar as _TypeVar
 
 _T = _TypeVar("_T")
+
+# A RETURNING clause that a custom ON CONFLICT clause brings along; there can be only one.
+_RETURNING_RE = re.compile(r"\breturning\b", re.IGNORECASE)
 
 
 def _fresh_data_returning_fields(history_fields, hash_fields, fields_names, history_table_name, conflict_fields) -> list:
@@ -98,6 +103,33 @@ def _validate_identifiers(
             validate_sql_identifier(hash_field)
 
 
+def _refuse_what_would_be_ignored(
+    history_table_name: Optional[str],
+    history_fields: list,
+    hash_fields: list,
+    timestamp_update_fields: list,
+    conflict_fields: list,
+    conflict_updates: list,
+    custom_onconflict: Optional[str],
+) -> None:
+    """Raise ValueError for a combination in which a part of the request has no place in the statement.
+
+    Each of them used to be left out in silence: the statement ran, and what the caller had asked for did not happen.
+    """
+    if not history_table_name:
+        needing_history = {"history_fields": history_fields, "hash_fields": hash_fields, "timestamp_update_fields": timestamp_update_fields}
+        ignored = [name for name, value in needing_history.items() if value]
+        if ignored:
+            raise ValueError(f"without a history_table_name nothing uses {', '.join(ignored)}")
+    elif timestamp_update_fields:
+        # The rows to stamp are found through the history rows just written, so these must carry the key.
+        not_copied = [field for field in conflict_fields if field not in history_fields]
+        if not_copied:
+            raise ValueError(f"timestamp_update_fields need the conflict key in the history table: add {', '.join(not_copied)} to history_fields")
+    if conflict_updates and not conflict_fields and not custom_onconflict:
+        raise ValueError(f"updating {', '.join(conflict_updates)} on conflict needs conflict_fields: PostgreSQL has no DO UPDATE without a key")
+
+
 def _validate_fields_types(fields_names: list, fields_types: dict, timestamp_check_fields: list) -> None:
     """Check the duplicate-column invariants and that every field type is on the allow-list."""
     for field in timestamp_check_fields:
@@ -129,15 +161,20 @@ def _actual_insert_fields(fields_names: list, timestamp_check_fields: list, skip
     return actual_fields_names
 
 
+def _time_of_check(default_timestamp: str) -> str:
+    """Return the SQL expression for the time of this check: ``default_timestamp``, as a UTC clock time when it names a point in time."""
+    conversion_clause = " at time zone 'utc' " if ("now" in default_timestamp.lower() or "to_timestamp" in default_timestamp.lower()) else ""
+    return f"{default_timestamp}::timestamptz {conversion_clause}"
+
+
 def _select_values(actual_fields_names: list, fields_types: dict, timestamp_check_fields: list, default_timestamp: str) -> list:
     """Return the SELECT-list expressions for the insert columns, casting typed fields and stamping timestamp-check fields."""
     values = []
-    conversion_clause = " at time zone 'utc' " if ("now" in default_timestamp.lower() or "to_timestamp" in default_timestamp.lower()) else ""
     for field in actual_fields_names:
         if field in fields_types:
             values.append(field + "::" + fields_types[field])
         elif field in timestamp_check_fields:
-            values.append(f"{default_timestamp}::timestamptz {conversion_clause}")
+            values.append(_time_of_check(default_timestamp))
         else:
             values.append(field)
     return values
@@ -191,29 +228,35 @@ def _conflict_update_values(fields_types: dict, on_conflict_update_fields: list,
 
 
 def _changed_data_returning(
+    history_fields: list,
     history_fields_aliases: dict,
     conflict_fields: list,
     timestamp_check_fields: list,
     timestamp_update_fields: list,
+    default_timestamp: str,
 ) -> list:
-    """Return the RETURNING projection of changed_data: the conflict key plus any timestamp-check fields."""
-    if len(timestamp_update_fields) > 0:
-        the_list = conflict_fields + timestamp_check_fields
-    else:
-        the_list = conflict_fields
+    """Return the RETURNING projection of changed_data: the conflict key and the times of the check, for the trailing UPDATE.
 
-    # Regression fix: an aliased field used to be DROPPED from changed_data's RETURNING list, yet
-    # the trailing `update ... from changed_data as c where u.<key>=c.<key>` still referenced it
-    # under its ORIGINAL name -- `ERROR: column c.<key> does not exist`, and only on the second
-    # statement, after the first had already inserted into both tables. Project it back under the
-    # original name instead, the same `<alias> as <field>` form used for timestamp_check_fields below.
-    f_ = [f"{history_fields_aliases[field]} as {field}" if field in history_fields_aliases else field for field in the_list]
-    if len(timestamp_update_fields) > 0:
-        for field in timestamp_check_fields:
-            new_field = f"{history_fields_aliases.get(field)} as {field}" if field in history_fields_aliases else field
-            if new_field not in f_:
-                f_ = [*f_, new_field]
-    return f_
+    These are columns of the HISTORY table. One that ``history_fields`` does not name was not written, so the server would
+    return its default (NULL, or the history table's own serial id) or not know it at all: the time of the check is computed
+    once more instead, and a key that is not copied has been refused already. Without timestamps to update nothing reads them.
+    """
+    if not timestamp_update_fields:
+        return ["1"]
+    projection = []
+    for field in dict.fromkeys(conflict_fields + timestamp_check_fields):
+        if field not in history_fields:
+            projection.append(f"{_time_of_check(default_timestamp)} as {field}")
+        elif field in history_fields_aliases:
+            # Regression fix: an aliased field used to be DROPPED from changed_data's RETURNING list, yet
+            # the trailing `update ... from changed_data as c where u.<key>=c.<key>` still referenced it
+            # under its ORIGINAL name -- `ERROR: column c.<key> does not exist`, and only on the second
+            # statement, after the first had already inserted into both tables. Project it back under the
+            # original name instead.
+            projection.append(f"{history_fields_aliases[field]} as {field}")
+        else:
+            projection.append(field)
+    return projection
 
 
 def _history_query(
@@ -226,6 +269,7 @@ def _history_query(
     timestamp_check_fields: list,
     conflict_fields: list,
     hash_fields: list,
+    default_timestamp: str,
 ) -> str:
     """Append the changed_data history CTE, and the timestamp UPDATE when requested, to ``query``."""
     if not conflict_fields:  # arity guard: a history table needs a conflict key to join against, not an identifier check
@@ -237,7 +281,7 @@ def _history_query(
     hist_query = f"""
     ,changed_data as (insert into {history_table_name}({','.join(history_fields_final)}) select {','.join(['u.'+field for field in history_fields])} from fresh_data u
     """  # nosec B608
-    f_ = _changed_data_returning(history_fields_aliases, conflict_fields, timestamp_check_fields, timestamp_update_fields)
+    f_ = _changed_data_returning(history_fields, history_fields_aliases, conflict_fields, timestamp_check_fields, timestamp_update_fields, default_timestamp)
 
     # The join predicate is the conflict key in BOTH branches: without it the trailing
     # UPDATE ... FROM changed_data below degenerates into a cross join that overwrites the
@@ -271,7 +315,8 @@ def _history_query(
         # table_name/upd_fields_and_vals built from validated identifiers above
         query += f" select * from changed_data); with tmp as (update {table_name} AS u set {upd_fields_and_vals} from changed_data as c {the_join_condtion}) select count(*) from changed_data;"  # nosec B608
 
-        query = "create temp table changed_data ON COMMIT DROP as (" + query
+        # Inside a transaction of the caller the table of the previous upsert is still there; pg_temp keeps away from a real one.
+        query = "drop table if exists pg_temp.changed_data; create temp table changed_data ON COMMIT DROP as (" + query
     else:
         query += " select 1 from changed_data"
     return query
@@ -307,6 +352,9 @@ def build_upsert_query(
     pass trusted, hard-coded or internally-constructed expressions. Every other argument is
     validated as a SQL identifier.
 
+    The statement returns one row per written row with the ``returning_fields``, or a constant 1. With a history table it returns
+    one row per changed row, and with ``timestamp_update_fields`` a single row with the number of them.
+
     Args:
         fields_names: Names of the columns written by the insert, in order.
         table_name: Target table.
@@ -314,13 +362,15 @@ def build_upsert_query(
         fields_types: Mapping of field name to its SQL type, used when building the VALUES cast list.
         skip_fields: Fields left out of the insert column list.
         timestamp_check_fields: when element was last checked (queried from source)
-        timestamp_update_fields: when element was last updated (queried from source and found changed)
+        timestamp_update_fields: when element was last updated (queried from source and found changed). Needs a history table
+            whose history_fields include the conflict_fields.
         on_conflict_update_fields: Fields overwritten with the excluded row's values on conflict.
         on_conflict_update_values: Mapping of field name to the raw SQL expression used instead of the excluded value on conflict.
+            Its fields are updated whether or not on_conflict_update_fields names them.
         custom_onconflict: Raw ON CONFLICT clause that replaces the generated one.
         returning_fields: Columns for the RETURNING clause; replaced by the history-comparison fields when history_table_name is set.
         history_table_name: Optional history table that receives changed rows.
-        history_fields: Fields copied into the history table.
+        history_fields: Fields copied into the history table; needs history_table_name, like hash_fields.
         history_fields_aliases: Mapping of history field name to the column name used in the history table.
         hash_fields: Fields whose hash is compared between new and old records to detect a change. A bare str names a single field.
         default_timestamp: the SQL expression written for every timestamp_check_field in the insert's
@@ -344,6 +394,7 @@ def build_upsert_query(
     timestamp_check_fields = [] if timestamp_check_fields is None else timestamp_check_fields
     timestamp_update_fields = [] if timestamp_update_fields is None else timestamp_update_fields
     hash_fields = _normalize_hash_fields(hash_fields)
+    conflict_updates = list(dict.fromkeys([*on_conflict_update_fields, *on_conflict_update_values]))
     # ------------------------------
     # Checks!
     # ------------------------------
@@ -357,13 +408,16 @@ def build_upsert_query(
         history_fields,
         fields_names,
         conflict_fields,
-        on_conflict_update_fields,
+        conflict_updates,
         returning_fields,
         timestamp_check_fields,
         timestamp_update_fields,
         skip_fields,
         history_fields_aliases,
         hash_fields,
+    )
+    _refuse_what_would_be_ignored(
+        history_table_name, history_fields, hash_fields, timestamp_update_fields, conflict_fields, conflict_updates, custom_onconflict
     )
     _validate_fields_types(fields_names, fields_types, timestamp_check_fields)
 
@@ -390,12 +444,12 @@ def build_upsert_query(
         fields_names,
         conflict_fields,
         fields_types,
-        on_conflict_update_fields,
+        conflict_updates,
         on_conflict_update_values,
         custom_onconflict,
     )
 
-    if len(history_fields) > 0:
+    if history_table_name:
         # Regression fix: `returning_fields = history_fields` bound returning_fields to the SAME
         # list object as history_fields (which, unless the caller passed None, is literally the
         # caller's own list) -- the `returning_fields += [hash_field]` below is list.__iadd__, an
@@ -404,11 +458,13 @@ def build_upsert_query(
         # (history_fields_final, built from history_fields further down) even though the caller
         # never asked for them there.
         returning_fields = _fresh_data_returning_fields(history_fields, hash_fields, fields_names, history_table_name, conflict_fields)
-        fresh_query += f" returning {','.join(returning_fields)}"
+    # PostgreSQL refuses to read from a WITH query that writes and has no RETURNING clause, so there is always one.
+    returning = ",".join(returning_fields) or "1"
+    if not (custom_onconflict and _RETURNING_RE.search(custom_onconflict)):
+        fresh_query += f" returning {returning}"
+    query += f", fresh_data as ({fresh_query})"
 
-    query += ", fresh_data as (" + fresh_query + ")"
-
-    if history_table_name and len(history_table_name) > 0:
+    if history_table_name:
         query = _history_query(
             query,
             table_name,
@@ -419,7 +475,8 @@ def build_upsert_query(
             timestamp_check_fields,
             conflict_fields,
             hash_fields,
+            default_timestamp,
         )
     else:
-        query += " select 1 from fresh_data"
+        query += f" select {returning} from fresh_data"
     return query

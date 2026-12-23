@@ -10,7 +10,7 @@ from datetime import date, datetime, timezone
 
 import pytest
 
-from pyutilz.database.db import schema
+from pyutilz.database.db import schema, sql
 from pyutilz.database.db.schema import _facade
 from pyutilz.database.exceptions import SQLValidationError
 
@@ -38,6 +38,12 @@ class TestPartitionWalk:
 
 
 class TestPartitionNames:
+    def test_a_name_that_the_server_would_cut_is_refused(self):
+        """Every partition of a long table name got the same name, so only the first one was created."""
+        with pytest.raises(ValueError, match="use a shorter table name"):
+            schema._partition_table_name("t" * 47, date(2026, 1, 5))
+        assert len(schema._partition_table_name("t" * 46, date(2026, 1, 5))) == 63
+
     def test_the_name_encodes_year_month_week_and_day(self):
         assert schema._partition_table_name("ev", date(2026, 1, 5)) == "z_ev_y2026m01w01d05"
 
@@ -55,6 +61,27 @@ class TestCreatePartitions:
     def test_an_invalid_table_name_is_refused_before_any_statement(self, executed):
         with pytest.raises(SQLValidationError):
             schema.create_postgres_range_partitions("ev; drop table x", date(2026, 1, 1), date(2026, 1, 1), "day")
+        assert executed == []
+
+
+class TestDeletePartitions:
+    def test_exactly_the_partitions_of_the_period_are_dropped(self, executed):
+        schema.delete_postgres_range_partitions("ev", date(2026, 1, 30), date(2026, 2, 1), "day")
+        assert executed == ["drop table z_ev_y2026m01w05d30", "drop table z_ev_y2026m01w05d31", "drop table z_ev_y2026m02w01d01"]
+
+    @pytest.mark.parametrize("size", ["day", "week", "month", "year"])
+    def test_what_was_created_for_a_period_is_dropped_for_it(self, executed, size):
+        period = (date(2025, 12, 15), date(2026, 3, 1))
+        schema.create_postgres_range_partitions("ev", *period, size)
+        created = [statement.split()[2] for statement in executed]
+        executed.clear()
+        schema.delete_postgres_range_partitions("ev", *period, size)
+        assert [statement.split()[2] for statement in executed] == created
+        assert created
+
+    def test_an_invalid_table_name_is_refused_before_any_statement(self, executed):
+        with pytest.raises(SQLValidationError):
+            schema.delete_postgres_range_partitions("ev; drop table x", date(2026, 1, 1), date(2026, 1, 1), "day")
         assert executed == []
 
 
@@ -112,6 +139,12 @@ def db(monkeypatch):
 
 
 class TestGetIdByKeyField:
+    def test_a_missing_key_has_no_id_and_adds_no_row(self, db):
+        """It was stored under the text 'None', and all rows without a key pointed to that row."""
+        enums = {}
+        assert schema.get_id_by_key_field_and_insert_if_needed(enums, "t", None) is None
+        assert (db.calls, enums) == ([], {})
+
     def test_the_null_sentinel_is_returned_without_a_query(self, db):
         assert schema.get_id_by_key_field_and_insert_if_needed({}, "t", "null") == "null"
         assert db.calls == []
@@ -302,3 +335,67 @@ class TestSuggestJsonOptimizationZeroTotal:
     def test_a_field_whose_counts_are_all_zero_is_not_suggested_and_does_not_divide_by_zero(self, monkeypatch):
         result, _fake = _suggest(monkeypatch, [("x", 0)])
         assert result == {}
+
+
+class TestReadingATable:
+    @pytest.fixture
+    def rows(self, monkeypatch):
+        """The table exists and has three rows, one of them without a name."""
+        monkeypatch.setattr(_facade, "ensure_pg_table_exists", lambda **kwargs: None)
+        fake = _Rows([(1, "US"), (2, "DE"), (3, None)])
+        monkeypatch.setattr(_facade, "safe_execute", fake)
+        return fake
+
+    def test_the_plain_mapping_leads_from_the_name_to_the_id(self, rows):
+        """The two docstrings told it the other way round."""
+        names = {"old": 0}
+        schema.read_table_into_dict(names, "countries")
+        assert names == {"US": 1, "DE": 2}
+
+    def test_the_reversed_mapping_leads_from_the_id_to_the_name(self, rows):
+        ids = {}
+        schema.read_table_into_dict_reversed(ids, "countries")
+        assert ids == {1: "US", 2: "DE"}
+
+    @pytest.fixture
+    def values(self, monkeypatch):
+        fake = _Rows([("US",), ("DE",)])
+        monkeypatch.setattr(_facade, "safe_execute", fake)
+        return fake
+
+    def test_the_values_of_a_column_fill_a_set(self, values):
+        container = {"old"}
+        assert schema.read_unique_table_field("countries", "name", container) is container
+        assert container == {"US", "DE"}
+        assert repr(values.calls[0]) == repr(sql.SQL("select distinct {} from {}").format(sql.Identifier("name"), sql.Identifier("countries")))
+
+    def test_the_values_of_a_column_become_the_keys_of_a_dict(self, values):
+        assert schema.read_unique_table_field("countries", "name", {"old": 1}, placeholder_value=0) == {"US": 0, "DE": 0}
+
+    def test_the_container_can_be_kept(self, values):
+        assert schema.read_unique_table_field("countries", "name", {"old"}, clear=False) == {"old", "US", "DE"}
+
+
+class TestEnumFromTable:
+    def _enum(self, monkeypatch, rows):
+        monkeypatch.setattr(_facade, "safe_execute", _Rows(rows))
+        return schema.create_enum_from_table("Colors", "colors", "id", "name")
+
+    def test_the_members_are_the_names_in_upper_case_with_the_ids_as_values(self, monkeypatch):
+        colors = self._enum(monkeypatch, [(1, "red"), (2, "Blue")])
+        assert [(member.name, member.value) for member in colors] == [("RED", 1), ("BLUE", 2)]
+        assert colors.__name__ == "Colors"
+
+    def test_two_names_that_differ_only_in_case_are_refused(self, monkeypatch):
+        """One of the ids had no member, and the lookup of it failed far away."""
+        with pytest.raises(ValueError, match="ids 1 and 2 would both be the enum member 'RED'"):
+            self._enum(monkeypatch, [(1, "red"), (2, "Red"), (3, "blue")])
+
+    def test_a_row_without_a_name_is_refused_by_its_id(self, monkeypatch):
+        with pytest.raises(ValueError, match="id 2 has no text in name"):
+            self._enum(monkeypatch, [(1, "red"), (2, None)])
+
+
+def test_the_function_for_table_sizes_can_be_created_again(executed):
+    schema.enable_tables_sizes_approximation()
+    assert "CREATE or replace FUNCTION get_approximate_tables_sizes(tables_names text[])" in executed[0]

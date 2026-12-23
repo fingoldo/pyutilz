@@ -67,7 +67,7 @@ def ReadTableIntoDicReversed(
 def GetIdByKeyFieldAndInsertIfNeeded(
     dicEnums: dict,
     sTable: str,
-    sKeyFieldValue: str,
+    sKeyFieldValue: Optional[str],
     sKeyFieldName: Optional[str] = "name",
     bKeyIsNotString: Optional[bool] = False,
     sAlternateFieldsNames: Optional[str] = "",
@@ -76,7 +76,7 @@ def GetIdByKeyFieldAndInsertIfNeeded(
     bUseAlternateFieldsOnly: Optional[bool] = False,
     sIdFieldName: Optional[str] = "id",
     bAddUpdatedAtTimestamp: Optional[str] = None,
-) -> str:
+) -> Optional[str]:
     """Deprecated alias for :func:`get_id_by_key_field_and_insert_if_needed` -- kept for backward compatibility."""
     warnings.warn(
         "GetIdByKeyFieldAndInsertIfNeeded is deprecated and will be removed in a future release; use get_id_by_key_field_and_insert_if_needed instead.",

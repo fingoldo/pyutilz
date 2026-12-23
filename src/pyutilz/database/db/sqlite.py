@@ -45,10 +45,30 @@ def ensure_db_tables_created(conn: sqlite3.Connection, cursor: sqlite3.Cursor, s
         return False
 
 
+# Name of the savepoint around a batch.
+_BATCH = "pyutilz_batch"
+
+
+def _undo_batch(conn: sqlite3.Connection, cursor: sqlite3.Cursor) -> None:
+    """Undo a failed batch and nothing else: what the caller has pending on the connection stays pending."""
+    try:
+        cursor.execute(f"ROLLBACK TO {_BATCH}")
+        cursor.execute(f"RELEASE {_BATCH}")
+    except sqlite3.Error as e:
+        # A full disk or an ON CONFLICT ROLLBACK constraint ends the whole transaction, and the savepoint with it.
+        logger.warning("Everything that was pending on the connection is undone with the failed batch: %s", e)
+        conn.rollback()
+
+
 def insert_sqllite_data(
     table_name: str, data: Iterable[Dict[str, Any]], columns: Iterable, cursor: sqlite3.Cursor, conn: sqlite3.Connection, verbose: int = 1
 ) -> int:
-    """Самый быстрый способ для массовых вставок"""
+    """Самый быстрый способ для массовых вставок
+
+    Returns the number of rows inserted. The whole batch is inserted or nothing of it: after an error, which is logged and not
+    raised, the result is 0, so a 0 for non-empty ``data`` means failure. On success the connection is committed, including
+    what the caller has done on it before; on failure the caller's own uncommitted statements stay pending.
+    """
 
     # Regression fix: `columns` is iterated 3 separate times below (validate, build
     # placeholders, build columns_str); a genuine one-shot iterator/generator (which the
@@ -80,7 +100,9 @@ def insert_sqllite_data(
 
     # Вставляем данные
     try:
+        cursor.execute(f"SAVEPOINT {_BATCH}")
         cursor.executemany(sql, values_list)
+        cursor.execute(f"RELEASE {_BATCH}")
         conn.commit()
         n = len(values_list)
         if verbose:
@@ -99,5 +121,5 @@ def insert_sqllite_data(
         # never-rolled-back transaction on this connection -- indistinguishable from "nothing was
         # inserted" (the return value this except branch reports) until an unrelated later
         # conn.commit() on the same connection silently committed them for real.
-        conn.rollback()
+        _undo_batch(conn, cursor)
         return 0

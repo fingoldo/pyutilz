@@ -84,9 +84,15 @@ class TestTemplates:
         values, _ = construct_templates_and_values("insert", ["a"], {"a": "override"}, {"a": "source"}, jsonize=False)
         assert values == ["override"]
 
-    def test_a_missing_key_in_the_source_becomes_none(self):
-        values, _ = construct_templates_and_values("insert", ["a"], {}, {}, jsonize=False)
-        assert values == [None]
+    @pytest.mark.parametrize("mode", ["insert", "update", "select"])
+    def test_a_field_missing_in_the_source_is_refused_by_name(self, mode):
+        """It became a NULL: an update wiped the column, and a where condition matched nothing."""
+        with pytest.raises(SQLValidationError, match="'prise'"):
+            construct_templates_and_values(mode, ["prise"], {}, {"price": 9.5}, jsonize=False)
+
+    def test_an_explicit_none_is_a_value(self):
+        values, _ = construct_templates_and_values("insert", ["a", "b"], {"b": None}, {"a": None}, jsonize=False)
+        assert values == [None, None]
 
     def test_jsonize_serialises_dicts_with_sorted_keys(self):
         values, _ = construct_templates_and_values("insert", ["d"], {}, {"d": {"b": 1, "a": 2}}, jsonize=True)
@@ -124,6 +130,15 @@ class TestUpdateIf:
     def test_a_now_timestamp_applies_the_given_clause(self):
         assert "do update set" in update_if_now("now()", "a=excluded.a")
         assert "a=excluded.a" in update_if_now("now()", "a=excluded.a")
+
+    @pytest.mark.parametrize("added_at", ["(now() at time zone 'utc')", "now", "NOW ()"])
+    def test_the_word_now_updates_wherever_it_stands(self, added_at):
+        assert "do update set" in update_if_now(added_at, "a=excluded.a")
+
+    @pytest.mark.parametrize("added_at", ["knowledge_at", "snowflake_ts", "known"])
+    def test_a_name_that_only_contains_the_letters_does_not(self, added_at):
+        """It switched the conflict from "do nothing" to an update, so existing rows were overwritten."""
+        assert update_if_now(added_at, "a=excluded.a") == "do nothing"
 
     def test_an_ordinary_timestamp_does_nothing_on_conflict(self):
         assert update_if_now("2020-01-01", "a=excluded.a").strip() == "do nothing"

@@ -4,7 +4,7 @@ A tiny cooperative scheduler on top of one Postgres table: create it, poll for a
 (``for update skip locked``), heartbeat progress, and finalize the result.
 """
 
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 from ._common import sql, Json
 
@@ -45,7 +45,8 @@ def regjobs_poll(job_name: str, taken_by: str, table_name: str = "regular_jobs")
     A job is due when it never ran, or when its interval has elapsed since it last finished; for a
     singleton, a run that started but never finished only becomes claimable once its ping has timed
     out. The row is locked with ``for update skip locked``, so concurrent pollers never take the same
-    job, and claiming stamps the owner and a fresh ``started_at``.
+    job, and claiming stamps the owner, a fresh ``started_at`` and the first ping: the timeout counts from
+    the claim, not from the last ping of the run before.
     """
     return _facade.safe_execute(
         sql.SQL("""
@@ -67,7 +68,7 @@ def regjobs_poll(job_name: str, taken_by: str, table_name: str = "regular_jobs")
                             and
                         (finished_at is null or finished_at<started_at)
                             and
-                        (ping_timeout_minutes is not null and (last_ping_at is null or last_ping_at<(now() at time zone 'utc'-ping_timeout_minutes * interval '1 minute')))
+                        (ping_timeout_minutes is not null and greatest(last_ping_at,started_at)<(now() at time zone 'utc'-ping_timeout_minutes * interval '1 minute'))
                             and
                         singleton=true
                     ) -- not finished long enough WITHOUT successful finishing yet AND with a missed ping, for a singleton
@@ -83,32 +84,47 @@ def regjobs_poll(job_name: str, taken_by: str, table_name: str = "regular_jobs")
                 )
                 limit 1 for update skip locked)
 
-            update {table_name} rj set taken_by=%(taken_by)s,started_at=now() at time zone 'utc' from base where rj.name=base.name returning rj.name
+            update {table_name} rj set taken_by=%(taken_by)s,started_at=now() at time zone 'utc',last_ping_at=now() at time zone 'utc'
+                from base where rj.name=base.name returning rj.name
     """).format(table_name=sql.Identifier(table_name)),
         {"job_name": job_name, "taken_by": taken_by},
     )
 
 
-def _regjobs_update(job_name: str, result: Dict[str, Any], table_name: str, *, ts_column: str, result_column: str) -> Any:
+def _regjobs_update(job_name: str, result: Dict[str, Any], table_name: str, *, ts_column: str, result_column: str, taken_by: Optional[str] = None) -> Any:
     """Shared UPDATE shape behind regjobs_progress/regjobs_finalize: stamp ``ts_column`` with the
-    current UTC time and store ``result`` into ``result_column`` for the row named ``job_name``."""
+    current UTC time and store ``result`` into ``result_column`` for the row named ``job_name``, if ``taken_by`` still owns it."""
+    # psycopg2 cannot adapt a bare dict; Json() is the documented adapter for jsonb columns.
+    params: Dict[str, Any] = {"job_name": job_name, "result": Json(result) if isinstance(result, (dict, list)) else result}
+    owner = ""
+    if taken_by is not None:
+        params["taken_by"] = taken_by
+        owner = " and taken_by=%(taken_by)s"
     return _facade.safe_execute(
         sql.SQL("""
-        update {table_name} set {ts_column}=now() at time zone 'utc',{result_column}=%(result)s where name=%(job_name)s
-    """).format(table_name=sql.Identifier(table_name), ts_column=sql.Identifier(ts_column), result_column=sql.Identifier(result_column)),
-        # psycopg2 cannot adapt a bare dict; Json() is the documented adapter for jsonb columns.
-        {"job_name": job_name, "result": Json(result) if isinstance(result, (dict, list)) else result},
+        update {table_name} set {ts_column}=now() at time zone 'utc',{result_column}=%(result)s where name=%(job_name)s{owner} returning name
+    """).format(
+            table_name=sql.Identifier(table_name), ts_column=sql.Identifier(ts_column), result_column=sql.Identifier(result_column), owner=sql.SQL(owner)
+        ),
+        params,
         replay=True,  # sets the same values again
     )
 
 
-def regjobs_progress(job_name: str, result: Dict[str, Any], table_name: str = "regular_jobs") -> Any:
+def regjobs_progress(job_name: str, result: Dict[str, Any], table_name: str = "regular_jobs", *, taken_by: Optional[str] = None) -> Any:
     """Heartbeats a running job: refreshes ``last_ping_at`` and stores ``result`` as its interim
-    ``last_result``, which is what keeps a singleton's claim from being judged timed out."""
-    return _regjobs_update(job_name, result, table_name, ts_column="last_ping_at", result_column="last_result")
+    ``last_result``, which is what keeps a singleton's claim from being judged timed out.
+
+    Pass the ``taken_by`` given to ``regjobs_poll``: then a node whose claim has timed out and passed to another one
+    changes nothing and gets an empty result, the sign to stop. Otherwise the job's name comes back as a one-row result.
+    """
+    return _regjobs_update(job_name, result, table_name, ts_column="last_ping_at", result_column="last_result", taken_by=taken_by)
 
 
-def regjobs_finalize(job_name: str, result: Dict[str, Any], table_name: str = "regular_jobs") -> Any:
+def regjobs_finalize(job_name: str, result: Dict[str, Any], table_name: str = "regular_jobs", *, taken_by: Optional[str] = None) -> Any:
     """Marks a job as completed: stamps ``finished_at`` and stores ``result`` as its final result, from
-    which the next ``regjobs_poll`` measures the job's interval."""
-    return _regjobs_update(job_name, result, table_name, ts_column="finished_at", result_column="result")
+    which the next ``regjobs_poll`` measures the job's interval.
+
+    With ``taken_by`` only the node that still owns the job can finish it; see ``regjobs_progress`` for what is returned.
+    """
+    return _regjobs_update(job_name, result, table_name, ts_column="finished_at", result_column="result", taken_by=taken_by)

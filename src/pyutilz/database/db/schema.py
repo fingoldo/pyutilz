@@ -5,7 +5,7 @@ generation from a table, and the JSON-column optimization advisor. Everything he
 through the facade's ``safe_execute``, so it carries no connection state of its own.
 """
 
-from typing import Any, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, Optional, Sequence, Tuple, Union
 
 from ._common import (
     logger,
@@ -22,6 +22,9 @@ from .sql_helpers import make_set_excluded_clause, validate_sql_identifier
 
 # See the PROJECT IDIOM comment in connection.py.
 import pyutilz.database.db as _facade
+
+# NAMEDATALEN - 1 of a standard PostgreSQL build; a validated name is ASCII, so its characters are its bytes.
+_MAX_IDENTIFIER_BYTES = 63
 
 
 def check_if_pg_table_exists(table_name: str, schema_name: Optional[str] = "public") -> Optional[bool]:
@@ -100,7 +103,7 @@ def _read_id_mapping(
     autocreate_id_type_name: Optional[str],
     reverse: bool,
 ) -> None:
-    """Shared body of the two readers: fills ``dict_enums`` with id->key, or key->id when ``reverse``.
+    """Shared body of the two readers: fills ``dict_enums`` with key->id, or id->key when ``reverse``.
 
     Lives here, not in each public function, so the two cannot drift apart; the facade lookups stay on
     ``_facade`` so a test that patches ``pyutilz.database.db.safe_execute`` still reaches this code.
@@ -129,7 +132,7 @@ def read_table_into_dict(
     autocreate_id_type_name: Optional[str] = None,
 ) -> None:
     """
-    Reads id->value mapping into a dictionary
+    Reads value->id mapping into a dictionary: ``dict_enums["US"]`` is the id of the row whose key field is "US".
     if autocreate_id_type_name is specified, if table does not exist, it gets created with specified key type
 
     WARNING: condition is spliced verbatim into the SQL statement (raw WHERE fragment,
@@ -152,7 +155,7 @@ def read_table_into_dict_reversed(
     id_field_name: Optional[str] = "id",
     autocreate_id_type_name: Optional[str] = None,
 ) -> None:
-    """Reads value->id mapping into a dictionary.
+    """Reads id->value mapping into a dictionary: ``dict_enums[1]`` is the key field of the row with the id 1.
 
     WARNING: condition is spliced verbatim into the SQL statement (raw WHERE fragment,
     unvalidated). This function executes raw, unvalidated SQL - condition must NEVER
@@ -213,7 +216,7 @@ def _alternate_values_clause(alternate_fields_names: str, alternate_fields_value
 def get_id_by_key_field_and_insert_if_needed(
     dict_enums: dict,
     table: str,
-    key_field_value: str,
+    key_field_value: Optional[str],
     key_field_name: Optional[str] = "name",
     key_is_not_string: Optional[bool] = False,
     alternate_fields_names: Optional[str] = "",
@@ -223,8 +226,12 @@ def get_id_by_key_field_and_insert_if_needed(
     id_field_name: Optional[str] = "id",
     add_updated_at_timestamp: Optional[str] = None,
     raw_sql: bool = False,
-) -> str:
+) -> Optional[str]:
     """Look up ``key_field_value``'s id in ``dict_enums`` (or the DB), inserting a new row if needed.
+
+    Two values stand for "no key" and insert nothing: None gives None, a NULL when it is bound to a statement, and the text
+    "null" (what ``u`` and ``nu`` make of a missing value) gives "null", for a caller that builds the statement as text. So a
+    row whose key is the word "null" cannot be stored through this function.
 
     ``key_field_value`` is bound through a driver placeholder, so it is safe to pass externally
     sourced data there (``key_is_not_string`` only documents that the column is not textual; the
@@ -239,8 +246,8 @@ def get_id_by_key_field_and_insert_if_needed(
     function, kept for backward compatibility with the legacy PascalCase/Hungarian-notation name.
     """
 
-    if key_field_value == "null":
-        return "null"
+    if key_field_value is None or key_field_value == "null":
+        return key_field_value
 
     if key_field_value in dict_enums:
         return dict_enums[key_field_value]  # type: ignore[no-any-return]  # dict_enums is a caller-supplied plain dict, so its values are untyped
@@ -324,8 +331,14 @@ def _iter_partition_dates(from_date: date, to_date: date, partition_size: str):
 def _partition_table_name(table_name: str, d: date) -> str:
     """The ``z_<table>_y<YYYY>m<MM>w<WW>d<DD>`` partition-name convention shared by
     create_postgres_range_partitions and delete_postgres_range_partitions -- both must agree on
-    exactly this name or a create/delete pair silently target different tables."""
-    return f"z_{table_name}_y{d.year:04d}m{d.month:02d}w{weekofmonth(d):02d}d{d.day:02d}"
+    exactly this name or a create/delete pair silently target different tables.
+
+    PostgreSQL cuts a longer name to 63 bytes. The date at its end is lost first, so all partitions would get one name, and
+    every CREATE after the first would be taken for a table that exists already."""
+    name = f"z_{table_name}_y{d.year:04d}m{d.month:02d}w{weekofmonth(d):02d}d{d.day:02d}"
+    if len(name) > _MAX_IDENTIFIER_BYTES:
+        raise ValueError(f"The partition name {name!r} has {len(name)} characters, PostgreSQL keeps {_MAX_IDENTIFIER_BYTES}: use a shorter table name.")
+    return name
 
 
 def _as_utc_datetime(d: date) -> datetime:
@@ -397,14 +410,22 @@ def create_enum_from_table(enum_name: str, table_name: str, id_field_name: str, 
     """Uses values and ids from a PG database to fill in Python enum.
 
     LinksTypes=create_enum_from_table("LinksTypes",table_name="links_types",id_field_name="id",desc_field_name="name")
+
+    The members are named by the descriptions in upper case. Raises ValueError for a row without a description and for two
+    descriptions that differ only in case: one of the ids would have no member.
     """
-    dct = {}
+    dct: Dict[str, Any] = {}
     for id_field, desc_field in _facade.safe_execute(
         sql.SQL("select {id_field},{desc_field} from {table}").format(
             table=sql.Identifier(table_name), id_field=sql.Identifier(id_field_name), desc_field=sql.Identifier(desc_field_name)
         )
     ):
-        dct[desc_field.upper()] = id_field
+        if not isinstance(desc_field, str):
+            raise ValueError(f"{table_name}: the row with the id {id_field!r} has no text in {desc_field_name} to name an enum member by, but {desc_field!r}")
+        member = desc_field.upper()
+        if member in dct:
+            raise ValueError(f"{table_name}: the rows with the ids {dct[member]!r} and {id_field!r} would both be the enum member {member!r}")
+        dct[member] = id_field
     return Enum(enum_name, dct)
 
 

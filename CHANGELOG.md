@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Behaviour change
 
+- `db.db_command` raises for a field that `source` does not have instead of writing NULL; pass None for a NULL.
+- `db.build_upsert_query` raises `ValueError` for arguments it used to ignore: history options without `history_table_name`, conflict updates without `conflict_fields`.
+- `db.safe_execute` raises `DuplicateTable` inside a transaction, which that error has already ended.
+- `db.create_enum_from_table` raises for a missing label and for two labels that differ only in case.
+- `db.get_id_by_key_field_and_insert_if_needed` returns None for a None key and adds no row named "None".
 - `db.safe_execute` and `safe_execute_values` no longer repeat a write whose answer was lost with the connection; `replay=True` allows it, `replay=False` forbids repeating a read.
 - `db`: an explicit `max_retries` also bounds the attempts to reconnect; without one, reconnecting keeps the limit given to `connect_to_db`.
 - `db.execute_alchemy` repeats only a failed connection or a statement the server rolled back; any other error is raised at once.
@@ -19,6 +24,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `db.regjobs_progress` and `regjobs_finalize` accept `taken_by`: a node that has lost its claim changes nothing and gets an empty result.
 - `polarslib.cast_f64_to_f32(exclude=...)` leaves columns as they are; `build_aggregate_features_polars(fragile_features=[])` fills the list with the names of features that can be undefined.
 - `pyutilz.performance.gpu_hw_launch` reads the launch limits of the current card instead of assuming 48 KB and a 2048-thread SM: `shared_bytes_per_block(static)` (the opt-in shared-memory limit less a kernel's static part, 0 without a device), `opt_in_dynamic_shared(kernel, bytes)` (raises a cupy kernel's dynamic shared-memory cap, only upward, or says the device cannot give it), `numba_opt_in_dynamic_shared` and `numba_launchable_with_shared(dispatcher, args, bytes)` (the same for numba kernels, compiling the specialization first when the request is past the default), `device_resident_threads()` (SM count x threads an SM holds, the capacity a grid-stride grid is sized against) and `device_fill_blocks(kernel, block)` (blocks the kernel keeps resident on the whole device). A probe that read no device no longer blanks the cached limits for the rest of the process.
 
@@ -72,6 +78,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `db.regjobs_poll` gave a running singleton job to a second node until the first one had sent a heartbeat.
+- `db.build_upsert_query` without a history table built a statement that PostgreSQL refuses, and ignored `returning_fields`.
+- `db.build_upsert_query` ignored `on_conflict_update_values` for fields that `on_conflict_update_fields` did not name.
+- `db.build_upsert_query` set the update time to NULL when the history table had no copy of the check time.
+- Two upserts with `timestamp_update_fields` in one transaction lost all rows of that transaction.
+- `db.create_postgres_range_partitions` created only one partition for table names over 46 characters; such names are refused now.
+- `db.insert_sqllite_data` rolled back uncommitted rows of the caller after a failed batch.
+- `db.update_if_now` took names such as `knowledge_at` for `now()`.
 - `db.safe_execute_values` returned only the rows of the last page, and a retry sent the earlier pages again.
 - `db.safe_execute(cursor_name=...)` returned no rows, and the next statement overwrote a cursor returned with `return_cursor=True`.
 - `db.connect_to_db` broke passwords with `@` or `%`, and threads that lost the connection together closed the new connections of each other.
