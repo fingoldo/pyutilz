@@ -71,7 +71,7 @@ class TestAtomicWrite:
         for path in targets:
             ob._atomic_write_json(path, {"x": 1})
         assert [dst for _src, dst in seen] == [str(path) for path in targets]
-        assert all(src.startswith(dst + ".tmp.") for src, dst in seen)
+        assert [src.startswith(dst + ".tmp.") for src, dst in seen] == [True, True]
 
     def test_the_state_of_a_paid_batch_survives_a_reader_and_is_on_disk_at_once(self, tmp_path, monkeypatch):
         """On Windows a reader keeps a file from being replaced for a moment; the write failed, and the id of the batch was in no file."""

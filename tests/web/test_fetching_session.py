@@ -74,7 +74,7 @@ class TestRotation:
 
         def times_out(_request):
             web.proxies = _proxy(30000)
-            return TIMEOUT
+            return requests.ConnectTimeout("connection timed out")
 
         site = serve(monkeypatch, [times_out, Reply()])
         web.get_url(URL)

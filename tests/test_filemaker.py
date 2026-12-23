@@ -420,8 +420,11 @@ from tests.web_site_support import Reply, fresh_state, serve
 SERVER = "https://fm.example/fmi/data/v1/databases/crm"
 RECORDS = f"{SERVER}/layouts/Orders/records/"
 OLD_HEADERS = {"Authorization": "Bearer old", "Content-Type": "application/json"}
-EXPIRED = Reply(401, b'{"messages": [{"message": "Invalid FileMaker Data API token (*)", "code": "952"}]}')
 TOKEN = Reply(200, json.dumps({"response": {"token": "new"}}).encode())
+
+
+def _expired():
+    return Reply(401, b'{"messages": [{"message": "Invalid FileMaker Data API token (*)", "code": "952"}]}')
 
 
 @pytest.fixture
@@ -445,7 +448,7 @@ def server(monkeypatch):
         def insert(self, request):
             token = request.headers["Authorization"]
             if token == "Bearer old":
-                return EXPIRED
+                return _expired()
             return self.answer(self.inserts) if token == "Bearer new" else Reply(401, b"This method of authentication is not accepted here")
 
         def count(self, url):

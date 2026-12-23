@@ -179,7 +179,22 @@ def test_names_that_windows_treats_as_one_are_refused_or_reported(data: Path, tm
     assert (out / "d" / "README").read_bytes() == b"one\n"
 
 
-@pytest.mark.parametrize("name", ["", ".", "..", "../up", "a/../../up", "/abs", "C:", "C:/abs", "C:rel", "..\\up", "//host/share/x"])
+@pytest.mark.parametrize(
+    "name",
+    [
+        "",
+        ".",
+        "..",
+        "../up",
+        "a/../../up",
+        "/abs",
+        "C:",
+        "C:/abs",  # audit-exempt: hardcoded_absolute_path_in_test -- the name is refused, nothing is looked up there
+        "C:rel",
+        "..\\up",
+        "//host/share/x",
+    ],
+)
 def test_a_name_that_leads_out_of_the_folder_is_refused_everywhere(name: str, data: Path, tmp_path: Path) -> None:
     """In a label when the backup is made; in a key, an archive or an object name of the manifest, which lies on a share, before anything is read."""
     with pytest.raises(ValueError, match="not a relative path inside the backup"):
@@ -351,7 +366,7 @@ def test_a_task_script_hands_every_value_on_unchanged(tmp_path: Path) -> None:
     argv = ["p%40ss", "a&b", "a b", "", 'say "hi" & <go> ^', "ends with\\", 'quote\\"inside', "%PATH%", "x|y", "tab\there", "(1)", "!x!", "k=v;w,z", "^", "*"]
     env = {"URL": "https://h/p%40ss?a=1&b=%2F", "SAID": 'he said "x & y" 100%'}
     script = tmp_path / "task.cmd"
-    script.write_text(ib.task_script(home, ["show.py", *argv], home / "t & t.log", env), encoding="ascii", newline="")
+    script.write_bytes(ib.task_script(home, ["show.py", *argv], home / "t & t.log", env).encode("ascii"))
     subprocess.run(["cmd.exe", "/d", "/c", str(script)], check=True, timeout=60)
     assert json.loads((home / "t & t.log").read_text(encoding="ascii")) == [str(home), argv, env["URL"], env["SAID"]]
 

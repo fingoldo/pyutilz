@@ -83,7 +83,7 @@ class TestShowcaseDfColumnsDropnaGate:
     VALUES = [0] * 150 + list(range(1, 50)) + [None] * 100
 
     @staticmethod
-    def _check(df):
+    def _assert_the_nulls_count_only_without_dropna(df):
         gate = {"cols": ["x"], "max_cat_uniq_qty": 50, "max_unique_percent": 0.01, "use_print": False}
         rare, uninformative = showcase_df_columns(df, dropna=True, **gate)
         assert sorted(rare["x"]) == list(range(1, 50))
@@ -91,10 +91,10 @@ class TestShowcaseDfColumnsDropnaGate:
         assert showcase_df_columns(df, dropna=False, **gate) == ({}, {}), "the nulls are the 51st value here"
 
     def test_pandas_dropna_true_respects_gate(self):
-        self._check(pd.DataFrame({"x": self.VALUES}))
+        self._assert_the_nulls_count_only_without_dropna(pd.DataFrame({"x": self.VALUES}))
 
     def test_polars_dropna_true_respects_gate(self):
-        self._check(pl.DataFrame({"x": pl.Series(self.VALUES, dtype=pl.Int64)}))
+        self._assert_the_nulls_count_only_without_dropna(pl.DataFrame({"x": pl.Series(self.VALUES, dtype=pl.Int64)}))
 
 
 class TestSmartRatiosDocstring:

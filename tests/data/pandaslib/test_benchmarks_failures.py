@@ -95,4 +95,4 @@ class TestOtherFormats:
         benchmarks.benchmark_dataframe_hdf_compression(rows, str(tmp_path), frame, 1)
         assert len({row[0] for row in rows}) == len({options["fname"] for options in recorded}) == 36
         assert {"hdf-zlib-1", "hdf-blosc-9"} <= {row[0] for row in rows}
-        assert all(options["write_params"]["mode"] == "w" for options in recorded)  # the default appends to the file of the repeat before
+        assert {options["write_params"]["mode"] for options in recorded} == {"w"}  # the default appends to the file of the repeat before

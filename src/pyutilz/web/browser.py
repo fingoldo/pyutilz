@@ -309,8 +309,8 @@ def _create_chrome_options(kwargs: Dict[str, Any]) -> Tuple[Any, Any]:
             except Exception as e:  # nosec B110 - optional monkeypatch of the driver's executable-finder only applied when find_executable=True; if the attribute assignment fails, the driver's own default lookup still applies
                 logger.debug("Could not patch find_chrome_executable, using driver default: %s", e)
         return uc_driver, options
-    except Exception as e:
-        logger.exception(e)
+    except Exception as e:  # audit-exempt: log_only_except -- the browser that is started instead still does its work
+        logger.exception("undetected_chromedriver cannot be used (%s), so a usual Chrome is started, which sites can recognise as driven by a program", e)
         from selenium import webdriver as selenium_driver
 
         return selenium_driver, selenium_driver.ChromeOptions()

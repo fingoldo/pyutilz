@@ -492,8 +492,8 @@ class DiskCache:
         # Bytes of all entries: what the last listing of the directory found plus this instance's own puts. None: not
         # known, so the next put lists the directory, which sets the two fields below.
         self._tracked_bytes: Optional[int] = None
-        self._puts_until_scan = 0
-        self._next_scan_at = 0.0
+        self._puts_until_scan: int = 0
+        self._next_scan_at: float = 0.0
 
     def __getstate__(self) -> Dict[str, Any]:
         """Excludes the unpicklable ``threading.Lock`` objects (``_key_locks`` holds per-key locks
@@ -504,10 +504,9 @@ class DiskCache:
         return state
 
     def __setstate__(self, state: Dict[str, Any]) -> None:
-        self.__dict__.update(state)
+        self.__dict__.update({**state, "_tracked_bytes": None})
         self._key_locks = {}
         self._key_locks_guard = threading.Lock()
-        self._tracked_bytes = None
 
     @contextlib.contextmanager
     def _get_key_lock(self, key: str) -> Iterator[None]:
@@ -752,9 +751,12 @@ class DiskCache:
         """Remove every entry in the cache directory, and what an interrupted ``put`` left there.
 
         Does not touch the directory itself, so the instance stays valid for subsequent puts. Files that the cache did
-        not write stay.
+        not write stay. A folder that cannot be listed is logged and left as it is.
         """
-        payload_sizes, sidecar_sizes, _ = _scan_cache_entries(self.cache_dir) or ({}, {}, {})
+        scanned = _scan_cache_entries(self.cache_dir)
+        if scanned is None:
+            return
+        payload_sizes, sidecar_sizes, _ = scanned
         doomed = [path for path in payload_sizes if path in sidecar_sizes] + [Path(f"{path}.sha256") for path in sidecar_sizes]
         for pattern in ("tmp_" + "[0-9a-f]" * 32 + ".pkl", "*.pkl.sha256.tmp.*"):
             doomed.extend(self.cache_dir.glob(pattern))
@@ -764,6 +766,9 @@ class DiskCache:
         self._forget_total()
 
     def total_size(self) -> int:
-        """Bytes of all entries with their sidecars: what ``max_size_bytes`` limits. Other files are left out."""
-        payload_sizes, sidecar_sizes, _ = _scan_cache_entries(self.cache_dir) or ({}, {}, {})
+        """Bytes of all entries with their sidecars: what ``max_size_bytes`` limits. Other files are left out. 0 when the folder cannot be listed, which is logged."""
+        scanned = _scan_cache_entries(self.cache_dir)
+        if scanned is None:
+            return 0
+        payload_sizes, sidecar_sizes, _ = scanned
         return sum(size + sidecar_sizes[path] for path, size in payload_sizes.items() if path in sidecar_sizes)

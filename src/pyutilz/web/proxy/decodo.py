@@ -202,7 +202,7 @@ def _finite_or_none(val: Any) -> Optional[float]:
     """``val`` as a finite float, or None when it is absent or not a number."""
     try:
         number = float(val)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError):  # best-effort: None is the documented answer for what is not a number
         return None
     return number if math.isfinite(number) else None
 
@@ -454,7 +454,7 @@ class DecodoProvider(ProxyProvider):
                 print(f"\n{'=' * 55}")
                 print(sub.summary())
                 print(f"{'=' * 55}")
-        except Exception as e:
+        except Exception as e:  # audit-exempt: log_only_except -- what is printed for the reader names the error
             _log.exception("Error fetching subscriptions: %s", e)
             print(f"  Error fetching subscriptions: {e}")
 
@@ -463,7 +463,7 @@ class DecodoProvider(ProxyProvider):
             try:
                 report = self.get_traffic(proxy_type=proxy_type, days=days, group_by=group_by)
                 print(report.summary(group_by))
-            except Exception as e:
+            except Exception as e:  # audit-exempt: log_only_except -- what is printed for the reader names the error
                 _log.exception("Error fetching traffic: %s", e)
                 print(f"  Error fetching traffic: {e}")
 

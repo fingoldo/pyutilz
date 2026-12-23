@@ -40,7 +40,7 @@ def _first_address(text: str) -> str:
     candidate = text.split(",")[0].strip()
     try:
         ipaddress.ip_address(candidate)
-    except ValueError:
+    except ValueError:  # best-effort: "?" is the documented answer for what is not an address
         return "?"
     return candidate
 
@@ -70,7 +70,7 @@ def parse_ip_response(text: str) -> str:
             # result. "?" is the same sentinel get_ip() already uses for "unreachable", so the caller
             # correctly treats this the same as every other unusable-response case.
             return _first_address(raw) if isinstance(raw, str) else "?"
-        except (_JSONDecodeError, ValueError) as exc:
+        except (_JSONDecodeError, ValueError) as exc:  # audit-exempt: non_neutral_except_fallback -- "?" is the documented answer for a text without an address
             _log.debug("parse_ip_response: the body looks like JSON and is not: %s: %s", type(exc).__name__, exc)
             return "?"
     # Checked here as well: a gateway or captive intermediary answering with an HTML error page

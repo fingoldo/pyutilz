@@ -110,7 +110,7 @@ def _is_listable(folder: Path) -> bool:
     try:
         with os.scandir(folder):
             return not folder.is_symlink()
-    except OSError:
+    except OSError:  # audit-exempt: non_neutral_except_fallback -- the caller logs the folders that are left out
         return False
 
 
@@ -184,7 +184,7 @@ def _is_sqlite(path: Path) -> bool:
     try:
         with closing(_open_read_only(path, timeout=0)) as con:
             con.execute("PRAGMA schema_version").fetchone()
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError:  # audit-exempt: non_neutral_except_fallback -- the header has said that it is a database
         return True  # locked right now, or it needs recovery first
     except sqlite3.DatabaseError as exc:
         logger.warning("%s has a SQLite header but SQLite refuses it (%s); it is copied byte for byte", path, exc)
@@ -452,7 +452,8 @@ def _write_checked(partial: Path, target: Path, data: _ByteSource, sha256: str) 
 
 def _stored_in_run(entry: Mapping[str, Any]) -> str:
     """The sortable date and run part of the name an entry is stored under."""
-    return PurePosixPath(entry.get("archive") or entry.get("object_key") or "").name.rpartition("-")[0]
+    stored = next((entry[key] for key in ("archive", "object_key") if entry.get(key)), "")
+    return PurePosixPath(stored).name.rpartition("-")[0]
 
 
 def _is_snapshot(rel: str, entry: Mapping[str, Any]) -> bool:

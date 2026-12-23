@@ -6,7 +6,6 @@ import logging
 import shutil
 import sqlite3
 import sys
-import time
 from contextlib import closing
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Tuple
@@ -177,7 +176,7 @@ def test_a_database_keeps_its_rows_whatever_it_is_called(name: str, live: Path, 
 @pytest.mark.parametrize(
     ("absolute", "uri"),
     [
-        ("D:/a b/C#/50%.db", "file:///D:/a%20b/C%23/50%25.db?mode=ro"),
+        ("D:/a b/C#/50%.db", "file:///D:/a%20b/C%23/50%25.db?mode=ro"),  # audit-exempt: hardcoded_absolute_path_in_test -- text to convert, not opened
         ("/srv/what?.db", "file:///srv/what%3F.db?mode=ro"),
         ("//host/share/x.db", "file:////host/share/x.db?mode=ro"),
     ],
@@ -213,16 +212,14 @@ def test_a_tree_snapshot_has_the_live_rows_and_no_logs(live: Path, tmp_path: Pat
 def test_a_database_that_stays_locked_is_skipped_and_the_rest_is_kept(
     live: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """`Connection.backup` retries a locked database for ever; one busy program must not stop the whole backup."""
+    """`Connection.backup` retries a locked database for ever; one busy program must not stop the whole backup, or this test until its time is up."""
     monkeypatch.setattr(ib, "LOCK_WAIT_SECONDS", 0.3)
     (live / "b.txt").write_bytes(b"kept")
     with closing(_connect(live / "a.db")) as con:
         _write(con, "x")
         con.execute("BEGIN EXCLUSIVE")
-        started = time.monotonic()
         with caplog.at_level("WARNING", logger=ib.__name__):
             manifest = _backup(live, tmp_path / "share", tmp_path)
-        assert time.monotonic() - started < 30
         con.execute("ROLLBACK")
     assert list(manifest) == ["d/b.txt"]
     assert [record.getMessage() for record in caplog.records] == [f"skipped 1 unreadable file(s) this run, e.g. {live / 'a.db'}: database is locked"]

@@ -61,6 +61,11 @@ class _RequestCtx:
     ratelimited_proxy_sleep_interval: int
     idempotent: bool
 
+    @property
+    def name(self) -> str:
+        """What a log line calls the request: the target that the caller has named, or else the address without the secrets in it."""
+        return self.target if self.target else redact_secrets(self.url)
+
 
 def _needs_new_session(b_use_proxy: bool) -> bool:
     """True when there is no session, when the present one was made without the proxy that is wanted now, or when it has used up its budget of requests."""
@@ -147,7 +152,7 @@ def _prepare_headers(
 
 def _pause(seconds: Optional[float]) -> None:
     """Sleep a random part of ``seconds``, so that requests do not come at a fixed pace; not at all for 0 or None."""
-    if seconds:
+    if seconds is not None and seconds > 0:
         _facade.sleep(seconds * _facade.random())  # nosec B311 - random jitter on a pause between requests, not security-sensitive
 
 
@@ -158,13 +163,13 @@ def _rotate_proxy(ctx: _RequestCtx, snap: _FetchSnapshot) -> None:
     the fault of the site, and an hour of trouble there would take every port of a small pool out of use for a day.
     """
     if ctx.verbose:
-        logger.warning("Seems to be a bad proxy. Receiving new proxy for %s", ctx.target)
+        logger.warning("Seems to be a bad proxy. Receiving new proxy for %s", ctx.name)
     if _facade.proxies is not snap.proxies:
         return
     try:
         new_proxies = _draw_proxy(snap.settings, avoid_port=_port_of(snap.proxies))
     except NoFreeProxyError as e:
-        logger.warning("The proxy for %s stays as it is: %s", ctx.target or redact_secrets(ctx.url), e)
+        logger.warning("The proxy for %s stays as it is: %s", ctx.name, e)
         return
     # Regression fix: this assignment used to write straight to the module global with no lock, unlike every OTHER
     # write to `proxies` in this file (see get_new_session/set_proxy) -- two threads hitting a bad proxy around the
@@ -220,7 +225,7 @@ def _handle_blocked(ctx: _RequestCtx, snap: _FetchSnapshot, last: bool) -> bool:
     _facade.was_blocked = True
     if last or ctx.quit_on_blocking:
         # This call sends nothing more, so the new session is left to the next one: getting a proxy for it can take as long as the blocked ones rest.
-        logger.warning("IP %s blocked for %s", _facade._redact_proxy_url((snap.proxies or {}).get("https")), ctx.target or redact_secrets(ctx.url))
+        logger.warning("IP %s blocked for %s", _facade._redact_proxy_url((snap.proxies or {}).get("https")), ctx.name)
         _facade.set_proxy_last_use_time(_facade.failed_dict, snap.proxies)
         _drop_session(snap.sess)
         return True
@@ -232,7 +237,7 @@ def _handle_blocked(ctx: _RequestCtx, snap: _FetchSnapshot, last: bool) -> bool:
     try:
         _facade.handle_blocking(ctx.target, b_random_ua=ctx.b_random_ua, b_use_proxy=ctx.b_use_proxy, proxies_used=snap.proxies)
     except NoFreeProxyError as e:
-        logger.warning("No other proxy for %s: %s", ctx.target or redact_secrets(ctx.url), e)
+        logger.warning("No other proxy for %s: %s", ctx.name, e)
         _drop_session(snap.sess)  # the next attempt then has to draw a proxy before it sends anything, so it cannot go out through the blocked one again
     return False
 

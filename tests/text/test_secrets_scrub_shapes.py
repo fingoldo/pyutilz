@@ -4,11 +4,10 @@
 of any service it is pushed to, would otherwise report them.
 """
 
-import time
-
 import pytest
 
 from pyutilz.text.secrets_scrub import CREDENTIAL_NAME_RE, redact_secrets, sanitize_dsn
+from tests.timing_support import best_seconds
 
 VALUE = "Zq7leaked"
 BS = "\\"
@@ -313,20 +312,10 @@ class TestLongTexts:
 
     @pytest.mark.parametrize(
         "unit",
-        ["a://b:", "a://b:c@", "password=", 'password="', "password='a ", "secret={", "secret=[ ", "secret={{}", "authorization: ", "'authorization:", "Bearer ", BS, BS + '"', _header() + "\n", "eyJaaaaaaaaa-", "a.b-c_d", " ", "\n"],
+        ["ab://c:", "ab://c:d@", "password=", 'password="', "password='a ", "secret={", "secret=[ ", "secret={{}", "authorization: ", "'authorization:", "Bearer ", BS, BS + '"', _header() + "\n", "eyJaaaaaaaaa-", "a.b-c_d", " ", "\n"],
         ids=repr,
     )
     def test_the_time_stays_within_reach_of_ordinary_text(self, unit):
         size = 100_000
-
-        def took(text: str) -> float:
-            """The best of three runs, in seconds."""
-            samples = []
-            for _ in range(3):
-                started = time.perf_counter()
-                redact_secrets(text)
-                samples.append(time.perf_counter() - started)
-            return min(samples)
-
-        ordinary = took("token of the request 12 was read: ok, " * (size // 38))
-        assert took(unit * (size // len(unit))) < 60 * ordinary
+        ordinary = best_seconds(lambda: redact_secrets("token of the request 12 was read: ok, " * (size // 38)))
+        assert best_seconds(lambda: redact_secrets(unit * (size // len(unit)))) < 60 * ordinary

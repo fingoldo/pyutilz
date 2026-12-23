@@ -93,7 +93,7 @@ def _ask(port: int, method: str = "GET", url: str = "http://site.example/a", bod
     try:
         connection.request(method, url, body=body or None, headers=headers or {})
         answer = connection.getresponse()
-        return answer.status, answer.read()
+        return answer.status, b"".join(answer)
     finally:
         connection.close()
 

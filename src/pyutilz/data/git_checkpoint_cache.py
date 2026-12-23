@@ -121,11 +121,11 @@ def _remove_leftover_logs(cache_path: Path, content: bytes) -> None:
 
     if not content.startswith(SQLITE_HEADER):
         return
-    for suffix in SQLITE_SIDECARS:
-        leftover = Path(f"{cache_path}{suffix}")
-        if leftover.is_file():
-            logger.warning("Removing %s: it belongs to the lost database, and SQLite would replay it into the restored one", leftover)
-            leftover.unlink()
+    leftovers = [path for path in (Path(f"{cache_path}{suffix}") for suffix in SQLITE_SIDECARS) if path.is_file()]
+    if leftovers:
+        logger.warning("Removing %s: left by the lost database, and SQLite would replay it into the restored one", ", ".join(map(str, leftovers)))
+    for leftover in leftovers:
+        leftover.unlink()
 
 
 def read_bytes_with_checkpoint_fallback(cache_path: Path, checkpoint_path: Path) -> bool:

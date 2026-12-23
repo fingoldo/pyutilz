@@ -119,7 +119,7 @@ def _log_skipped(failures: Dict[str, Optional[Exception]]) -> None:
         if error is not None:
             by_reason.setdefault(f"{type(error).__name__}: {error}", []).append(config)
     for reason, configs in by_reason.items():
-        logger.warning("Skipping config %s: %s", ", ".join(configs), reason)
+        logger.warning("Skipping config %s: %s", ", ".join(configs), reason)  # audit-exempt: unthrottled_hot_loop_log -- one line for all configs with the same error
 
 
 def _sweep_parquet_engine(

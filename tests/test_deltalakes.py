@@ -11,6 +11,7 @@ import pytest
 
 from pyutilz.database import deltalakes
 from pyutilz.database.deltalakes import is_local_path, safe_delta_write
+from tests.symlink_support import make_link
 
 
 @pytest.mark.parametrize(
@@ -78,12 +79,9 @@ class TestOneLockPerTable:
 
     def test_a_link_to_a_table_shares_its_lock(self, tmp_path, locks_taken):
         (tmp_path / "table").mkdir()
-        try:
-            (tmp_path / "link").symlink_to(tmp_path / "table", target_is_directory=True)
-        except OSError as e:
-            pytest.skip(f"this user may not create links: {e}")
+        link = make_link(tmp_path / "link", tmp_path / "table")
         safe_delta_write(str(tmp_path / "table"), lambda: None)
-        safe_delta_write(str(tmp_path / "link"), lambda: None)
+        safe_delta_write(str(link), lambda: None)
         assert len(set(locks_taken)) == 1
 
     def test_tables_of_the_same_name_in_two_folders_do_not_wait_for_each_other(self, tmp_path, locks_taken):

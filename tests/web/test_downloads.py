@@ -17,6 +17,7 @@ import requests
 import pyutilz.web.web as web
 from pyutilz.web.exceptions import UnsafeURLError
 from pyutilz.web.web import downloads
+from tests.symlink_support import make_link
 from tests.web_site_support import Reply, fresh_state, redirect, serve
 
 A, B, OTHER = "https://a.example/file", "https://a.example/moved/file", "https://b.example/file"
@@ -175,11 +176,7 @@ class TestTheFileOnDisk:
 
     def test_a_symbolic_link_stays_one(self, monkeypatch, tmp_path):
         (tmp_path / "target").write_bytes(b"older version")
-        link = tmp_path / "link"
-        try:
-            link.symlink_to(tmp_path / "target")
-        except OSError as e:
-            pytest.skip(f"this account may not create symbolic links: {e}")
+        link = make_link(tmp_path / "link", tmp_path / "target")
         serve(monkeypatch, [Reply(body=b"new version")])
         assert web.download_to_file(A, str(link)) is True
         assert link.is_symlink() and (tmp_path / "target").read_bytes() == b"new version"

@@ -17,6 +17,7 @@ from pyutilz.core.safe_pickle import safe_dump
 from pyutilz.core.serialization import atomic_write_bytes, serialize, unserialize
 from pyutilz.data import git_checkpoint_cache
 from pyutilz.text.strings.configfiles import read_config_file, write_config_file
+from tests.symlink_support import make_link
 
 posix_only = pytest.mark.skipif(sys.platform == "win32", reason="POSIX permission bits")
 windows_only = pytest.mark.skipif(sys.platform != "win32", reason="access rights and sharing of Windows")
@@ -267,11 +268,7 @@ class TestReplaceContent:
 
     def test_a_link_goes_on_pointing_to_its_file(self, tmp_path):
         (tmp_path / "file").write_bytes(b"old")
-        link = tmp_path / "link"
-        try:
-            link.symlink_to(tmp_path / "file")
-        except OSError as e:
-            pytest.skip(f"this account may not create symbolic links: {e}")
+        link = make_link(tmp_path / "link", tmp_path / "file")
         replace_content(link, b"new")
         assert link.is_symlink() and (tmp_path / "file").read_bytes() == b"new"
 

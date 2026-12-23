@@ -96,7 +96,7 @@ def _declared_length(resp: Any) -> Optional[int]:
         return None
     try:
         return int(headers.get("Content-Length"))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError):  # best-effort: None is the documented answer for a header that is absent or unreadable
         return None
 
 
@@ -321,7 +321,7 @@ class CachedHttpClient:
             self._throttle(url)
             try:
                 return self._open_and_read(url, headers, timeout)
-            except urllib.error.HTTPError as exc:
+            except urllib.error.HTTPError as exc:  # best-effort: the status is an answer too, and the caller gets it as "there is no document"
                 if exc.code not in _RETRYABLE_HTTP_CODES:
                     logger.debug("cached_client: HTTP %s for %s", exc.code, _shown(url))
                     return _Answer(final=400 <= exc.code < 500 and exc.code not in _REFUSALS_THAT_PASS)

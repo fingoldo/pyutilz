@@ -63,6 +63,11 @@ def is_credential_header(name: str) -> bool:
     return bool(CREDENTIAL_NAME_RE.search(name) or _KEY_HEADER_RE.search(name))
 
 
+def _port_of(address: urllib.parse.SplitResult) -> Optional[int]:
+    """The port that ``address`` names, or else the usual one of its scheme."""
+    return address.port if address.port is not None else _DEFAULT_PORTS.get(address.scheme.lower())
+
+
 def keeps_credentials(old_url: str, new_url: str) -> bool:
     """True when a redirect from ``old_url`` to ``new_url`` may take the caller's credentials along.
 
@@ -74,8 +79,8 @@ def keeps_credentials(old_url: str, new_url: str) -> bool:
     if old.hostname != new.hostname or (old_scheme != new_scheme and (old_scheme, new_scheme) != ("http", "https")):
         return False
     try:
-        old_port, new_port = old.port or _DEFAULT_PORTS.get(old_scheme), new.port or _DEFAULT_PORTS.get(new_scheme)
-    except ValueError:  # the server named a port that is not a number: nothing can be sent there anyway
+        old_port, new_port = _port_of(old), _port_of(new)
+    except ValueError:  # best-effort: the server named a port that is not a number, and nothing can be sent there anyway
         return False
     return old_port == new_port or (old_port, new_port) == (_DEFAULT_PORTS["http"], _DEFAULT_PORTS["https"])
 

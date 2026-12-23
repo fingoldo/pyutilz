@@ -8,6 +8,8 @@ of the whole process by those of gevent, and from then on a connection that one 
 connection pool of boto3 or redis that several threads share.
 """
 
+from __future__ import annotations
+
 import contextlib
 import http
 import os
@@ -142,10 +144,11 @@ def download_in_parallel(
             fetchable.append(sub_url)
     logger.info("Started crawling! nlinks=%d", len(fetchable))
     # pbar=tqdmu(urls_to_process)
-    with ThreadPoolExecutor(max_workers=nparallel_downloads or max(1, len(fetchable)), thread_name_prefix="download") as pool:
+    nthreads = nparallel_downloads if nparallel_downloads else max(1, len(fetchable))
+    with ThreadPoolExecutor(max_workers=nthreads, thread_name_prefix="download") as pool:
         # request_timeout: without one, a single stalled URL (server accepts the connection but never responds)
         # would block the whole batch, regardless of how many OTHER urls had already succeeded.
-        waiting: Deque["Future[Any]"] = deque(pool.submit(_open, sub_url, headers, request_timeout, False) for sub_url in fetchable)
+        waiting: Deque[Future[Any]] = deque(pool.submit(_open, sub_url, headers, request_timeout, False) for sub_url in fetchable)
         try:
             for sub_url in fetchable:
                 n_processed = n_processed + 1
@@ -160,7 +163,7 @@ def download_in_parallel(
     return errored_urls
 
 
-def _handle_parallel_response(answer: "Future[Any]", sub_url: str, func: Callable, errored_urls: List) -> None:
+def _handle_parallel_response(answer: Future[Any], sub_url: str, func: Callable, errored_urls: List) -> None:
     """Wait for one download and call ``func`` on HTTP 200; otherwise record ``sub_url`` in ``errored_urls`` and log the reason."""
     try:
         response = answer.result()

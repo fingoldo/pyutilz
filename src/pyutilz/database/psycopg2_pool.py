@@ -332,7 +332,7 @@ def get_connection_from_pool(dsn: str, pool_max: int = 8, _recovering: bool = Fa
     probed first, and replaced when it is dead; a new connection that does not answer either is replaced once before the error
     is raised. Thread-safe: ``ThreadedConnectionPool`` handles its own locking.
     """
-    while True:
+    while True:  # audit-exempt: busy_retry_loop -- every turn takes a dead connection out of the pool, and the second new one that fails ends it
         with _pool_lock:
             pool = _existing_pool(dsn, pool_max)
         if pool is None:
