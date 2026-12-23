@@ -3,7 +3,7 @@ and add the SSL mode and the schema search path only when those are given; both 
 the password as it was given; the cursor cache key is the cursor class name, suffixed for a named (server-side) cursor; only
 ``postgres`` and ``mysql`` are accepted as a database flavour; a failed attempt to connect leaves the old connection in place;
 and only inserts sent through the module's own engine skip duplicates. The tests that connect use the real driver against the
-server in ``conftest.py``."""
+server in ``tests/postgres_server_support.py``."""
 
 from __future__ import annotations
 
@@ -12,9 +12,9 @@ import sys
 from types import SimpleNamespace
 
 import pytest
-from conftest import in_a_forked_child, needs_fork
 
 from pyutilz.database.db import _common, connection
+from tests.postgres_server_support import in_a_forked_child, needs_fork
 
 psycopg2 = pytest.importorskip("psycopg2")
 sqlalchemy = pytest.importorskip("sqlalchemy")

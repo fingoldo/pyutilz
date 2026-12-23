@@ -1,21 +1,23 @@
 """Behaviour of ``pyutilz.database.db.execution``: a statement's field arguments are checked before it is built, a statement is
 sent again only when it certainly was not applied or when repeating it does no harm, cursors and pages of rows reach the caller
 complete, and settings, log rows and raw SQL through the engine arrive as documented. The classes that need a database use the
-real driver against the server in ``conftest.py``."""
+real driver against the server in ``tests/postgres_server_support.py``."""
 
 from __future__ import annotations
 
 import logging
+import select
+import socket
 import threading
 from unittest.mock import MagicMock
 
 import pytest
-from conftest import DROP, error
-
-from pyutilz.database.db import connection, execution
 
 psycopg2 = pytest.importorskip("psycopg2")
 sqlalchemy = pytest.importorskip("sqlalchemy")
+
+from pyutilz.database.db import connection, execution
+from tests.postgres_server_support import DROP, error
 
 
 class TestCommandArgs:
@@ -111,10 +113,55 @@ class TestALostConnection:
     def test_the_loss_of_a_transaction_is_reported_also_when_it_shows_before_the_statement(self, db, postgres, lose_connection):
         db.safe_execute("begin")
         lose_connection()
-        with pytest.raises((psycopg2.OperationalError, psycopg2.InterfaceError)):
+        with pytest.raises((psycopg2.DatabaseError, psycopg2.InterfaceError)):  # the class depends on whether libpq has noticed the loss
             db.safe_execute("insert into t(a) values (2)")
         assert db.safe_execute("select 6") == [(6,)]
         assert postgres.count("insert") == 0
+
+    def test_an_error_without_a_code_counts_as_a_loss_also_for_the_probe(self, db, postgres, monkeypatch):
+        """An old libpq that has not noticed the loss of the connection makes psycopg2 raise a plain ``DatabaseError``."""
+        db.safe_execute("select 5")
+        monkeypatch.setattr(connection, "_last_used_at", connection._last_used_at - connection._IDLE_PROBE_SECONDS - 1)
+        postgres.react("select 1", error(None))
+        assert db.safe_execute("insert into t(a) values (1)") == []
+        assert (postgres.count("insert"), len(postgres.logins)) == (1, 2)
+
+    def test_a_healthy_connection_stays_open_after_an_error_without_a_code(self, db, postgres):
+        db.safe_execute("begin")
+        postgres.react("insert", error(None))
+        with pytest.raises(psycopg2.DatabaseError):
+            db.safe_execute("insert into t(a) values (1)")
+        assert not db.conn.closed
+
+    @pytest.mark.parametrize(
+        ("status", "hung_up", "closed"),
+        [
+            pytest.param(psycopg2.extensions.TRANSACTION_STATUS_INTRANS, True, True, id="lost inside a transaction"),
+            pytest.param(psycopg2.extensions.TRANSACTION_STATUS_INTRANS, False, False, id="still there"),
+            pytest.param(psycopg2.extensions.TRANSACTION_STATUS_ACTIVE, True, False, id="another thread waits for an answer"),
+        ],
+    )
+    def test_a_lost_connection_that_the_driver_takes_for_open_is_closed(self, status, hung_up, closed):
+        class Connection:
+            closed = 0
+
+            def __init__(self, own_end):
+                self.fileno = own_end.fileno
+
+            def get_transaction_status(self):
+                return status
+
+            def close(self):
+                self.closed = 1
+
+        client, server = socket.socketpair()
+        with client, server:
+            if hung_up:
+                server.close()
+                assert select.select([client], [], [], 10)[0]
+            conn = Connection(client)
+            connection._close_if_dropped(conn)
+        assert bool(conn.closed) is closed
 
     def test_the_budget_also_bounds_the_attempts_to_reconnect(self, db, postgres, pauses):
         postgres.stop()
@@ -261,6 +308,14 @@ class TestSettings:
         db.read_db_settings(second)
         assert first == second == {"limit": 7}
 
+    def test_a_new_namespace_with_values_of_its_own_is_not_taken_for_an_earlier_one(self, db, settings):
+        """The earlier one was known by its address, which the next dict often gets."""
+        for _ in range(20):
+            namespace = {"limit": 1}
+            db.read_db_settings(namespace)
+            assert namespace == {"limit": 7}
+            del namespace
+
     def test_the_same_namespace_is_read_once_per_interval(self, db, settings):
         namespace = {}
         db.read_db_settings(namespace)
@@ -388,9 +443,13 @@ class TestExecuteAlchemy:
 
 class TestDataFrames:
     def test_a_sample_of_a_table_is_limited_and_may_be_filtered(self, db, postgres):
+        sqlglot = pytest.importorskip("sqlglot")
         postgres.results["FROM orders"] = (("id", "total"), [(5, 90)])
         assert db.showcase_table("orders", "total > 10", limit=3).to_dict("list") == {"id": [5], "total": [90]}
-        assert "SELECT * FROM orders WHERE total > 10 LIMIT 3" in postgres.statements
+        parsed = [sqlglot.parse_one(statement, dialect="postgres") for statement in postgres.statements if "orders" in statement]
+        (query,) = [each for each in parsed if each.find(sqlglot.exp.Table).name == "orders"]  # pandas also asks whether the text is the name of a table
+        assert query.args["where"].this == sqlglot.parse_one("total > 10")
+        assert query.args["limit"].expression == sqlglot.parse_one("3")
 
     def test_a_table_name_that_is_not_one_is_refused(self, db, postgres):
         with pytest.raises(ValueError):

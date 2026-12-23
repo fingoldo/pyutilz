@@ -115,6 +115,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `db.safe_execute` recognises a lost connection that an old libpq reports as an ordinary error, and opens a new one.
 - The extras `web` and `system` bring `setuptools` on Python 3.12 and later, where `undetected-chromedriver` and `GPUtil` could not be imported without `distutils`.
 - `polarslib`: the peak features of Decimal columns count no extra peaks in the streaming engine of polars, the default one of version 2.
 - `pandaslib.remove_constant_columns` and its siblings no longer take a varying column for a constant one of the same name.

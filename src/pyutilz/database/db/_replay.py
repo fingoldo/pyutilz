@@ -89,6 +89,17 @@ def is_cursor_collision(error: Exception, call: Call) -> bool:
     return getattr(error, "pgcode", None) == _DUPLICATE_CURSOR_CODE or ("cursor" in str(error) and "already exists" in str(error))
 
 
+def may_be_lost_connection(error: Exception) -> bool:
+    """True for every class of error that the loss of the connection can raise.
+
+    ``OperationalError`` and ``InterfaceError`` are the usual ones. When libpq has not noticed the loss itself, as before version 14
+    for some socket errors on Windows, psycopg2 raises a plain ``DatabaseError`` without an SQLSTATE code.
+    """
+    if isinstance(error, (OperationalError, InterfaceError)):
+        return True
+    return type(error) is psycopg2.DatabaseError and getattr(error, "pgcode", None) is None
+
+
 def outcome_of(error: Exception, call: Call, sent: bool, inside_transaction: bool) -> Outcome:
     """What ``error`` says about the statement; ``sent`` tells whether the driver was asked to send it at all.
 
@@ -97,7 +108,7 @@ def outcome_of(error: Exception, call: Call, sent: bool, inside_transaction: boo
     """
     if is_cursor_collision(error, call):
         return Outcome.NOT_APPLIED
-    if inside_transaction or not isinstance(error, (OperationalError, InterfaceError)):
+    if inside_transaction or not may_be_lost_connection(error):
         # The earlier statements of a transaction are gone with its connection; the rest of it must not be applied alone.
         return Outcome.FINAL
     if not sent or isinstance(error, InterfaceError):

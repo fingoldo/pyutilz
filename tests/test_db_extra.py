@@ -474,8 +474,10 @@ def test_get_cursor_cache_is_thread_local():
 
 def test_execute_alchemy_engine_has_no_execute_method():
     # Pins the actual SQLAlchemy 2.0 API shape this bug depended on.
-    from sqlalchemy import create_engine
+    from sqlalchemy import __version__, create_engine
 
+    if int(__version__.split(".")[0]) < 2:
+        pytest.skip("the engine of SQLAlchemy 1.4 still has the method")
     engine = create_engine("sqlite:///:memory:")
     assert not hasattr(engine, "execute")
 

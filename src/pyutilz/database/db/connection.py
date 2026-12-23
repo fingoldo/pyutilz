@@ -18,9 +18,8 @@ from ._common import (
     compiles,
     Insert,
     OnConflictDoNothing,
-    InterfaceError,
-    OperationalError,
 )
+from ._replay import may_be_lost_connection
 
 # PROJECT IDIOM for a re-export package's submodules (see the comment block in
 # pyutilz/data/pandaslib/frames.py):
@@ -359,15 +358,36 @@ def _is_usable(cur: Any) -> bool:
     return not getattr(cur, "closed", False) and getattr(cur, "connection", _facade.conn) is _facade.conn
 
 
+def _has_unasked_input(conn: Any) -> bool:
+    """True when something has arrived that nobody asked for, which is how a connection closed by the server looks.
+
+    While another thread waits for an answer it means nothing.
+    """
+    return conn.get_transaction_status() != psycopg2.extensions.TRANSACTION_STATUS_ACTIVE and bool(select.select([conn], [], [], 0)[0])
+
+
 def _may_be_dropped(conn: Any) -> bool:
     """True when the server or a firewall may have dropped the connection since its last statement.
 
-    Two signs are checked, without any traffic: nobody has used the connection for a while, or something has arrived that nobody
-    asked for, which is how a connection closed by the server looks. While another thread waits for an answer neither means anything.
+    Two signs are checked, without any traffic: nobody has used the connection for a while, or it has input that nobody asked for.
     """
     if _last_used_at is None or conn.get_transaction_status() == psycopg2.extensions.TRANSACTION_STATUS_ACTIVE:
         return False
-    return monotonic() - _last_used_at > _IDLE_PROBE_SECONDS or bool(select.select([conn], [], [], 0)[0])
+    return monotonic() - _last_used_at > _IDLE_PROBE_SECONDS or _has_unasked_input(conn)
+
+
+def _close_if_dropped(conn: Any) -> None:
+    """Close a connection that has failed although libpq still counts it as open.
+
+    Otherwise the transaction that was lost with it would seem to go on, and every later statement would be refused as a part of it.
+    """
+    if getattr(conn, "closed", True):
+        return
+    try:
+        if _has_unasked_input(conn):
+            conn.close()
+    except Exception as exc:
+        logger.debug("could not look at the state of the failed DB connection: %s", exc)
 
 
 def _probe_connection() -> None:
@@ -384,9 +404,9 @@ def _probe_connection() -> None:
             with _facade.conn.cursor() as probe:
                 probe.execute("select 1")
             _note_connection_used()
-    except (OperationalError, InterfaceError):
-        raise
     except Exception as exc:
+        if may_be_lost_connection(exc):
+            raise
         logger.debug("could not probe the DB connection: %s", exc)
 
 

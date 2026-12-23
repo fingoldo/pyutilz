@@ -3,8 +3,6 @@ and whether the statement may be sent once more. Nothing here talks to a databas
 
 from __future__ import annotations
 
-import time
-
 import pytest
 
 psycopg2 = pytest.importorskip("psycopg2")
@@ -12,6 +10,7 @@ from psycopg2 import errors, sql
 
 from pyutilz.database.db import _replay
 from pyutilz.database.db._replay import Call, Outcome
+from tests.timing_support import best_seconds
 
 
 def _call(statement="insert into t(a) values (1)", cursor_name=None, replay=None):
@@ -80,11 +79,11 @@ class TestOnlyReads:
     def test_a_column_that_only_contains_such_a_word_does_not_count(self):
         assert _replay.only_reads("select updated_at, deleted, insert_time from t") is True
 
-    @pytest.mark.parametrize("beginning", ["/* a */ " * 3000, "-- a\n" * 3000, "/*" + "*" * 3000, "(" * 3000, "/* " * 3000])
-    def test_a_long_beginning_is_read_in_linear_time(self, beginning):
-        started = time.perf_counter()
-        _replay.only_reads(beginning + "x")
-        assert time.perf_counter() - started < 1
+    @pytest.mark.parametrize("unit", ["/* a */ ", "-- a\n", "*", "(", "/* "])
+    def test_a_long_beginning_is_read_in_linear_time(self, unit):
+        size = 50_000
+        ordinary = best_seconds(lambda: _replay.only_reads("select " + "price, " * (size // 7)))
+        assert best_seconds(lambda: _replay.only_reads("/*" * (unit == "*") + unit * (size // len(unit)) + "x")) < 60 * ordinary
 
 
 class TestOutcome:
@@ -113,6 +112,14 @@ class TestOutcome:
     @pytest.mark.parametrize("error", [errors.UniqueViolation("duplicate key"), errors.UndefinedTable("no such table"), ValueError("bad value")])
     def test_any_other_error_is_final(self, error):
         assert _replay.outcome_of(error, _call(), True, False) is Outcome.FINAL
+
+    def test_a_loss_that_libpq_has_not_noticed_leaves_it_open_too(self):
+        """psycopg2 raises the base class of its errors then, without a code."""
+        assert _replay.outcome_of(psycopg2.DatabaseError("could not receive data from server"), _call(), True, False) is Outcome.UNKNOWN
+
+    def test_an_error_that_the_driver_finds_itself_is_final(self):
+        """It has no code either, but a class of its own."""
+        assert _replay.outcome_of(psycopg2.ProgrammingError("can't execute an empty query"), _call(""), True, False) is Outcome.FINAL
 
     @pytest.mark.parametrize("sent", [False, True])
     def test_inside_a_transaction_every_loss_is_final(self, sent):

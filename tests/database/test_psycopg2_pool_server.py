@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import psycopg2
 import pytest
-from conftest import error, in_a_forked_child, needs_fork
 from psycopg2.extensions import TRANSACTION_STATUS_IDLE
 
 from pyutilz.database import psycopg2_pool as pool_mod
 from pyutilz.database.psycopg2_pool import close_pool, get_connection, get_connection_from_pool, managed_connection, release_connection
+from tests.postgres_server_support import error, in_a_forked_child, needs_fork
 
 
 @pytest.fixture

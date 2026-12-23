@@ -27,8 +27,8 @@ from ._common import (
     sqlalchemy,
     PAGE_SIZE,
 )
-from ._replay import ROLLED_BACK_CODES, Call, Outcome, in_transaction, is_cursor_collision, may_repeat, outcome_of
-from .connection import _note_connection_used, _probe_connection, _reconnect_for_retry
+from ._replay import ROLLED_BACK_CODES, Call, Outcome, in_transaction, is_cursor_collision, may_be_lost_connection, may_repeat, outcome_of
+from .connection import _close_if_dropped, _note_connection_used, _probe_connection, _reconnect_for_retry
 from .sql_helpers import construct_templates_and_values, validate_sql_identifier
 
 # See the PROJECT IDIOM comment in connection.py: attribute access on the facade is what keeps the
@@ -126,8 +126,10 @@ def _execute_on_cursor(local_cur: Any, ex_type: str, statement: Any, data: Any, 
         execute_values(local_cur, statement, data, page_size=page_size)
 
 
-def _log_giving_up(error: Exception, call: Call, outcome: Outcome, attempts: int) -> None:
-    """Say why the statement is not sent again; the caller raises the error."""
+def _give_up(error: Exception, call: Call, conn: Any, outcome: Outcome, attempts: int) -> None:
+    """Say why the statement is not sent again, and leave no failed connection to the next one; the caller raises the error."""
+    if may_be_lost_connection(error) and getattr(error, "pgcode", None) is None:
+        _close_if_dropped(conn)
     if may_repeat(outcome, call):
         logger.error("Max retries (%s) exceeded for database operation (statement=%s): %s", attempts, call.preview, error)
     elif outcome is Outcome.UNKNOWN:
@@ -190,7 +192,7 @@ def _run_statement(call: Call, data: Any) -> Any:
                 _close_local_named_cursor(call.cursor_name, local_cur)
             outcome = outcome_of(e, call, sent, inside_transaction)
             if attempt >= attempts or not may_repeat(outcome, call):
-                _log_giving_up(e, call, outcome, attempts)
+                _give_up(e, call, conn, outcome, attempts)
                 raise
             logger.warning("Database operation failed, trying again (%s/%s) (statement=%s): %s", attempt, attempts, call.preview, e)
             _prepare_next_attempt(e, call, conn, attempts - attempt)
@@ -540,39 +542,43 @@ def db_command(
 
 
 class _SettingsRead(NamedTuple):
-    """One load of the ``settings`` table into a namespace."""
+    """One load of the ``settings`` table into a namespace. It holds the namespace itself: the id of a dict that is gone can pass to a new one."""
 
+    namespace: Dict[str, Any]
+    names_contain: Optional[str]
+    names: FrozenSet[str]
     read_at: datetime
     interval_minutes: float
-    names: FrozenSet[str]
+
+    def is_for(self, g: Dict[str, Any], settings_names_contains: Optional[str]) -> bool:
+        """True when this load went into ``g`` with the same filter on the names."""
+        return self.namespace is g and self.names_contain == settings_names_contains
 
     def is_older_than(self, minutes: float) -> bool:
         """True when the load is at least ``minutes`` old."""
         return (datetime.now(timezone.utc) - self.read_at).total_seconds() / 60 >= minutes
 
 
-# The last load into each namespace, by the id of the dict and the filter on the names.
-_settings_reads: Dict[Tuple[int, Optional[str]], _SettingsRead] = {}
+# The last load into each namespace with each filter.
+_settings_reads: List[_SettingsRead] = []
 
 
 def _settings_read_due(g: Dict[str, Any], interval_minutes: float, settings_names_contains: Optional[str]) -> bool:
-    """True when these settings were never loaded into ``g`` or the last load is at least ``interval_minutes`` old.
+    """True when these settings were never loaded into ``g``, the last load is at least ``interval_minutes`` old, or ``g`` has lost a name of it.
 
-    The id of a dict can pass to a new one, so an earlier load counts only while the names it brought are still in ``g``.
     Setting ``last_db_settings_read_at`` to None makes every namespace due again.
     """
     if _facade.last_db_settings_read_at is None:
         _settings_reads.clear()
-    last = _settings_reads.get((id(g), settings_names_contains))
+    last = next((read for read in _settings_reads if read.is_for(g, settings_names_contains)), None)
     return last is None or last.is_older_than(interval_minutes) or any(name not in g for name in last.names)
 
 
 def _remember_settings_read(g: Dict[str, Any], interval_minutes: float, settings_names_contains: Optional[str], names: FrozenSet[str]) -> None:
-    """Record a load, and forget those that have run out: their namespaces may be gone."""
-    for key in [key for key, read in _settings_reads.items() if read.is_older_than(read.interval_minutes)]:
-        del _settings_reads[key]
+    """Record a load, and forget those that have run out, so that their namespaces are not held for ever."""
     now_time = datetime.now(timezone.utc)
-    _settings_reads[(id(g), settings_names_contains)] = _SettingsRead(now_time, interval_minutes, names)
+    kept = [read for read in _settings_reads if not (read.is_for(g, settings_names_contains) or read.is_older_than(read.interval_minutes))]
+    _settings_reads[:] = [*kept, _SettingsRead(g, settings_names_contains, names, now_time, interval_minutes)]
     _facade.last_db_settings_read_at = now_time
 
 
@@ -655,7 +661,10 @@ _JSON_PATH_RE = re.compile(r"^(?:'[A-Za-z0-9_ .-]+'|[0-9]+)(?:->>?(?:'[A-Za-z0-9
 
 def _as_text(value: Any) -> str:
     """The text of ``value``; an object whose text is empty, such as an exception without arguments, is shown by its ``repr``."""
-    return value if isinstance(value, str) else str(value) or repr(value)
+    if isinstance(value, str):
+        return value
+    text = str(value)
+    return text if text else repr(value)
 
 
 def _storable(value: Any) -> Any:
@@ -667,7 +676,7 @@ def _storable(value: Any) -> Any:
             return _as_text(value)
         try:
             return jsonlib.dumps(value, default=str, non_str_keys=True)
-        except TypeError:  # a key that JSON does not know
+        except TypeError:  # best-effort: a dict with a key that JSON does not know is logged as text
             return str(value)
     return value
 

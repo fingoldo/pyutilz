@@ -22,6 +22,9 @@ _LOST = b""  # the command has run, but the connection breaks before its answer
 
 _NAMES_ON_THE_WIRE = {"incr": "INCRBY", "delete": "DEL"}  # of the methods of the client that send a command of another name
 
+# What the client itself asks: redis-py 4.0 for the list of commands when it is created, redis-py 8 for version 3 of the protocol on each connection.
+_ANSWERS_TO_THE_CLIENT = {"COMMAND": b"*0\r\n", "HELLO": b"%1\r\n$5\r\nproto\r\n:3\r\n"}
+
 
 def _wire_name(method_name: str) -> str:
     return _NAMES_ON_THE_WIRE.get(method_name, method_name.upper())
@@ -59,7 +62,7 @@ class FakeRedis:
                 command = words[0].decode().upper()
                 self.received.append(command)
                 prepared = self._reactions.get(command)
-                answer = prepared.pop(0) if prepared else b":1\r\n"
+                answer = prepared.pop(0) if prepared else _ANSWERS_TO_THE_CLIENT.get(command, b":1\r\n")
                 if answer == _LOST:
                     return
                 client.sendall(answer)
