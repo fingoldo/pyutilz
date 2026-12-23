@@ -29,10 +29,13 @@ step is worth more than the niceties of a real object store.
 
 from __future__ import annotations
 
+import http.client
+import io
 import logging
 import urllib.request
 from functools import lru_cache
 from typing import Any, Dict, Iterator, List
+from urllib.parse import quote, unquote
 
 from pyutilz.core import jsonlib
 
@@ -58,10 +61,15 @@ def is_public_folder_url(url: str) -> bool:
 
 
 def weblink_of(folder_url: str) -> str:
-    """The `<a>/<b>` weblink id inside a public-folder URL, which every API call below is keyed on."""
+    """The `<a>/<b>` weblink id inside a public-folder URL, which every API call below is keyed on.
+
+    For a folder inside the public one its path follows (`<a>/<b>/My folder`), decoded: a browser copies the address with `%20` in it. The query and
+    the fragment of a copied address are not part of it.
+    """
     if not is_public_folder_url(folder_url):
         raise ValueError(f"not a mail.ru public folder URL: {folder_url!r}")
-    return folder_url.split(PUBLIC_PREFIX, 1)[1].strip("/")
+    path = folder_url.split(PUBLIC_PREFIX, 1)[1].partition("#")[0].partition("?")[0]
+    return unquote(path).strip("/")
 
 
 def _get_json(url: str, timeout: int = 60) -> Dict[str, Any]:
@@ -88,18 +96,60 @@ def download_host() -> str:
 
 
 def public_file_url(folder_url: str, name: str) -> str:
-    """The URL a named file in a public folder actually lives at."""
-    return f"{download_host()}/{weblink_of(folder_url)}/{name}"
+    """The URL a named file in a public folder actually lives at. `name` is the plain name, as `list_public_folder` gives it; a `/` in it leads into a subfolder."""
+    return f"{download_host()}/{quote(weblink_of(folder_url))}/{quote(name)}"
+
+
+class _Body(io.RawIOBase):
+    """The body of a response, which has to be as long as announced.
+
+    `HTTPResponse.read(n)` answers `b""` after a connection that broke in the middle just as it does at the end, so a copy loop takes a part of a file
+    for the whole.
+    """
+
+    def __init__(self, response: Any) -> None:
+        super().__init__()
+        self.response = response
+
+    def readable(self) -> bool:
+        """Always True."""
+        return True
+
+    def readinto(self, buffer: Any) -> int:
+        """The next bytes of the body; raises `http.client.IncompleteRead` when the connection ends before the body does."""
+        count = int(self.response.readinto(buffer))
+        if not count and len(buffer) and self.response.length:
+            raise http.client.IncompleteRead(b"", self.response.length)
+        return count
+
+    def close(self) -> None:
+        """Close the response too."""
+        self.response.close()
+        super().close()
+
+
+class _PublicFile(io.BufferedReader):
+    """A response that is read through :class:`_Body`; whatever is not reading (`status`, `headers`, `geturl()`) is answered by the response itself."""
+
+    def __init__(self, response: Any) -> None:
+        super().__init__(_Body(response))
+        self._response = response
+
+    def __getattr__(self, name: str) -> Any:
+        """Everything that a reader does not have."""
+        if name == "_response":  # asked for before __init__ has set it
+            raise AttributeError(name)
+        return getattr(self._response, name)
 
 
 def open_public_file(folder_url: str, name: str, timeout: int = 600) -> Any:
     """Open one file from a public folder for streaming. The caller closes it; the response redirects once.
 
-    Returned as-is (an ``addinfourl``) so a caller can `shutil.copyfileobj` a multi-gigabyte object rather
-    than reading it into memory.
+    Returned as a stream (with the attributes of the response) so a caller can `shutil.copyfileobj` a multi-gigabyte object rather
+    than reading it into memory. A connection that breaks before the end of the file raises `http.client.IncompleteRead`, however the stream is read.
     """
     request = urllib.request.Request(public_file_url(folder_url, name), headers={"User-Agent": USER_AGENT})
-    return urlopen_checked(request, timeout=timeout)
+    return _PublicFile(urlopen_checked(request, timeout=timeout))
 
 
 def list_public_folder(folder_url: str, timeout: int = 60) -> List[Dict[str, Any]]:
@@ -113,15 +163,20 @@ def list_public_folder(folder_url: str, timeout: int = 60) -> List[Dict[str, Any
 
 def _iter_public_folder(folder_url: str, timeout: int) -> Iterator[Dict[str, Any]]:
     """The paging loop behind `list_public_folder`, kept separate so the public function returns a real list."""
-    weblink = weblink_of(folder_url)
+    weblink = quote(weblink_of(folder_url))
     offset = 0
+    previous: List[Dict[str, Any]] = []
     while True:
         body = _get_json(f"{FOLDER_API_URL}?weblink={weblink}&limit={_PAGE_LIMIT}&offset={offset}", timeout).get("body", {})
         page = body.get("list") or []
         if not page:
             return
+        if page == previous:
+            raise RuntimeError(f"mail.ru gave the same page of the folder {weblink!r} for offset {offset} as for the one before: its list cannot be read to the end")
         yield from page
+        previous = page
         offset += len(page)
-        counts = body.get("count") or {}
-        if offset >= int(counts.get("files", 0)) + int(counts.get("folders", 0)):
+        counts = body.get("count")
+        # Without a count the end is not known: only an empty page tells it.
+        if counts and offset >= int(counts.get("files", 0)) + int(counts.get("folders", 0)):
             return

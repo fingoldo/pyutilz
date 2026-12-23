@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Behaviour change
 
+- `cloud.connect_to_s3` returns None with a warning when the settings file lacks a credential; it used to connect with whatever AWS account the machine offers.
 - `web.browser.init` raises `TypeError` for a name that is not a setting; it used to accept it without effect.
 - `web.browser.LoginAndGetCookies` returns True only with every cookie of `required_cookies`; it repeats the login while one is missing and then raises.
 - `web.browser.ensure_session_is_valid` logs in again on the next call when the login failed.
@@ -104,6 +105,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `cloud.get_from_s3_or_cache`: a damaged zip no longer leaves a broken object that passes for the real one, and is not downloaded for ever.
+- `cloud.mailru`: names with a space, `#`, `?` or a letter outside ASCII lead to the right file.
+- `cloud.mailru.open_public_file` raises `IncompleteRead` when the connection breaks, instead of ending as if the file were complete.
 - `web.browser`: a proxy with a password works in current Chrome; its extension was no longer loaded, and Chrome connected without the proxy.
 - `web.browser`: `logout_signs` given as a text, as by default, is one sign; each of its letters counted before.
 - `web.browser` gives up when the browser dies 20 times in a row instead of starting it for ever.

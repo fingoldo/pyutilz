@@ -1,6 +1,8 @@
 """Regression tests for pyutilz.cloud.cloud (2026-07-21 audit fixes)."""
 
 import os
+import shutil
+import zipfile
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -35,26 +37,27 @@ class TestConnectToS3CredentialFix:
         assert captured["aws_access_key_id"] == "AKIAEXAMPLE"
         assert captured["aws_secret_access_key"] == "supersecret"  # pragma: allowlist secret
 
-    def test_missing_section_passes_none_credentials_not_a_crash(self, tmp_path):
-        """read_config_file() returns True even when the requested section/file has nothing to
-        read (each missing variable is individually caught and set to None) -- connect_to_s3()
-        must not crash in that case; it legitimately falls back to boto3's own ambient
-        credential resolution (env vars / ~/.aws/credentials / IAM role) with (None, None)."""
-        captured = {}
-
-        class _FakeSession:
-            def __init__(self, aws_access_key_id=None, aws_secret_access_key=None):
-                captured["aws_access_key_id"] = aws_access_key_id
-                captured["aws_secret_access_key"] = aws_secret_access_key
-
-            def resource(self, name):
-                return MagicMock()
-
-        with patch("boto3.Session", _FakeSession):
-            cloud_mod.connect_to_s3(file=str(tmp_path / "does_not_exist.ini"))
-
-        assert captured["aws_access_key_id"] is None
-        assert captured["aws_secret_access_key"] is None
+    @pytest.mark.parametrize(
+        ("settings", "named"),
+        [
+            (None, "no aws_access_key_id and no aws_secret_access_key"),
+            ("[OTHER]\nkey = 1\n", "no aws_access_key_id and no aws_secret_access_key"),
+            ("[S3]\naws_access_key_id = AKIAEXAMPLE\n", "no aws_secret_access_key"),
+            ("[S3]\naws_access_key_id =\naws_secret_access_key = supersecret\n", "no aws_access_key_id"),
+        ],
+        ids=["no file", "no section", "one of the two", "an empty one"],
+    )
+    def test_without_both_credentials_it_does_not_connect(self, tmp_path, monkeypatch, caplog, settings, named):
+        """Session(None, None) takes whatever account the machine has at hand, so a misnamed file would have the program work in another account."""
+        ini_path = tmp_path / "settings.ini"
+        if settings is not None:
+            ini_path.write_text(settings)
+        monkeypatch.setattr(cloud_mod, "s3", "the client from before")
+        with patch("boto3.Session", side_effect=AssertionError("connected all the same")), caplog.at_level(_logging.WARNING, logger=cloud_mod.logger.name):
+            assert cloud_mod.connect_to_s3(file=str(ini_path)) is None
+        assert cloud_mod.s3 is None
+        assert f"Not connected to S3: {named} in section [S3] of {ini_path}" in caplog.messages
+        assert "supersecret" not in caplog.text and "AKIAEXAMPLE" not in caplog.text
 
 
 class TestS3FileExists:
@@ -239,6 +242,7 @@ class TestGetFromS3OrCacheRetryBudget:
                 f.write(b"ok")
 
         monkeypatch.setattr(cloud_mod, "_download_model_from_s3", _download)
+        monkeypatch.setattr(cloud_mod, "s3", MagicMock())
         return sleep_calls, attempts, local
 
     def test_the_budget_is_exactly_five_consecutive_failures(self, monkeypatch, tmp_path):
@@ -317,19 +321,27 @@ class TestDownloadModelFromS3:
 
 
 class TestUnpackLocalZip:
-    def test_the_archive_is_unpacked_into_temp_dir_from_its_zip_path(self, tmp_path, monkeypatch):
-        local = str(tmp_path / "model")
-        open(local + ".zip", "wb").close()
-        seen = []
+    def test_the_archive_is_unpacked_into_temp_dir_from_its_zip_path(self, tmp_path):
+        """What is in the folder already stays, a file of the same name is replaced, and nothing but the content of the archive is added."""
+        folder = tmp_path / "models"
+        (folder / "parts").mkdir(parents=True)
+        (folder / "parts" / "old").write_text("old")
+        (folder / "parts" / "b").write_text("old b")
+        with zipfile.ZipFile(tmp_path / "model.zip", "w") as archive:
+            for name in ("model", "parts/a", "parts/b", "more/c"):
+                archive.writestr(name, f"new {name}")
+        os.rename(tmp_path / "model.zip", folder / "model.zip")
+        assert cloud_mod._unpack_local_zip(str(folder / "model"), "models/model.zip", str(folder)) is None
+        found = {path.relative_to(folder).as_posix(): path.read_text() for path in folder.rglob("*") if path.is_file()}
+        assert found == {"model": "new model", "parts/a": "new parts/a", "parts/b": "new parts/b", "parts/old": "old", "more/c": "new more/c"}
+        assert sorted(os.listdir(folder)) == ["model", "more", "parts"]
 
-        def _unpack(archive, dest):
-            seen.append((archive, dest))
-            open(local, "wb").close()
-
-        monkeypatch.setattr("shutil.unpack_archive", _unpack)
-        cloud_mod._unpack_local_zip(local, "models/model.zip", str(tmp_path))
-        assert seen == [(local + ".zip", str(tmp_path))]
-        assert not os.path.exists(local + ".zip")
+    def test_a_folder_that_does_not_exist_yet_is_made(self, tmp_path):
+        with zipfile.ZipFile(tmp_path / "model.zip", "w") as archive:
+            archive.writestr("inner", "data")
+        with pytest.raises(FileNotFoundError, match="check the archive layout"):
+            cloud_mod._unpack_local_zip(str(tmp_path / "model"), "models/model.zip", str(tmp_path / "new" / "folder"))
+        assert (tmp_path / "new" / "folder" / "inner").read_text() == "data"
 
     def test_a_successful_unpack_logs_the_archive_path(self, tmp_path, monkeypatch, caplog):
         local = str(tmp_path / "model")
@@ -381,10 +393,11 @@ class TestUnpackLocalZip:
             raise OSError("locked")
 
         monkeypatch.setattr(os, "remove", _no_remove)
-        with caplog.at_level(_logging.ERROR, logger=cloud_mod.logger.name):
-            cloud_mod._unpack_local_zip(local, "models/model.zip", str(tmp_path))
-        assert sleeps == [10]
-        assert f"Could not remove corrupted archive {local}.zip: locked" in [r.getMessage() for r in caplog.records]
+        monkeypatch.setattr(cloud_mod, "S3_BUCKET_NAME", "mybucket")
+        with caplog.at_level(_logging.ERROR, logger=cloud_mod.logger.name), pytest.raises(RuntimeError, match="after 5 archives that cannot be unpacked"):
+            cloud_mod.get_from_s3_or_cache(local, "models/model.zip", str(tmp_path))
+        assert sleeps == [10] * 4
+        assert [r.getMessage() for r in caplog.records].count(f"Could not remove corrupted archive {local}.zip: locked") == 5
 
 
 class TestGetFromS3OrCacheEntry:
@@ -410,6 +423,7 @@ class TestGetFromS3OrCacheEntry:
     def test_a_download_passes_its_arguments_in_order(self, monkeypatch, tmp_path):
         monkeypatch.setattr(cloud_mod, "S3_BUCKET_NAME", "mybucket")
         seen = []
+        monkeypatch.setattr(cloud_mod, "s3", MagicMock())
         monkeypatch.setattr(cloud_mod, "_download_model_from_s3", lambda local, key, bucket: seen.append((local, key, bucket)) or open(local, "wb").close())
         local = str(tmp_path / "model.bin")
         cloud_mod.get_from_s3_or_cache(local, "models/model.bin", str(tmp_path))
@@ -441,3 +455,83 @@ class TestRemainingBranches:
         cloud_mod._unpack_local_zip(local, "models/model.bin", str(tmp_path))
         assert unpacked == []
         assert os.path.exists(local + ".zip")
+
+
+class TestADamagedArchive:
+    """What the bucket holds under a zip key is not always a sound archive."""
+
+    @pytest.fixture
+    def bucket(self, monkeypatch):
+        """A bucket that gives the prepared bodies one after another, the last one again and again; keeps the downloads and the pauses."""
+
+        class _Bucket:
+            def __init__(self):
+                self.bodies, self.downloads, self.pauses = [], 0, []
+
+            def download_file(self, Bucket, Key, Filename):
+                self.downloads += 1
+                assert self.downloads < 50, "it downloads for ever"
+                with open(Filename, "wb") as f:
+                    f.write(self.bodies[min(self.downloads, len(self.bodies)) - 1])
+
+        served = _Bucket()
+        fake = MagicMock()
+        fake.meta.client.download_file.side_effect = served.download_file
+        monkeypatch.setattr(cloud_mod, "s3", fake)
+        monkeypatch.setattr(cloud_mod, "S3_BUCKET_NAME", "mybucket")
+        monkeypatch.setattr(cloud_mod, "sleep", served.pauses.append)
+        return served
+
+    @staticmethod
+    def _archive(tmp_path, content, damaged):
+        """An archive with one file; ``damaged`` changes one byte in the middle of it, which its checksum gives away."""
+        path = tmp_path / "source.zip"
+        with zipfile.ZipFile(path, "w", zipfile.ZIP_STORED) as archive:
+            archive.writestr("model", content)
+        body = bytearray(path.read_bytes())
+        path.unlink()
+        if damaged:
+            body[len(body) // 2] ^= 0xFF
+        return bytes(body)
+
+    @pytest.mark.parametrize("damage", ["not an archive", "a file with a wrong checksum"])
+    def test_it_ends_in_an_error_and_leaves_no_object(self, bucket, tmp_path, damage):
+        """Every download succeeds, so the budget for failed downloads never ran out. And the file with the wrong checksum stayed where the object
+        belongs, empty, so that the call ended as if all were well."""
+        bucket.bodies = [b"cut short" if damage == "not an archive" else self._archive(tmp_path, b"m" * 200_000, damaged=True)]
+        cache = tmp_path / "cache"
+        cache.mkdir()
+        with pytest.raises(RuntimeError) as info:
+            cloud_mod.get_from_s3_or_cache(str(cache / "model"), "models/model.zip", str(cache))
+        assert str(info.value) == "Giving up on 'models/model.zip' from bucket 'mybucket' after 5 archives that cannot be unpacked"
+        assert isinstance(info.value.__cause__, (zipfile.BadZipFile, shutil.ReadError))
+        assert (bucket.downloads, bucket.pauses) == (5, [10] * 4)
+        assert os.listdir(cache) == []
+
+    def test_a_sound_archive_that_comes_later_is_used(self, bucket, tmp_path):
+        bucket.bodies = [self._archive(tmp_path, b"model", damaged=damaged) for damaged in (True, False)]
+        cache = tmp_path / "cache"
+        cache.mkdir()
+        cloud_mod.get_from_s3_or_cache(str(cache / "model"), "models/model.zip", str(cache))
+        assert (cache / "model").read_bytes() == b"model"
+        assert (bucket.downloads, bucket.pauses, os.listdir(cache)) == (2, [10], ["model"])
+
+
+class TestWithoutAConnection:
+    @pytest.fixture(autouse=True)
+    def _not_connected(self, monkeypatch):
+        monkeypatch.setattr(cloud_mod, "s3", None)
+        monkeypatch.setattr(cloud_mod, "S3_BUCKET_NAME", "mybucket")
+        monkeypatch.setattr(cloud_mod, "sleep", lambda _s: pytest.fail("it waits although no attempt can succeed"))
+
+    def test_a_download_is_refused_at_once(self, tmp_path):
+        with pytest.raises(RuntimeError, match=r"call connect_to_s3\(\) first"):
+            cloud_mod.get_from_s3_or_cache(str(tmp_path / "model"), "models/model", str(tmp_path))
+
+    def test_what_is_there_already_needs_none(self, tmp_path):
+        (tmp_path / "ready").write_text("here")
+        cloud_mod.get_from_s3_or_cache(str(tmp_path / "ready"), "models/ready", str(tmp_path))
+        with zipfile.ZipFile(tmp_path / "model.zip", "w") as archive:
+            archive.writestr("model", "from the archive")
+        cloud_mod.get_from_s3_or_cache(str(tmp_path / "model"), "models/model.zip", str(tmp_path))
+        assert (tmp_path / "model").read_text() == "from the archive"

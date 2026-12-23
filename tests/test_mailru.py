@@ -7,8 +7,13 @@ worth pinning is the URL shape and the paging, not mail.ru's uptime.
 
 from __future__ import annotations
 
+import http.client
+import io
+import shutil
+
 from pyutilz.core import jsonlib
 from typing import Any, Dict, List
+from urllib.parse import unquote, urlsplit
 
 import pytest
 
@@ -36,6 +41,24 @@ def _stub_json(monkeypatch: pytest.MonkeyPatch, responses: Dict[str, Dict[str, A
 
     monkeypatch.setattr(mailru, "_get_json", _fake)
     return asked
+
+
+class _Socket:
+    """The receiving end of a connection on which everything has already arrived."""
+
+    def __init__(self, data: bytes) -> None:
+        self._data = data
+
+    def makefile(self, *_args: Any, **_kwargs: Any) -> io.BytesIO:
+        return io.BytesIO(self._data)
+
+
+def _reply(body: bytes = b"", length: Any = None) -> http.client.HTTPResponse:
+    """A real response that announces ``length`` bytes (as many as there are, unless told otherwise) and then sends ``body``."""
+    head = f"HTTP/1.1 200 OK\r\nContent-Length: {len(body) if length is None else length}\r\nX-Object: 7\r\n\r\n"
+    response = http.client.HTTPResponse(_Socket(head.encode() + body))  # type: ignore[arg-type]  # needs no more of a socket than makefile()
+    response.begin()
+    return response
 
 
 def test_the_download_url_goes_through_the_dispatcher_host(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -98,14 +121,14 @@ def test_the_agent_header_is_set_because_the_cdn_refuses_requests_without_one(mo
     captured: Dict[str, Any] = {}
     _stub_json(monkeypatch, {"dispatcher": {"body": {"weblink_get": [{"url": "https://host/x"}]}}})
 
-    def _fake_urlopen(request: Any, timeout: int = 0) -> str:  # unused-ok: fake keeps the real API signature (timeout accepted, nothing to wait on in-memory)
+    def _fake_urlopen(request: Any, timeout: int = 0) -> http.client.HTTPResponse:  # unused-ok: fake keeps the real API signature (timeout accepted, nothing to wait on in-memory)
         captured["headers"] = dict(request.headers)
-        return "response"
+        return _reply(b"content")
 
     # The module that CALLS, not `urllib` itself: `mailru` binds `urlopen_checked` at import time, so
     # patching the guard's own module would leave this call on the real one.
     monkeypatch.setattr(mailru, "urlopen_checked", _fake_urlopen)
-    assert mailru.open_public_file(FOLDER, "a.tar.gz") == "response"
+    assert mailru.open_public_file(FOLDER, "a.tar.gz").read() == b"content"
     assert captured["headers"].get("User-agent") == mailru.USER_AGENT
 
 
@@ -166,7 +189,7 @@ class TestRequestsPinnedExactly:
         assert timeouts == [60]
 
         seen: List[int] = []
-        monkeypatch.setattr(mailru, "urlopen_checked", lambda request, timeout=0: seen.append(timeout))
+        monkeypatch.setattr(mailru, "urlopen_checked", lambda request, timeout=0: seen.append(timeout) or _reply())
         _stub_json(monkeypatch, {"dispatcher": {"body": {"weblink_get": [{"url": "https://host/x"}]}}})
         mailru.open_public_file(FOLDER, "a.tar.gz")
         assert seen == [600]
@@ -233,3 +256,84 @@ class TestPagingStopCondition:
         asked = _stub_json(monkeypatch, {"folder": {"body": {"list": [{"name": f"d{i}"} for i in range(3)], "count": {"folders": 3}}}})
         assert len(mailru.list_public_folder(FOLDER)) == 3
         assert len(asked) == 1
+
+    def test_without_a_count_only_an_empty_page_is_the_end(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """A missing count was read as zero, so a folder of 510 files was listed as 500 without a word."""
+        pages = [[{"name": f"f{i}"} for i in range(500)], [{"name": f"g{i}"} for i in range(10)], []]
+        monkeypatch.setattr(mailru, "_get_json", lambda url, timeout=60: {"body": {"list": pages.pop(0)}})
+        assert len(mailru.list_public_folder(FOLDER)) == 510
+        assert pages == []
+
+    def test_a_server_that_gives_the_same_page_for_ever_is_not_asked_for_ever(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        asked = _stub_json(monkeypatch, {"folder": {"body": {"list": [{"name": "a"}]}}})
+        with pytest.raises(RuntimeError, match="the same page"):
+            mailru.list_public_folder(FOLDER)
+        assert len(asked) == 2
+
+
+class TestNames:
+    """File and folder names are free text, and an address is not."""
+
+    @pytest.mark.parametrize("name", ["data set.tar", "part#1.tar", "what?.txt", "100% sure.txt", "%20.txt", "a+b&c=d.txt", "\u043e\u0442\u0447\u0451\u0442.pdf", "sub/file.txt"])
+    def test_the_address_leads_to_the_file_of_that_name(self, monkeypatch: pytest.MonkeyPatch, name: str) -> None:
+        """A space or a Cyrillic letter made the request fail, and what follows a # or a ? never reached the server."""
+        _stub_json(monkeypatch, {"dispatcher": {"body": {"weblink_get": [{"url": "https://host/x"}]}}})
+        url = mailru.public_file_url(FOLDER, name)
+        parts = urlsplit(url)
+        assert (parts.query, parts.fragment) == ("", "")
+        assert unquote(parts.path) == f"/x/oxLS/4ZnDN8UJw/{name}"
+        assert url.isascii() and " " not in url
+
+    @pytest.mark.parametrize("tail", ["?weblink=x", "#list", "/?from=mail#top"])
+    def test_what_a_copied_link_carries_along_is_left_out(self, tail: str) -> None:
+        assert mailru.weblink_of(FOLDER + tail) == "oxLS/4ZnDN8UJw"
+
+    @pytest.mark.parametrize("folder", ["My%20folder%20%26%20more", "My folder & more"])
+    def test_a_folder_inside_the_public_one(self, monkeypatch: pytest.MonkeyPatch, folder: str) -> None:
+        """Copied from the browser or typed by hand, the address means the same folder, and the & in its name is not the next parameter."""
+        asked = _stub_json(monkeypatch, {"dispatcher": {"body": {"weblink_get": [{"url": "https://host/x"}]}}, "folder?": {"body": {"list": []}}})
+        assert mailru.weblink_of(f"{FOLDER}/{folder}") == "oxLS/4ZnDN8UJw/My folder & more"
+        assert mailru.public_file_url(f"{FOLDER}/{folder}", "a") == "https://host/x/oxLS/4ZnDN8UJw/My%20folder%20%26%20more/a"
+        mailru.list_public_folder(f"{FOLDER}/{folder}")
+        assert asked[-1] == "https://cloud.mail.ru/api/v2/folder?weblink=oxLS/4ZnDN8UJw/My%20folder%20%26%20more&limit=500&offset=0"
+
+
+class TestTheBodyOfAFile:
+    @pytest.fixture
+    def opened(self, monkeypatch: pytest.MonkeyPatch) -> Any:
+        """Opens a public file whose response is the given one."""
+        _stub_json(monkeypatch, {"dispatcher": {"body": {"weblink_get": [{"url": "https://host/x"}]}}})
+
+        def _open(response: http.client.HTTPResponse) -> Any:
+            monkeypatch.setattr(mailru, "urlopen_checked", lambda request, timeout=0: response)
+            return mailru.open_public_file(FOLDER, "a.tar.gz")
+
+        return _open
+
+    @pytest.mark.parametrize(
+        "read",
+        [
+            lambda f: shutil.copyfileobj(f, io.BytesIO()),
+            lambda f: f.read(),
+            lambda f: [f.read(4096) for _ in range(100)],
+            lambda f: [f.read1(4096) for _ in range(100)],
+            list,
+        ],
+        ids=["copyfileobj", "read", "read(n)", "read1", "lines"],
+    )
+    def test_a_connection_that_breaks_in_the_middle_is_an_error(self, opened: Any, read: Any) -> None:
+        """``shutil.copyfileobj``, which the docstring recommends, ended without an error after a part of the file."""
+        with opened(_reply(b"line\n" * 5000, length=1_000_000)) as stream, pytest.raises(http.client.IncompleteRead) as info:
+            read(stream)
+        assert info.value.expected == 975_000
+
+    def test_a_whole_file_arrives_and_the_response_stays_at_hand(self, opened: Any) -> None:
+        body, copy, response = bytes(range(256)) * 1000, io.BytesIO(), None
+        response = _reply(body)
+        with opened(response) as stream:
+            shutil.copyfileobj(stream, copy)
+            assert (stream.status, stream.headers["X-Object"], stream.getheader("X-Object")) == (200, "7", "7")
+            with pytest.raises(AttributeError):
+                stream.no_such_thing
+        assert copy.getvalue() == body
+        assert response.isclosed() and stream.closed
