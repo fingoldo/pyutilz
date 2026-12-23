@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Behaviour change
 
+- `web.get_url(b_use_proxy=False)` no longer goes through the proxy that `set_proxy` has configured.
+- `web.get_url` returns the first 2xx answer (201, 202, 204) instead of sending the request again, unless the status is in one of its lists.
+- `web.set_proxy` and `make_proxies_dict` percent-encode the user name and the password themselves; pass them unencoded.
+- `web.download_to_file` leaves an older file in place when the download fails.
+- `web` downloads send nothing to an http address after https, and no credential headers to another host.
+- `pyutilz.web.timeout`, `proxies`, `was_blocked` and the like now show the present state, and setting them takes effect.
+- `web.get_external_ip` returns nothing but an IP address; a page that a provider sends instead is skipped.
 - `CachedHttpClient` no longer stores an outage, a 429 or 5xx, a 401 or 403 or an oversized body as "no result"; delete such old entries.
 - `url_guard.urlopen_checked`: credentials no longer follow a redirect from https to http, nor `X-Api-Key` and similar headers one to another host or port.
 - `redislib.rexecute` no longer repeats `incr`, `rpush`, `lpop`, `eval` and the like when only the answer was lost; `replay=True` allows it.
@@ -29,6 +36,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `web.set_params(m_max_proxy_wait_seconds=...)` limits the wait for a free proxy; then `web.exceptions.NoFreeProxyError` is raised.
+- `text.secrets_scrub.log_excerpt` masks secrets in a text and cuts it for a log line.
 - `core.retry_after.retry_after_seconds`; `web.url_guard.is_credential_header`, `keeps_credentials` and `urlopen_checked(secret_headers=...)`.
 - `db.regjobs_progress` and `regjobs_finalize` accept `taken_by`: a node that has lost its claim changes nothing and gets an empty result.
 - `polarslib.cast_f64_to_f32(exclude=...)` leaves columns as they are; `build_aggregate_features_polars(fragile_features=[])` fills the list with the names of features that can be undefined.
@@ -84,6 +93,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `web.get_url` and the downloads no longer accept a body cut short when urllib3 1.26 is installed.
+- `web.get_url` no longer writes passwords and keys of the parameters and the body to the log.
+- `web.get_url` goes on through another port after a timeout, and `proxy_max_port` is drawn as well.
+- `web.get_ipinfo(use_urllib=True)` returns None for an answer that is not JSON instead of raising.
 - `CachedHttpClient`: a body cut short is asked for again instead of being cached as the whole document or ending the batch.
 - `CachedHttpClient` reads a page in the encoding that the server or the page names, and JSON that starts with a byte order mark.
 - `CachedHttpClient`: a damaged cache entry, an address that cannot be sent and a redirect to another scheme no longer raise.

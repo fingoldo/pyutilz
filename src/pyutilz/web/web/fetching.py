@@ -2,7 +2,6 @@
 rotation (``get_new_session``) and block-handling (``handle_blocking``) it drives."""
 
 import http
-import warnings
 from dataclasses import dataclass as _dataclass
 from typing import TYPE_CHECKING, Any, NamedTuple as _NamedTuple, Optional, Sequence
 
@@ -12,25 +11,30 @@ from typing import TYPE_CHECKING, Any, NamedTuple as _NamedTuple, Optional, Sequ
 if TYPE_CHECKING:  # runtime calls go through _facade.requests
     import requests
 
-from ._common import logger
+from pyutilz.text.secrets_scrub import log_excerpt, redact_secrets
+
+from ..exceptions import NoFreeProxyError, WebError
+from ._common import _close_session, _missing_bytes, logger
+from .proxy_pool import _draw_proxy, _port_of, _ProxySettings, _settings_in_force
 
 # See ipinfo.py for why the parent is reached through `import <parent> as _facade`.
 import pyutilz.web.web as _facade
+
+# What ``b_random_ua=True`` sends. It is the same every time: a browser that was current when it was written, in place of the "python-requests" that many
+# sites refuse.
+_BROWSER_USER_AGENT = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_9_2) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/52.0.2762.73 Safari/537.36"
+
+# Words in the text of an exception that point at the proxy, or at a connection that another proxy may not lose.
+_PROXY_TROUBLE = ("proxy", "timed out", "bad handshake", "connection broken", "sslerror")
 
 
 class _FetchSnapshot(_NamedTuple):
     """Module-state values captured under ``_state_lock`` for one attempt of ``get_url``."""
 
-    sess: Any
-    proxies: Optional[dict]
-    headers: Optional[dict]
-    proxy_user: Optional[str]
-    proxy_pass: Optional[str]
-    proxy_server: Optional[str]
-    proxy_min_port: Optional[int]
-    proxy_max_port: Optional[int]
-    proxy_port: Optional[int]
-    proxy_type: Optional[str]
+    sess: Any = None
+    proxies: Optional[dict] = None  # what the request goes through: None when the caller wants no proxy
+    headers: Optional[dict] = None
+    settings: _ProxySettings = _ProxySettings()
 
 
 @_dataclass(frozen=True)
@@ -56,12 +60,24 @@ class _RequestCtx:
     ratelimited_proxy_sleep_interval: int
 
 
+def _needs_new_session(b_use_proxy: bool) -> bool:
+    """True when there is no session, when the present one was made without the proxy that is wanted now, or when it has used up its budget of requests."""
+    with _facade._state_lock:
+        if _facade.sess is None or (b_use_proxy and _facade.proxy_server and _facade.proxies is None):
+            return True
+        return bool((_facade.max_ip_queries or 0) > 0 and _facade.num_ip_queries > _facade.cur_max_ip_queries)
+
+
 def _ensure_session(b_random_ua: bool, b_use_proxy: bool) -> None:
     """Create a new session when none exists or the per-session IP-query budget is spent."""
     # We are trying to fetch some url. Do we need to create new proxy session?
-    with _facade._state_lock:
-        need_new_session = _facade.sess is None or ((_facade.max_ip_queries or 0) > 0 and _facade.num_ip_queries > _facade.cur_max_ip_queries)
-    if need_new_session:
+    if not _needs_new_session(b_use_proxy):
+        return
+    # One thread at a time: of all those that find the budget spent, the first makes the session and the others go on with it. Without the lock each of
+    # them drew a proxy and closed the session of the one before.
+    with _facade._rotation_lock:
+        if not _needs_new_session(b_use_proxy):
+            return
         # If there is no session yet or we have downloaded too many items within current session already
         _facade.get_new_session(b_random_ua=b_random_ua, b_use_proxy=b_use_proxy)
         if (_facade.max_ip_queries or 0) > 0:
@@ -72,25 +88,34 @@ def _ensure_session(b_random_ua: bool, b_use_proxy: bool) -> None:
             logger.info("cur_max_ip_queries set to %d", _facade.cur_max_ip_queries)
 
 
-def _take_snapshot() -> _FetchSnapshot:
+def _drop_session(session: Any) -> None:
+    """Close ``session`` and leave the package without one, so that the next request makes a new one first. Does nothing when it has been replaced already."""
+    with _facade._state_lock:
+        if session is None or _facade.sess is not session:
+            return
+        _facade.sess = None
+    _close_session(session)
+
+
+def _take_snapshot(b_use_proxy: bool) -> _FetchSnapshot:
     """Read the session, proxy and header state under ``_state_lock`` as one consistent snapshot."""
     with _facade._state_lock:
         # Regression fix: the except/ratelimiting branches used to read these proxy_* globals directly,
         # unprotected by _state_lock, unlike sess/proxies/headers -- a concurrent set_proxy() call (which DOES take
         # the lock for its writes) could interleave, producing a torn mix of old and new proxy fields (e.g. old
         # proxy_min_port paired with new proxy_type) passed to get_new_smartproxy().
-        return _FetchSnapshot(
-            sess=_facade.sess,
-            proxies=_facade.proxies,
-            headers=_facade.headers,
-            proxy_user=_facade.proxy_user,
-            proxy_pass=_facade.proxy_pass,
-            proxy_server=_facade.proxy_server,
-            proxy_min_port=_facade.proxy_min_port,
-            proxy_max_port=_facade.proxy_max_port,
-            proxy_port=_facade.proxy_port,
-            proxy_type=_facade.proxy_type,
-        )
+        return _FetchSnapshot(_facade.sess, _facade.proxies if b_use_proxy else None, _facade.headers, _settings_in_force())
+
+
+def _snapshot_with_session(b_random_ua: bool, b_use_proxy: bool) -> _FetchSnapshot:
+    """The state for the next attempt, with a session in it."""
+    snap = _FetchSnapshot()
+    for _ in range(5):
+        _ensure_session(b_random_ua, b_use_proxy)
+        snap = _take_snapshot(b_use_proxy)
+        if snap.sess is not None:
+            break  # otherwise another thread has just dropped the session, because its address got blocked
+    return snap
 
 
 def _prepare_headers(
@@ -118,96 +143,119 @@ def _prepare_headers(
     return headers_to_use
 
 
-def _rotate_proxy(snap: _FetchSnapshot, proxy_server: str) -> None:
-    """Obtain a new smartproxy from the snapshotted proxy settings and store it as the active proxies."""
-    new_proxies = _facade.get_new_smartproxy(
-        snap.proxy_user,
-        snap.proxy_pass,
-        proxy_server,
-        int(snap.proxy_min_port) if snap.proxy_min_port is not None else 20001,
-        int(snap.proxy_max_port) if snap.proxy_max_port is not None else 37960,
-        last_used_dict=_facade.last_used_dict,
-        min_idle_interval_minutes=_facade.min_idle_interval_minutes if _facade.min_idle_interval_minutes is not None else 0,
-        failed_dict=_facade.failed_dict,
-        min_failed_idle_interval_minutes=(_facade.min_failed_idle_interval_minutes if _facade.min_failed_idle_interval_minutes is not None else 60 * 24),
-        proxy_port=snap.proxy_port,
-        proxy_type=snap.proxy_type if snap.proxy_type is not None else "http",
-    )
+def _pause(seconds: Optional[float]) -> None:
+    """Sleep a random part of ``seconds``, so that requests do not come at a fixed pace; not at all for 0 or None."""
+    if seconds:
+        _facade.sleep(seconds * _facade.random())  # nosec B311 - random jitter on a pause between requests, not security-sensitive
+
+
+def _rotate_proxy(ctx: _RequestCtx, snap: _FetchSnapshot) -> None:
+    """Replace the proxy that this attempt went through by one on another port, unless another thread has replaced it since.
+
+    The port that failed is only left out of this one draw. It is not put aside for as long as a blocked one: a timeout or a "too many requests" is as often
+    the fault of the site, and an hour of trouble there would take every port of a small pool out of use for a day.
+    """
+    if ctx.verbose:
+        logger.warning("Seems to be a bad proxy. Receiving new proxy for %s", ctx.target)
+    if _facade.proxies is not snap.proxies:
+        return
+    try:
+        new_proxies = _draw_proxy(snap.settings, avoid_port=_port_of(snap.proxies))
+    except NoFreeProxyError as e:
+        logger.warning("The proxy for %s stays as it is: %s", ctx.target or redact_secrets(ctx.url), e)
+        return
     # Regression fix: this assignment used to write straight to the module global with no lock, unlike every OTHER
     # write to `proxies` in this file (see get_new_session/set_proxy) -- two threads hitting a bad proxy around the
     # same time could race here, and whichever assignment landed last silently discarded the other thread's rotation.
     with _facade._state_lock:
-        _facade.proxies = new_proxies
+        if _facade.proxies is snap.proxies:
+            _facade.proxies = new_proxies
 
 
-def _handle_request_exception(e: Exception, ctx: _RequestCtx, snap: _FetchSnapshot, n_retries: int, max_retries: int) -> None:
-    """Log a failed attempt, rotate the proxy on proxy-related errors, then sleep the jittered retry delay."""
+def _handle_request_exception(e: Exception, ctx: _RequestCtx, snap: _FetchSnapshot, n_attempt: int, n_attempts: int) -> None:
+    """Log a failed attempt, rotate the proxy on proxy-related errors, then sleep the jittered retry delay if another attempt follows."""
     se = str(e)
     # Regression fix: this was the ONLY log statement for the exception, gated behind verbose=False (the default) --
     # every network exception across all max_retries attempts was completely silent, leaving only the generic
     # "Could not get url" warning at the very end with no information about *why* (DNS/TLS/proxy-auth/timeout).
     # verbose now controls only the extra report_params() request dump; the fetch error itself is always logged.
-    logger.warning("get_url attempt %d/%d for %s failed: %s", n_retries, max_retries, ctx.url, e)
+    # Masked, because the text of a network error names the address with its query string and the proxy with its password.
+    logger.warning("get_url attempt %d/%d for %s failed: %s", n_attempt, n_attempts, redact_secrets(ctx.url), redact_secrets(se))
     se = se.lower()
-    if "proxy" in se or "timed out" in se or "bad handshake" in se or "connection broken" in se or "sslerror" in se:
-        if ctx.b_use_proxy and snap.proxy_server:
-            if ctx.verbose:
-                logger.warning("Seems to be a bad proxy. Receiving new proxy for %s", ctx.target)
-            _rotate_proxy(snap, snap.proxy_server)
+    # When there was no free proxy to be had, the wait for one is over already; asking again would only repeat it.
+    if any(sign in se for sign in _PROXY_TROUBLE) and not isinstance(e, NoFreeProxyError):
+        if ctx.b_use_proxy and snap.settings.server:
+            _rotate_proxy(ctx, snap)
     # Regression fix: this loop's only unconditional sleep() previously sat OUTSIDE the while loop (fires once, after
     # the loop exits) -- any exception not already covered by a sleep above (e.g. a bare ConnectionError whose message
     # matches none of the "proxy"/"timed out"/etc substrings) looped back to the top of `while` immediately,
     # firing up to max_retries requests back-to-back with zero backoff/jitter.
-    if _facade.delay:
-        _facade.sleep(_facade.delay * _facade.random())  # nosec B311 - random jitter on the per-attempt retry backoff, not security-sensitive
+    if n_attempt < n_attempts:
+        _pause(_facade.delay)
 
 
-def _handle_ratelimited(res: Any, ctx: _RequestCtx, snap: _FetchSnapshot) -> None:
-    """Back off after a rate-limit status, rotating the proxy first when one is configured."""
+def _handle_ratelimited(res: Any, ctx: _RequestCtx, snap: _FetchSnapshot, last: bool) -> None:
+    """Back off after a rate-limit status, rotating the proxy first when one is in use. After the last attempt there is nothing to wait for."""
     if ctx.verbose:
-        logger.warning("Ratelimited [%s] while getting url %s: %s", res.status_code, ctx.url, res.text)
-    if snap.proxy_server:
-        if ctx.verbose:
-            logger.warning("Seems to be a bad proxy. Receiving new proxy for %s", ctx.target)
-        if ctx.ratelimited_proxy_sleep_interval:
-            _facade.sleep(  # nosec B311 - random jitter on a rate-limit backoff sleep, not security-sensitive
-                ctx.ratelimited_proxy_sleep_interval * _facade.random()
-            )
-        _rotate_proxy(snap, snap.proxy_server)
+        logger.warning("Ratelimited [%s] while getting url %s: %s", res.status_code, redact_secrets(ctx.url), log_excerpt(res.text))
+    retry_after = None if last else _facade._parse_retry_after(res)
+    if ctx.b_use_proxy and snap.settings.server:
+        if not last:
+            _pause(ctx.ratelimited_proxy_sleep_interval)
+        _rotate_proxy(ctx, snap)
         # Rotating the proxy is not a backoff: without this the loop re-hits a 429-ing endpoint max_retries times
         # with no pause at all (the exception and generic-error branches already jitter the same way).
-        retry_after = _facade._parse_retry_after(res)
         if retry_after is not None:
             _facade.sleep(retry_after)
-        elif _facade.delay:
-            _facade.sleep(_facade.delay * _facade.random())  # nosec B311 - random jitter on the rate-limit retry backoff, not security-sensitive
-    else:
-        retry_after = _facade._parse_retry_after(res)
+        elif not last:
+            _pause(_facade.delay)
+    elif not last:
         _facade.sleep(retry_after if retry_after is not None else ctx.ratelimited_sleep_interval)
 
 
-def _handle_error_status(res: Any, ctx: _RequestCtx, snap: _FetchSnapshot, headers_to_use: Optional[dict]) -> bool:
+def _handle_blocked(ctx: _RequestCtx, snap: _FetchSnapshot, last: bool) -> bool:
+    """Leave the blocked session and proxy behind; return True when the retry loop should stop."""
+    _facade.was_blocked = True
+    if last or ctx.quit_on_blocking:
+        # This call sends nothing more, so the new session is left to the next one: getting a proxy for it can take as long as the blocked ones rest.
+        logger.warning("IP %s blocked for %s", _facade._redact_proxy_url((snap.proxies or {}).get("https")), ctx.target or redact_secrets(ctx.url))
+        _facade.set_proxy_last_use_time(_facade.failed_dict, snap.proxies)
+        _drop_session(snap.sess)
+        return True
+    if _facade.sess is not snap.sess:
+        # Another thread has made a new session since, as a rule because of the same block; one more would waste the proxy that it has drawn
+        _facade.set_proxy_last_use_time(_facade.failed_dict, snap.proxies)
+        _pause(_facade.delay)
+        return False
+    try:
+        _facade.handle_blocking(ctx.target, b_random_ua=ctx.b_random_ua, b_use_proxy=ctx.b_use_proxy, proxies_used=snap.proxies)
+    except NoFreeProxyError as e:
+        logger.warning("No other proxy for %s: %s", ctx.target or redact_secrets(ctx.url), e)
+        _drop_session(snap.sess)  # the next attempt then has to draw a proxy before it sends anything, so it cannot go out through the blocked one again
+    return False
+
+
+def _handle_error_status(res: Any, ctx: _RequestCtx, snap: _FetchSnapshot, headers_to_use: Optional[dict], last: bool) -> bool:
     """Handle a non-OK status code; return True when the retry loop should stop."""
+    shown_url = redact_secrets(ctx.url)
     if res.status_code in ctx.blocking_statuses:
-        logger.info("Error %s while getting %s", res.status_code, ctx.url)
+        logger.info("Error %s while getting %s", res.status_code, shown_url)
         # Regression fix: this used to read the module-global `proxies` directly, unprotected by _state_lock, in a
         # function that otherwise takes pains to snapshot everything under the lock -- another unprotected read
         # alongside the unprotected writes fixed elsewhere in this function.
         _facade.report_params(ctx.url, snap.proxies, ctx.params, ctx.data, ctx.json, headers_to_use, _facade.timeout)
-        _facade.handle_blocking(ctx.target, b_random_ua=ctx.b_random_ua, b_use_proxy=ctx.b_use_proxy)
-        _facade.was_blocked = True
-        return ctx.quit_on_blocking
+        return _handle_blocked(ctx, snap, last)
     if res.status_code in ctx.session_expired_statuses:
-        logger.warning("Session expired while getting url=%s, code=%s, response=%s", ctx.url, res.status_code, res.text)
+        logger.warning("Session expired while getting url=%s, code=%s, response=%s", shown_url, res.status_code, log_excerpt(res.text))
         return True
     if res.status_code in ctx.exit_statuses:
         if ctx.verbose:
             logger.info("status_code %s", res.status_code)
         return True
     if res.status_code in ctx.ratelimiting_statuses:
-        _handle_ratelimited(res, ctx, snap)
+        _handle_ratelimited(res, ctx, snap, last)
         return False
-    logger.warning("Error %s while getting url %s: %s", res.status_code, ctx.url, res.text)
+    logger.warning("Error %s while getting url %s: %s", res.status_code, shown_url, log_excerpt(res.text))
 
     # if blocking or exit satuses are specified, we keep retrying on any error (after small pause)
     if len(ctx.blocking_statuses) == 0 and len(ctx.exit_statuses) == 0:
@@ -217,20 +265,30 @@ def _handle_error_status(res: Any, ctx: _RequestCtx, snap: _FetchSnapshot, heade
     # A status explicitly listed in retry_statuses (or blocking_statuses/exit_statuses being non-empty, per the comment
     # above) previously looped back to retry immediately with no delay at all -- same thundering-herd gap as the
     # generic-exception branch above, just for the status-code path.
-    if _facade.delay:
-        _facade.sleep(_facade.delay * _facade.random())  # nosec B311 - random jitter on the per-attempt retry backoff, not security-sensitive
+    if not last:
+        _pause(_facade.delay)
     return False
 
 
-def _handle_response(res: Any, ctx: _RequestCtx, snap: _FetchSnapshot, headers_to_use: Optional[dict]) -> bool:
+def _is_success(status: int, ctx: _RequestCtx) -> bool:
+    """True for 200 and 206, and for every other 2xx (and 304, the answer to ``If-None-Match``) to which the caller has not given a meaning of its own.
+
+    ``retry_statuses=(202,)``, for one, says that the document is not ready yet. Without such a list a 201 or 204 means that the server has done what it was
+    asked to do, and sending the request again would do it twice.
+    """
+    if status in (http.HTTPStatus.OK, http.HTTPStatus.PARTIAL_CONTENT):
+        return True
+    lists = (ctx.blocking_statuses, ctx.session_expired_statuses, ctx.exit_statuses, ctx.ratelimiting_statuses, ctx.retry_statuses)
+    return (200 <= status < 300 or status == http.HTTPStatus.NOT_MODIFIED) and not any(status in statuses for statuses in lists)
+
+
+def _handle_response(res: Any, ctx: _RequestCtx, snap: _FetchSnapshot, headers_to_use: Optional[dict], last: bool) -> bool:
     """Interpret a received response; return True when the retry loop should stop."""
-    if res.status_code not in (http.HTTPStatus.OK, http.HTTPStatus.PARTIAL_CONTENT):
-        return _handle_error_status(res, ctx, snap, headers_to_use)
+    if not _is_success(res.status_code, ctx):
+        return _handle_error_status(res, ctx, snap, headers_to_use, last)
     if any(t in res.text for t in ctx.blocking_errors):
-        _facade.handle_blocking(ctx.target, b_random_ua=ctx.b_random_ua, b_use_proxy=ctx.b_use_proxy)
-        _facade.was_blocked = True
-        return ctx.quit_on_blocking
-    _facade.set_proxy_last_use_time(_facade.last_used_dict, _facade.proxies)
+        return _handle_blocked(ctx, snap, last)
+    _facade.set_proxy_last_use_time(_facade.last_used_dict, snap.proxies)
     _facade.was_blocked = False
     return True
 
@@ -245,13 +303,16 @@ def _send_request(
     json: Optional[dict],
     b_use_session: bool,
 ) -> Any:
-    """Issue one request through the snapshotted session (or the module ``requests`` facade) with a timeout floor."""
+    """Issue one request through the snapshotted session (or the module ``requests`` facade) with a timeout floor.
+
+    Raises :class:`WebError` when the connection ended before the whole body had arrived.
+    """
     obj = snap.sess if b_use_session else _facade.requests
     method = getattr(obj, verb)
 
     # requests treats timeout=None as "wait forever", which would hang the retry loop; the
     # urlopen call sites in this module apply the same 10s floor for exactly this reason.
-    return method(
+    res = method(
         url,
         headers=headers_to_use,
         params=params,
@@ -260,20 +321,16 @@ def _send_request(
         proxies=snap.proxies,
         timeout=_facade.timeout if _facade.timeout is not None else 10,
     )
+    missing = _missing_bytes(res)
+    if missing:
+        raise WebError(f"connection broken: the last {missing} bytes of the answer did not arrive")
+    return res
 
 
 def _count_ip_query() -> None:
     """Increment the per-session IP-query counter under the state lock."""
     with _facade._state_lock:
         _facade.num_ip_queries = _facade.num_ip_queries + 1
-
-
-def _pause_between_requests() -> None:
-    """Sleep the jittered inter-request delay when one is configured."""
-    if _facade.delay:
-        _facade.sleep(  # nosec B311 - random jitter on the inter-request delay to avoid a fixed request cadence, not security-sensitive
-            _facade.delay * _facade.random()
-        )
 
 
 def get_url(
@@ -305,11 +362,16 @@ def get_url(
     """Fetch ``url`` (GET/POST/etc per ``verb``) with retries, proxy rotation and rate-limit/blocking handling.
 
     Manages the module-level session/proxy/header state (creating a new session when needed,
-    merging/sorting/lowercasing headers), retries up to ``max_retries`` times on network errors
+    merging/sorting/lowercasing headers), makes up to ``max_retries`` attempts (at least one) on network errors
     or retryable statuses, rotates to a new proxy on proxy-related errors or when a status in
     ``blocking_statuses``/``ratelimiting_statuses`` is seen, and stops early on statuses in
-    ``exit_statuses`` or ``session_expired_statuses``. Sleeps ``delay`` seconds (jittered)
-    between attempts. Returns the final ``requests.Response`` (or None if nothing was fetched).
+    ``exit_statuses`` or ``session_expired_statuses``. Any 2xx status and a 304 is an answer that ends the loop,
+    unless it stands in one of these lists. Sleeps ``delay`` seconds (jittered) between attempts and once more at the end, before the next call.
+
+    ``b_use_proxy=False`` sends the request without the proxy of ``set_proxy``. ``requests`` still honours ``HTTPS_PROXY`` and the like in the environment.
+
+    Returns the ``requests.Response`` of the last attempt that got one, whatever its status, or None when no attempt did. When the last attempt itself
+    failed, a warning that begins with "Could not get url" says so, also if an earlier answer (a 429, say) is returned.
 
     WARNING -- non-idempotent verbs: on any network exception, or any status in
     ``retry_statuses``, this function re-issues the EXACT SAME request (same ``verb``/``data``/
@@ -322,14 +384,15 @@ def get_url(
     header via ``inject_headers``/``custom_headers`` (if the target API supports one) when using
     ``verb="post"``/``"patch"`` against an endpoint with real side effects.
     """
-    n_retries = 0
+    n_attempts = max(1, max_retries)
     res = None
+    failed = True
 
     # Bound BEFORE the loop: the snapshot is assigned from _take_snapshot() AFTER the get_new_session() call. Any
     # exception out of get_new_session (proxy-gateway outage, bad credentials) lands in the `except` handler, whose
     # "proxy"/"timed out"/"sslerror" substring branch reads the proxy snapshot -- previously an UnboundLocalError on
     # attempt 1, escaping get_url() entirely and bypassing both the retry loop and the Optional[Response] return contract.
-    snap = _FetchSnapshot(None, None, None, None, None, None, None, None, None, None)
+    snap = _FetchSnapshot()
     ctx = _RequestCtx(
         url=url,
         target=target,
@@ -350,11 +413,9 @@ def get_url(
         ratelimited_proxy_sleep_interval=ratelimited_proxy_sleep_interval,
     )
 
-    while n_retries < max_retries:
+    for n_attempt in range(1, n_attempts + 1):
         try:
-            n_retries = n_retries + 1
-            _ensure_session(b_random_ua, b_use_proxy)
-            snap = _take_snapshot()
+            snap = _snapshot_with_session(b_random_ua, b_use_proxy)
             headers_to_use = _prepare_headers(custom_headers, snap.headers, inject_headers, sort_headers, lowercase_headers)
             if verbose:
                 _facade.report_params(url, snap.proxies, params, data, json, headers_to_use, _facade.timeout)
@@ -363,97 +424,73 @@ def get_url(
             _count_ip_query()
 
         except Exception as e:  # noqa: PERF203 -- per-attempt retry loop; the try/except IS the retry mechanism
-            _handle_request_exception(e, ctx, snap, n_retries, max_retries)
+            failed = True
+            _handle_request_exception(e, ctx, snap, n_attempt, n_attempts)
         else:
-            if _handle_response(res, ctx, snap, headers_to_use):
+            failed = False
+            if _handle_response(res, ctx, snap, headers_to_use, last=n_attempt == n_attempts):
                 break
-    _pause_between_requests()
+    _pause(_facade.delay)
 
-    if res is None:
-        logger.warning("Could not get url %s", url)
+    if failed:
+        earlier = "" if res is None else f"; an earlier attempt got status {res.status_code}, and that answer is returned"
+        logger.warning("Could not get url %s%s", redact_secrets(url), earlier)
     return res
 
 
 def get_new_session(b_random_ua: bool = True, b_use_proxy: bool = True) -> None:
-    """Create a fresh ``requests.Session``, reset the IP-query counter, optionally set a random user-agent header, and (if ``b_use_proxy``) obtain a new proxy -- storing all of it in module-level state."""
-    new_sess = _facade.requests.Session()
+    """Create a fresh ``requests.Session``, reset the IP-query counter, set the headers of the template and (if ``b_random_ua``) a browser's user-agent, and (if ``b_use_proxy``) obtain a new proxy -- storing all of it in module-level state.
 
-    new_headers = _facade.template_headers
+    When no proxy comes free in the time that ``set_params`` allows, :class:`~pyutilz.web.exceptions.NoFreeProxyError` is raised and nothing has changed.
+    """
+    # A copy: the template is the caller's own dict, and the user agent of this session has no place in it.
+    new_headers = dict(_facade.template_headers or {})
     if b_random_ua:
-        if new_headers is None:
-            new_headers = dict()
+        new_headers = {name: value for name, value in new_headers.items() if str(name).lower() != "user-agent"}
+        new_headers["user-agent"] = _BROWSER_USER_AGENT
 
-        with warnings.catch_warnings():
-            warnings.filterwarnings("ignore")
-
-            # from fake_useragent import UserAgent
-            # ua = UserAgent(verify_ssl=False)
-            # headers['user-agent']=ua.random
-
-            new_headers["user-agent"] = (
-                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_9_2) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/52.0.2762.73 Safari/537.36"
-            )
+    with _facade._state_lock:
+        settings = _settings_in_force()
+    # Drawn before anything is replaced: the draw can take long and can fail, and until it is done the present session keeps working.
+    new_proxies = _draw_proxy(settings) if b_use_proxy and settings.server else None
+    new_sess = _facade.requests.Session()
 
     with _facade._state_lock:
         old_sess = _facade.sess
         _facade.sess = new_sess
         _facade.num_ip_queries = 0
         _facade.headers = new_headers
-        local_proxy_user, local_proxy_pass, local_proxy_server = _facade.proxy_user, _facade.proxy_pass, _facade.proxy_server
-        local_proxy_min_port, local_proxy_max_port, local_proxy_port, local_proxy_type = (
-            _facade.proxy_min_port,
-            _facade.proxy_max_port,
-            _facade.proxy_port,
-            _facade.proxy_type,
-        )
+        if new_proxies is not None:
+            _facade.proxies = new_proxies
 
     # Regression fix: the previous Session (owning its own urllib3 connection pool) was
     # dropped here with no .close() -- get_new_session() is called routinely, by design, every
     # time the per-session request budget is exhausted, so each rotation silently leaked open
     # sockets/connection-pool state with no bound over a long-running scraper.
-    if old_sess is not None:
-        try:
-            old_sess.close()
-        except Exception as e:
-            logger.exception(e)
+    _close_session(old_sess)
 
     logger.debug("Created new web session")
-
-    if b_use_proxy:
-        if local_proxy_server:
-            new_proxies = _facade.get_new_smartproxy(
-                local_proxy_user,
-                local_proxy_pass,
-                local_proxy_server,
-                int(local_proxy_min_port) if local_proxy_min_port is not None else 20001,
-                int(local_proxy_max_port) if local_proxy_max_port is not None else 37960,
-                last_used_dict=_facade.last_used_dict,
-                min_idle_interval_minutes=_facade.min_idle_interval_minutes if _facade.min_idle_interval_minutes is not None else 0,
-                failed_dict=_facade.failed_dict,
-                min_failed_idle_interval_minutes=(
-                    _facade.min_failed_idle_interval_minutes if _facade.min_failed_idle_interval_minutes is not None else 60 * 24
-                ),
-                proxy_port=local_proxy_port,
-                proxy_type=local_proxy_type if local_proxy_type is not None else "http",
-            )
-            with _facade._state_lock:
-                _facade.proxies = new_proxies
-            logger.info("proxy_server=%s", local_proxy_server)  # audit-exempt: credential_shaped_log_arg -- logs a proxy host, not a credential
+    if new_proxies is not None:
+        logger.info("proxy_server=%s", settings.server)  # audit-exempt: credential_shaped_log_arg -- logs a proxy host, not a credential
 
 
-def handle_blocking(target: str, b_random_ua: bool = True, b_use_proxy: bool = True) -> None:
-    """Log that ``target`` got blocked, mark the current proxy as failed, sleep the configured jittered delay, then obtain a fresh session/proxy."""
-    if _facade.proxies is not None:
+def handle_blocking(target: str, b_random_ua: bool = True, b_use_proxy: bool = True, proxies_used: Optional[dict] = None) -> None:
+    """Log that ``target`` got blocked, mark the proxy as failed, sleep the configured jittered delay, then obtain a fresh session/proxy.
+
+    ``proxies_used`` is the proxy that got blocked, by default the current one; with ``b_use_proxy=False`` there was none, and none is marked.
+    """
+    if not b_use_proxy:
+        proxies_used = None
+    elif proxies_used is None:
+        proxies_used = _facade.proxies
+    if proxies_used is not None:
         # Regression fix: proxies["https"].split("@")[1] raised IndexError for an
         # unauthenticated proxy (make_proxies_dict() builds an "@"-free URL when
         # proxy_user/proxy_pass are falsy -- an explicitly supported configuration).
-        logger.warning("IP %s blocked. Receiving new proxy/session for %s", _facade._redact_proxy_url(_facade.proxies.get("https")), target)
+        logger.warning("IP %s blocked. Receiving new proxy/session for %s", _facade._redact_proxy_url(proxies_used.get("https")), target)
     else:
         logger.warning("IP blocked.")
 
-    if _facade.delay:
-        _facade.sleep(  # nosec B311 - random jitter on the post-block backoff sleep before rotating session/proxy, not security-sensitive
-            _facade.delay * _facade.random()
-        )
-    _facade.set_proxy_last_use_time(_facade.failed_dict, _facade.proxies)
+    _pause(_facade.delay)
+    _facade.set_proxy_last_use_time(_facade.failed_dict, proxies_used)
     _facade.get_new_session(b_random_ua=b_random_ua, b_use_proxy=b_use_proxy)

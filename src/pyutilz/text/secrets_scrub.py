@@ -301,3 +301,24 @@ def redact_secrets(text: object, limit: Optional[int] = None) -> str:
     if limit is not None:
         s = s[:limit]
     return s
+
+
+# How much text beyond the shown part is scrubbed with it, so that a secret that runs over the edge is recognised as a whole.
+_EXCERPT_OVERLAP = 4096
+
+
+def log_excerpt(text: object, limit: int = 200) -> str:
+    """The first ``limit`` characters of ``text`` for a log line: secrets masked, line breaks turned into spaces, and the full length when it was cut.
+
+    For what the other side sent. An error page can be megabytes long, and it often repeats the cookies and tokens of the request.
+
+    >>> log_excerpt("Internal error\\n  password=hunter2")  # pragma: allowlist secret
+    'Internal error password=***'
+    >>> log_excerpt("x" * 5000, limit=5)
+    'xxxxx... (5000 characters)'
+    """
+    whole = text if isinstance(text, str) else str(text)
+    shown = " ".join(redact_secrets(whole[: limit + _EXCERPT_OVERLAP]).split())
+    if len(shown) <= limit and len(whole) <= limit + _EXCERPT_OVERLAP:
+        return shown
+    return f"{shown[:limit]}... ({len(whole)} characters)"

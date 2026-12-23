@@ -8,8 +8,10 @@ by ordinary import machinery.
 """
 
 from datetime import datetime, timezone
-from typing import Optional, Tuple
+from typing import Any, NamedTuple, Optional, Tuple, cast
+from urllib.parse import quote, urlsplit
 
+from ..exceptions import NoFreeProxyError
 from ._common import joblib_hash, logger
 
 # See ipinfo.py for why the parent is reached through `import <parent> as _facade` rather than a
@@ -17,20 +19,81 @@ from ._common import joblib_hash, logger
 import pyutilz.web.web as _facade
 
 
+class _ProxySettings(NamedTuple):
+    """The account, the gateway and the range of ports that proxies are drawn from."""
+
+    user: Optional[str] = None
+    password: Optional[str] = None
+    server: Optional[str] = None
+    min_port: Optional[Any] = None  # the ports come as numbers or as text, see the package state
+    max_port: Optional[Any] = None
+    port: Optional[Any] = None  # fixed; None draws one from the range
+    type: Optional[str] = None
+
+
+def _settings_in_force() -> _ProxySettings:
+    """The proxy settings of the package state. The caller holds ``_state_lock``, so that all of them come from one ``set_proxy`` or ``connect``."""
+    return _ProxySettings(
+        _facade.proxy_user,
+        _facade.proxy_pass,
+        _facade.proxy_server,
+        _facade.proxy_min_port,
+        _facade.proxy_max_port,
+        _facade.proxy_port,
+        _facade.proxy_type,
+    )
+
+
+def _draw_proxy(settings: _ProxySettings, **options: Any) -> dict:
+    """A proxy from ``settings``, which name a server, within the limits of ``set_params``; ``options`` go to :func:`get_new_smartproxy` as they are.
+
+    Raises :class:`NoFreeProxyError` when ``set_params`` limits the wait and no proxy came free in that time.
+    """
+    proxies: dict = _facade.get_new_smartproxy(
+        settings.user,
+        settings.password,
+        cast(str, settings.server),
+        int(settings.min_port) if settings.min_port is not None else 20001,
+        int(settings.max_port) if settings.max_port is not None else 37960,
+        last_used_dict=_facade.last_used_dict,
+        min_idle_interval_minutes=_facade.min_idle_interval_minutes if _facade.min_idle_interval_minutes is not None else 0,
+        failed_dict=_facade.failed_dict,
+        min_failed_idle_interval_minutes=_facade.min_failed_idle_interval_minutes if _facade.min_failed_idle_interval_minutes is not None else 60 * 24,
+        proxy_port=settings.port,
+        proxy_type=settings.type if settings.type is not None else "http",
+        max_wait_seconds=_facade.max_proxy_wait_seconds,
+        **options,
+    )
+    return proxies
+
+
+def _port_of(proxies: Optional[dict]) -> Optional[int]:
+    """The port of the gateway in a ``requests``-style proxies dict, or None when it does not say."""
+    try:
+        return urlsplit(str((proxies or {}).get("https") or "")).port
+    except ValueError:  # best-effort: not a URL, so there is no port to avoid
+        return None
+
+
 def set_proxy_last_use_time(last_used_dict: Optional[dict], proxies: Optional[dict]) -> None:
-    """Record the current UTC time as the last-use timestamp for ``proxies`` (keyed by its joblib hash) in ``last_used_dict``, if it's a dict."""
-    if isinstance(last_used_dict, dict):
+    """Record the current UTC time as the last-use timestamp for ``proxies`` (keyed by its joblib hash) in ``last_used_dict``, if it's a dict.
+
+    Nothing is recorded for None, which stands for a request that went out without a proxy.
+    """
+    if isinstance(last_used_dict, dict) and proxies is not None:
         last_used_dict[joblib_hash(proxies)] = datetime.now(timezone.utc).replace(tzinfo=None)  # naive-UTC is this module's public dict-timestamp convention (see get_new_smartproxy/tests, which store/compare naive-UTC values); switching to aware would break subtraction against caller-supplied entries
 
 
 def make_proxies_dict(proxy_user: Optional[str], proxy_pass: Optional[str], proxy_server: str, proxy_port: int, proxy_type: str = "https") -> dict:
-    """Build a ``requests``-style ``{"http": ..., "https": ...}`` proxy URL dict from the given credentials/server/port/scheme."""
+    """Build a ``requests``-style ``{"http": ..., "https": ...}`` proxy URL dict from the given credentials/server/port/scheme.
+
+    The user name and the password are given as they are, not percent-encoded: characters that mean something in a URL (``/``, ``#``, ``@``, ``%``) are
+    encoded here. Unencoded, a ``/`` or ``#`` in the password makes the URL invalid, and the error text then shows the password.
+    """
+    address = f"{proxy_server}:{proxy_port}"
     if proxy_user and proxy_pass:
-        proxy_url = "%s:%s@%s:%s" % (proxy_user, proxy_pass, proxy_server, proxy_port)
-    else:
-        proxy_url = "%s:%s" % (proxy_server, proxy_port)
-    # return {"http": f"http://{proxy_url}", "https": f"https://{proxy_url}"}
-    return {"http": f"{proxy_type}://{proxy_url}", "https": f"{proxy_type}://{proxy_url}"}
+        address = f"{quote(str(proxy_user), safe='')}:{quote(str(proxy_pass), safe='')}@{address}"
+    return {"http": f"{proxy_type}://{address}", "https": f"{proxy_type}://{address}"}
 
 
 def get_new_smartproxy(
@@ -50,6 +113,7 @@ def get_new_smartproxy(
     proxy_type: str = "http",
     verbose: bool = False,
     max_wait_seconds: Optional[float] = None,
+    avoid_port: Optional[int] = None,
 ) -> dict:
     """Pick a proxy (random port within ``[proxy_min_port, proxy_max_port]`` unless ``proxy_port`` is fixed) that hasn't been touched recently per ``last_used_dict``/``failed_dict``.
 
@@ -59,17 +123,20 @@ def get_new_smartproxy(
     (the default, preserving historical behaviour) and no proxy in the range is ever eligible --
     a real risk for a fixed/single-proxy pool (e.g. ``proxy_port`` fixed, or
     ``proxy_min_port == proxy_max_port``, the exact "server-side rotation" pattern
-    :func:`is_rotating_proxy` recognizes) after one transient failure marks the sole candidate
-    "touched" for up to ``min_failed_idle_interval_minutes`` (default 24h). Every
-    ``warn_after_n_failures`` attempts is now logged unconditionally (not gated on ``verbose``)
+    :func:`is_rotating_proxy` recognizes) after one block marks the sole candidate
+    "touched" for up to ``min_failed_idle_interval_minutes`` (default 24h). A wait is always
+    logged (not gated on ``verbose``), its beginning as a warning,
     specifically so a stuck wait is diagnosable from logs alone; pass ``max_wait_seconds`` to
-    raise :class:`TimeoutError` instead of blocking forever once that budget is exhausted.
+    raise :class:`~pyutilz.web.exceptions.NoFreeProxyError` (a :class:`TimeoutError`) instead of blocking forever once that budget is exhausted.
+
+    ``avoid_port`` is a port that has just given trouble: another one is drawn as long as the range has one that is free.
     """
     if failed_dict is None:
         failed_dict = {}
     if last_used_dict is None:
         last_used_dict = {}
     n = 0
+    waiting = False
     wait_started_at: Optional[datetime] = None
     # Captured once: rebinding the `proxy_port` PARAMETER inside the loop froze the first random
     # draw forever, so the "keeps re-rolling a random port" contract above never held.
@@ -84,9 +151,9 @@ def get_new_smartproxy(
         # ----------------------------------------------------------------------------------------------------------------------------
         # Get random port
         # ----------------------------------------------------------------------------------------------------------------------------
-        proxy_port = _pick_port(fixed_port, proxy_min_port, proxy_max_port)
+        proxy_port = _pick_port(fixed_port, proxy_min_port, proxy_max_port, avoid_port)
 
-        proxies = _facade.make_proxies_dict(proxy_user, proxy_pass, proxy_server, proxy_port, proxy_type)
+        proxies: dict = _facade.make_proxies_dict(proxy_user, proxy_pass, proxy_server, proxy_port, proxy_type)
 
         proxy_key = joblib_hash(proxies)
         # Check if it's allowed for immediate use by the policies
@@ -97,30 +164,38 @@ def get_new_smartproxy(
             return proxies
         n = n + 1
         if n > warn_after_n_failures:
+            n = 0
+            if avoid_port is not None:
+                avoid_port = None  # the others are resting; the port that gave trouble is still better than a wait
+                continue
             # Unconditional, not gated on verbose=True: every real call site in this module
             # invokes get_new_smartproxy() (directly or via set_proxy()) with the default
             # verbose=False, so this was previously the ONLY diagnostic signal available for
             # a stuck wait -- and it never fired, making an indefinite hang undiagnosable
             # from logs alone (the only other symptom being a silent sleep(delay) every ~5
             # attempts with no output at all).
-            logger.info(
+            (logger.info if waiting else logger.warning)(
                 "Could not get an untouched proxy%s after %d attempts, sleeping %s sec.",
                 "" if job_desc == "" else " for " + job_desc,
-                n,
+                warn_after_n_failures + 1,
                 delay,
             )
+            waiting = True
             wait_started_at = _wait_budget_step(wait_started_at, max_wait_seconds, proxy_min_port, proxy_max_port, min_idle_interval_minutes)
-            _facade.sleep(delay)
-            n = 0
+            _facade.sleep(_wait_step(delay, wait_started_at, max_wait_seconds))
 
 
-def _pick_port(fixed_port: Optional[int], proxy_min_port: int, proxy_max_port: int) -> int:
-    """Return ``fixed_port`` when given, otherwise a random port within ``[proxy_min_port, proxy_max_port)``."""
+def _pick_port(fixed_port: Optional[int], proxy_min_port: int, proxy_max_port: int, avoid_port: Optional[int] = None) -> int:
+    """Return ``fixed_port`` when given, otherwise a random port within ``[proxy_min_port, proxy_max_port]``, other than ``avoid_port`` if there is one."""
     if fixed_port is not None:
         return fixed_port
-    port_span = int(proxy_max_port) - int(proxy_min_port)
-    offset = int(_facade.random() * port_span)  # nosec B311 - non-cryptographic random port pick within an allowed proxy port range, for load spreading, not security-sensitive
-    return int(proxy_min_port) + offset
+    first, last = int(proxy_min_port), int(proxy_max_port)
+    n_ports = last - first + 1
+    skips_one = avoid_port is not None and n_ports > 1 and first <= avoid_port <= last
+    if skips_one:
+        n_ports -= 1
+    port = first + int(_facade.random() * n_ports)  # nosec B311 - non-cryptographic random port pick within an allowed proxy port range, for load spreading, not security-sensitive
+    return port + 1 if skips_one and avoid_port is not None and port >= avoid_port else port
 
 
 def _is_on_cooldown(
@@ -150,19 +225,27 @@ def _wait_budget_step(
     proxy_max_port: int,
     min_idle_interval_minutes: float,
 ) -> Optional[datetime]:
-    """Start the wait clock on first call; raise TimeoutError once ``max_wait_seconds`` has elapsed since then."""
+    """Start the wait clock on first call; raise NoFreeProxyError once ``max_wait_seconds`` has elapsed since then."""
     if max_wait_seconds is None:
         return wait_started_at
     now = datetime.now(timezone.utc).replace(tzinfo=None)  # naive-UTC, matches now_time's convention above
     if wait_started_at is None:
         return now
-    if (now - wait_started_at).total_seconds() > max_wait_seconds:
-        raise TimeoutError(
+    if (now - wait_started_at).total_seconds() >= max_wait_seconds:
+        raise NoFreeProxyError(
             f"get_new_smartproxy: no eligible proxy found within {max_wait_seconds}s "
             f"(pool [{proxy_min_port}, {proxy_max_port}] may be exhausted or too small "
             f"for min_idle_interval_minutes={min_idle_interval_minutes})"
         )
     return wait_started_at
+
+
+def _wait_step(delay: float, wait_started_at: Optional[datetime], max_wait_seconds: Optional[float]) -> float:
+    """``delay``, or what is left of the wait when that is less."""
+    if max_wait_seconds is None or wait_started_at is None:
+        return delay
+    waited = (datetime.now(timezone.utc).replace(tzinfo=None) - wait_started_at).total_seconds()  # naive-UTC, as above
+    return max(0.0, min(delay, max_wait_seconds - waited))
 
 
 def is_rotating_proxy(proxy_server: dict) -> Optional[bool]:

@@ -9,7 +9,8 @@ observable (and patchable) from the outside exactly as they were before the spli
 
 from typing import Any, Optional
 
-from ._common import logger
+from ._common import _close_session, logger
+from .proxy_pool import _draw_proxy, _ProxySettings
 
 # See ipinfo.py for why the parent is reached through `import <parent> as _facade`.
 import pyutilz.web.web as _facade
@@ -35,11 +36,7 @@ def init_vars() -> None:
         _facade.headers = {}
         _facade.proxies = None
         _facade.timeout = 10
-    if old_sess is not None:
-        try:
-            old_sess.close()
-        except Exception as e:
-            logger.exception(e)
+    _close_session(old_sess)
     logger.debug("Session cleared")
 
 
@@ -61,27 +58,22 @@ def connect(  # unused-ok: Deliberate **kwargs sink so a caller forwarding a wid
     # write proxy_user/proxy_pass/proxy_server/etc. with no lock, unlike set_proxy()'s write of
     # the identical field group (which does take _state_lock) and get_url()'s locked read of it.
     with _facade._state_lock:
-        (
-            _facade.proxy_user,
-            _facade.proxy_pass,
-            _facade.proxy_server,
-            _facade.proxy_min_port,
-            _facade.proxy_max_port,
-            _facade.template_headers,
-            _facade.timeout,
-            _facade.proxy_port,
-            _facade.proxy_type,
-        ) = (
-            m_proxy_user,
-            m_proxy_pass,
-            m_proxy_server,
-            m_proxy_min_port,
-            m_proxy_max_port,
-            m_template_headers,
-            m_timeout,
-            m_proxy_port,
-            m_proxy_type,
-        )
+        _store_proxy_settings(_ProxySettings(m_proxy_user, m_proxy_pass, m_proxy_server, m_proxy_min_port, m_proxy_max_port, m_proxy_port, m_proxy_type))
+        _facade.template_headers = m_template_headers
+        _facade.timeout = m_timeout
+
+
+def _store_proxy_settings(settings: _ProxySettings) -> None:
+    """Put ``settings`` into the package state. The caller holds ``_state_lock``, so that nobody reads half of them."""
+    (
+        _facade.proxy_user,
+        _facade.proxy_pass,
+        _facade.proxy_server,
+        _facade.proxy_min_port,
+        _facade.proxy_max_port,
+        _facade.proxy_port,
+        _facade.proxy_type,
+    ) = settings
 
 
 def set_proxy(
@@ -95,50 +87,17 @@ def set_proxy(
 ) -> None:
     """Set module-level proxy credentials/port range and immediately obtain a fresh proxy from ``get_new_smartproxy``, storing it in the module-level ``proxies`` dict.
 
-    Raises ValueError if ``m_proxy_user``, ``m_proxy_pass`` or ``m_proxy_server`` is None.
-    """
-    with _facade._state_lock:
-        (
-            _facade.proxy_user,
-            _facade.proxy_pass,
-            _facade.proxy_server,
-            _facade.proxy_min_port,
-            _facade.proxy_max_port,
-            _facade.proxy_port,
-            _facade.proxy_type,
-        ) = (
-            m_proxy_user,
-            m_proxy_pass,
-            m_proxy_server,
-            m_proxy_min_port,
-            m_proxy_max_port,
-            m_proxy_port,
-            m_proxy_type,
-        )
-        if _facade.proxy_user is None or _facade.proxy_pass is None or _facade.proxy_server is None:
-            raise ValueError("set_proxy: proxy_user, proxy_pass and proxy_server are required (got None)")
-        local_proxy_user, local_proxy_pass, local_proxy_server = _facade.proxy_user, _facade.proxy_pass, _facade.proxy_server
-        local_proxy_min_port, local_proxy_max_port, local_proxy_port, local_proxy_type = (
-            _facade.proxy_min_port,
-            _facade.proxy_max_port,
-            _facade.proxy_port,
-            _facade.proxy_type,
-        )
+    The user name and the password are given as they are, not percent-encoded (see ``make_proxies_dict``).
 
-    new_proxies = _facade.get_new_smartproxy(
-        local_proxy_user,
-        local_proxy_pass,
-        local_proxy_server,
-        int(local_proxy_min_port) if local_proxy_min_port is not None else 20001,
-        int(local_proxy_max_port) if local_proxy_max_port is not None else 37960,
-        last_used_dict=_facade.last_used_dict,
-        min_idle_interval_minutes=_facade.min_idle_interval_minutes if _facade.min_idle_interval_minutes is not None else 0,
-        failed_dict=_facade.failed_dict,
-        min_failed_idle_interval_minutes=_facade.min_failed_idle_interval_minutes if _facade.min_failed_idle_interval_minutes is not None else 60 * 24,
-        proxy_port=local_proxy_port,
-        proxy_type=local_proxy_type if local_proxy_type is not None else "http",
-    )
+    Raises ValueError if ``m_proxy_user``, ``m_proxy_pass`` or ``m_proxy_server`` is None, and :class:`~pyutilz.web.exceptions.NoFreeProxyError` when
+    ``set_params`` limits the wait for a proxy and none came free. After either, the settings that were in force before still are.
+    """
+    if m_proxy_user is None or m_proxy_pass is None or m_proxy_server is None:
+        raise ValueError("set_proxy: proxy_user, proxy_pass and proxy_server are required (got None)")
+    settings = _ProxySettings(m_proxy_user, m_proxy_pass, m_proxy_server, m_proxy_min_port, m_proxy_max_port, m_proxy_port, m_proxy_type)
+    new_proxies = _draw_proxy(settings)
     with _facade._state_lock:
+        _store_proxy_settings(settings)
         _facade.proxies = new_proxies
 
 
@@ -149,11 +108,18 @@ def set_params(
     m_min_idle_interval_minutes: Optional[int] = None,
     m_failed_dict: Optional[dict] = None,
     m_min_failed_idle_interval_minutes: Optional[int] = None,
+    m_max_proxy_wait_seconds: Optional[float] = None,
 ) -> None:
-    """Set module-level rate-limiting/throttling parameters: inter-request delay, max IP queries per session, and the proxy-touched/proxy-failed tracking dicts and idle intervals."""
+    """Set module-level rate-limiting/throttling parameters: inter-request delay, max IP queries per session, and the proxy-touched/proxy-failed tracking dicts and idle intervals.
+
+    ``m_max_proxy_wait_seconds`` limits each wait for a proxy that is neither resting nor failed. After that ``set_proxy`` raises, and ``get_url`` counts a
+    failed attempt. Without a limit (the default) a pool of one port waits after a block for as long as that port rests, a day unless
+    ``m_min_failed_idle_interval_minutes`` says otherwise.
+    """
     _facade.delay = m_delay
     _facade.max_ip_queries = m_max_ip_queries
     _facade.last_used_dict = m_last_used_dict
     _facade.min_idle_interval_minutes = m_min_idle_interval_minutes
     _facade.failed_dict = m_failed_dict
     _facade.min_failed_idle_interval_minutes = m_min_failed_idle_interval_minutes
+    _facade.max_proxy_wait_seconds = m_max_proxy_wait_seconds

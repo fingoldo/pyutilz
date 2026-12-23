@@ -10,6 +10,7 @@ from unittest.mock import MagicMock
 import pytest
 
 import pyutilz.web.web as web
+from pyutilz.web.exceptions import NoFreeProxyError
 from pyutilz.web.web import config as cfg
 
 _STATE = (
@@ -32,6 +33,7 @@ _STATE = (
     "min_idle_interval_minutes",
     "failed_dict",
     "min_failed_idle_interval_minutes",
+    "max_proxy_wait_seconds",
     "get_new_smartproxy",
 )
 
@@ -153,6 +155,25 @@ class TestSetProxy:
             cfg.set_proxy(user, password, server)
         assert str(info.value) == "set_proxy: proxy_user, proxy_pass and proxy_server are required (got None)"
 
+    @pytest.mark.parametrize("refusal", [ValueError, NoFreeProxyError])
+    def test_a_refused_call_leaves_everything_as_it_was(self, refusal):
+        web.get_new_smartproxy = MagicMock(return_value={"http": "x"})
+        cfg.set_proxy("u", "p", "s", m_proxy_min_port=1, m_proxy_max_port=2, m_proxy_port=3, m_proxy_type="https")
+        before = {name: getattr(web, name) for name in _STATE}
+        web.get_new_smartproxy.side_effect = NoFreeProxyError("all of them rest")
+
+        with pytest.raises(refusal):
+            cfg.set_proxy(None if refusal is ValueError else "u2", "p2", "s2", m_proxy_min_port=4)
+
+        assert {name: getattr(web, name) for name in _STATE} == before
+
+    def test_the_limit_of_the_wait_is_passed_on(self):
+        web.get_new_smartproxy = MagicMock(return_value={})
+        for limit in (None, 0, 2.5):
+            cfg.set_params(m_max_proxy_wait_seconds=limit)
+            cfg.set_proxy("u", "p", "s")
+            assert web.get_new_smartproxy.call_args.kwargs["max_wait_seconds"] == limit
+
     def test_stores_the_fields_it_was_given(self):
         web.get_new_smartproxy = MagicMock(return_value={"http": "x"})
 
@@ -239,6 +260,7 @@ class TestSetParams:
             m_min_idle_interval_minutes=3,
             m_failed_dict=failed,
             m_min_failed_idle_interval_minutes=4,
+            m_max_proxy_wait_seconds=6.5,
         )
 
         assert web.delay == 2
@@ -247,6 +269,7 @@ class TestSetParams:
         assert web.min_idle_interval_minutes == 3
         assert web.failed_dict is failed
         assert web.min_failed_idle_interval_minutes == 4
+        assert web.max_proxy_wait_seconds == 6.5
 
     def test_defaults_are_no_delay_and_no_query_cap(self):
         cfg.set_params()
@@ -257,3 +280,4 @@ class TestSetParams:
         assert web.min_idle_interval_minutes is None
         assert web.failed_dict is None
         assert web.min_failed_idle_interval_minutes is None
+        assert web.max_proxy_wait_seconds is None

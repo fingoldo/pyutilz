@@ -11,6 +11,11 @@ from typing import Any, Optional
 
 from joblib import hash as joblib_hash  # noqa: F401 -- re-exported: the package binds it for callers/tests
 
+from pyutilz.core.retry_after import retry_after_seconds
+from pyutilz.text.secrets_scrub import CREDENTIAL_NAME_RE, log_excerpt, redact_secrets
+
+from ..url_guard import is_credential_header, require_http_url
+
 # ``__package__`` is "pyutilz.web.web" -- the name the historic flat module logged under. Spelling it
 # this way rather than ``__name__`` (which would be "pyutilz.web.web._common") keeps every log record,
 # and every caplog/logging-config lookup keyed on that name, behaving exactly as before the split.
@@ -19,6 +24,11 @@ logger = logging.getLogger(__package__)
 # Kept as a re-exported public-ish constant (pyutilz.web.web binds it); the authoritative
 # allow-list now lives in pyutilz.web.url_guard.ALLOWED_SCHEMES, which _ensure_http_scheme uses.
 _ALLOWED_URL_SCHEMES = ("http", "https")
+
+# A hostile or buggy server that answers `Retry-After: 999999999` must not park the caller for hours.
+_MAX_RETRY_AFTER_SECONDS = 300.0
+# How much of the parameters or of the body of a request report_params shows.
+_MAX_LOGGED_PARAMS = 1000
 
 
 def _ensure_http_scheme(url: str) -> str:
@@ -31,14 +41,7 @@ def _ensure_http_scheme(url: str) -> str:
     surrounding whitespace / ``HTTP://``. ``UnsafeURLError`` is a ``ValueError`` subclass, so
     every existing ``pytest.raises(ValueError)`` / ``except ValueError`` call site is unaffected.
     """
-    # Imported lazily (function-local) so this module, which every pyutilz.web.web submodule
-    # imports, adds no import-time edge to the pyutilz.web package __init__.
-    from ..url_guard import require_http_url
-
     return require_http_url(url)
-
-
-_SENSITIVE_HEADER_NAMES = frozenset({"authorization", "cookie", "set-cookie", "proxy-authorization", "x-api-key"})
 
 
 def _redact_proxy_url(proxy_url: Optional[str]) -> Optional[str]:
@@ -62,27 +65,37 @@ def _redact_proxies_dict(proxies_dict: Optional[dict]) -> Optional[dict]:
 
 
 def _redact_headers(headers_dict: Optional[dict]) -> Optional[dict]:
-    """Mask ``Authorization``/``Cookie``/etc. header values for safe logging (case-insensitive)."""
+    """Mask the values of credential headers (``Authorization``, ``Cookie``, ``X-Api-Key`` and the like) for safe logging, and secrets inside the others."""
     if not headers_dict:
         return headers_dict
-    return {k: ("***" if k.lower() in _SENSITIVE_HEADER_NAMES else v) for k, v in headers_dict.items()}
+    return {k: "***" if is_credential_header(str(k)) else redact_secrets(v) if isinstance(v, str) else v for k, v in headers_dict.items()}
+
+
+def _mask_params(value: Any) -> Any:
+    """``value`` (the parameters or the body of a request: a dict, a list of pairs, a text) with everything masked that stands under the name of a credential."""
+    if isinstance(value, dict):
+        return {key: "***" if CREDENTIAL_NAME_RE.search(str(key)) else _mask_params(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        if len(value) == 2 and isinstance(value[0], str) and CREDENTIAL_NAME_RE.search(value[0]):  # one field of a form that is given as pairs
+            return (value[0], "***")
+        return [_mask_params(item) for item in value]
+    return value
 
 
 def report_params(url: str, proxies: Any, params: Any, data: Any, json: Any, headers_to_use: Any, timeout: Any) -> None:
     """Log a request's url/proxies/params/data/json/headers/timeout at INFO level, for debugging a fetch.
 
-    Proxy credentials and sensitive headers (Authorization/Cookie/etc.) are redacted before
-    logging -- this function previously logged them in cleartext unconditionally on a common
-    code path (get_url()'s blocking-status branch, not gated on verbose=True), and the plaintext
-    proxy password embedded in the proxies URL string would land directly in the log stream.
+    Credentials are masked wherever they can be recognised: in the proxy URL, in headers, in the query string, and under names such as ``password`` or
+    ``api_key`` in the parameters and the body, which are also cut to a readable length. ``get_url`` calls this for every blocking status, not
+    only with ``verbose=True``, so a login form would otherwise be written to the log as soon as the site refuses it.
     """
     logger.info(
         "url=%s, proxies=%s, params=%s, data=%s, json=%s, headers=%s, timeout=%s",
-        url,
+        redact_secrets(url),
         str(_redact_proxies_dict(proxies)),
-        params,
-        data,
-        json,
+        log_excerpt(_mask_params(params), _MAX_LOGGED_PARAMS),
+        log_excerpt(_mask_params(data), _MAX_LOGGED_PARAMS),
+        log_excerpt(_mask_params(json), _MAX_LOGGED_PARAMS),
         _redact_headers(headers_to_use),
         timeout,
     )
@@ -107,13 +120,22 @@ def _parse_retry_after(res: Any) -> Optional[float]:
     except Exception as e:
         logger.warning("Response object exposes no readable headers mapping (%s); ignoring Retry-After.", e)
         return None
-    if not raw:
-        return None
-    try:
-        seconds = float(str(raw).strip())
-    except (TypeError, ValueError) as exc:
-        logger.debug("_parse_retry_after: Retry-After is not numeric: %s: %s", type(exc).__name__, exc)
-        return None
-    if seconds < 0:
-        return None
-    return min(seconds, 300.0)
+    return retry_after_seconds(raw, max_seconds=_MAX_RETRY_AFTER_SECONDS)
+
+
+def _missing_bytes(res: Any) -> int:
+    """How much of the body the server announced and did not send; 0 when it is complete or its length was never stated.
+
+    urllib3 raises for such a body from version 2 on. Version 1.26, which ``requests`` accepts as well, only keeps the count.
+    """
+    left = getattr(getattr(res, "raw", None), "length_remaining", None)
+    return left if isinstance(left, int) and left > 0 else 0
+
+
+def _close_session(session: Any) -> None:
+    """Close a ``requests.Session`` that has been replaced; without that its pool of connections stays open for as long as somebody refers to it."""
+    if session is not None:
+        try:
+            session.close()
+        except Exception as e:
+            logger.exception(e)

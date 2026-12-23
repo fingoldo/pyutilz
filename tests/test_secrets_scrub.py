@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from pyutilz.text.secrets_scrub import redact_secrets, sanitize_dsn
+import pytest
+
+from pyutilz.text.secrets_scrub import log_excerpt, redact_secrets, sanitize_dsn
 
 
 class TestSanitizeDsn:
@@ -117,3 +119,23 @@ class TestSecondRoundPatterns:
         assert CREDENTIAL_NAME_RE.search("mypassword")
         assert CREDENTIAL_NAME_RE.search("passwords")
         assert not CREDENTIAL_NAME_RE.search("username")
+
+
+class TestLogExcerpt:
+    def test_a_short_text_is_shown_whole_on_one_line(self):
+        assert log_excerpt("Internal error\r\n\n  at line 5\t(main)") == "Internal error at line 5 (main)"
+
+    @pytest.mark.parametrize("length, shown", [(10, "x" * 10), (11, "x" * 10 + "... (11 characters)")])
+    def test_a_longer_one_is_cut_and_its_length_is_given(self, length, shown):
+        assert log_excerpt("x" * length, limit=10) == shown
+
+    def test_a_secret_that_runs_over_the_edge_is_masked(self):
+        shown = log_excerpt("x" * 190 + " token=" + "a1b2c3d4" * 8)
+        assert "a1b2" not in shown
+
+    def test_a_text_that_is_all_spaces_after_the_first_words_still_tells_its_length(self):
+        assert log_excerpt("ok" + " " * 1_000_000) == "ok... (1000002 characters)"
+
+    @pytest.mark.parametrize("value, shown", [(None, "None"), (b"raw", "b'raw'"), ({"a": 1}, "{'a': 1}")])
+    def test_anything_can_be_shown(self, value, shown):
+        assert log_excerpt(value) == shown

@@ -16,7 +16,7 @@ import pytest
 
 # --- F04: every subpackage's __all__ is attribute-reachable --------------------------------------
 
-_SUBPACKAGES = ("data", "dev", "text", "database", "core", "cloud", "stats", "performance", "system", "llm")
+_SUBPACKAGES = ("data", "dev", "text", "database", "core", "cloud", "stats", "performance", "system", "llm", "web")
 
 
 @pytest.mark.parametrize("subpackage", _SUBPACKAGES)
@@ -47,7 +47,7 @@ def test_every_subpackage_all_entry_is_attribute_reachable(subpackage):
     assert not sorted(missing), f"pyutilz.{subpackage}.__all__ names unreachable as attributes: {sorted(missing)}"
 
 
-@pytest.mark.parametrize("subpackage", ("data", "dev", "text", "database", "core"))
+@pytest.mark.parametrize("subpackage", ("data", "dev", "text", "database", "core", "web"))
 def test_subpackage_getattr_still_raises_for_an_unknown_name(subpackage):
     """The PEP 562 hook must not turn every typo into an import attempt."""
     module = importlib.import_module(f"pyutilz.{subpackage}")

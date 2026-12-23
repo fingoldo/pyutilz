@@ -2,6 +2,7 @@
 
 import http
 import ssl
+import urllib.error
 from datetime import datetime, timezone
 from unittest.mock import MagicMock, Mock, patch
 import pytest
@@ -87,7 +88,7 @@ class TestGetExternalIp:
         mock_urlopen.return_value = resp
         assert mod.get_external_ip() is None
 
-    @patch("pyutilz.web.web.ipinfo._direct_urlopen", side_effect=ssl.SSLCertVerificationError("cert"))
+    @patch("pyutilz.web.web.ipinfo._direct_urlopen", side_effect=urllib.error.URLError(ssl.SSLCertVerificationError("cert")))
     def test_ssl_error_skipped(self, mock_urlopen):
         from pyutilz.web import web as mod
         assert mod.get_external_ip() is None

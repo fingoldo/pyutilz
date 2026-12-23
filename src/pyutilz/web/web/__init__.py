@@ -17,7 +17,8 @@ throttling parameters, the provider lists) plus the patchable third-party aliase
 reads and writes them through ``import pyutilz.web.web as _facade``. That is deliberate: with the
 state on the package object, ``pyutilz.web.web.<name>`` remains the single authoritative binding
 for callers and for ``mock.patch``/``monkeypatch.setattr``, exactly as it was before the split --
-a submodule-local copy would silently diverge from it.
+a submodule-local copy would silently diverge from it. For the same reason ``pyutilz.web`` passes the names in
+``_STATE_NAMES`` on to this module instead of holding copies.
 """
 
 # ----------------------------------------------------------------------------------------------------------------------------
@@ -61,6 +62,8 @@ from dataclasses import dataclass
 # is driven from multiple threads. Only the shared-state read/mutate sections are locked --
 # actual network I/O (the HTTP request itself) happens outside the lock.
 _state_lock = threading.Lock()
+# Held while a new session is made for get_url(), which can take long when it has to wait for a proxy; _state_lock is only taken for moments inside it.
+_rotation_lock = threading.Lock()
 
 delay: Optional[int] = 1
 max_ip_queries: Optional[int] = 0
@@ -68,6 +71,7 @@ last_used_dict: Optional[dict] = None
 min_idle_interval_minutes: Optional[int] = None
 failed_dict: Optional[dict] = None
 min_failed_idle_interval_minutes: Optional[int] = None
+max_proxy_wait_seconds: Optional[float] = None
 
 IP_PROVIDERS = ["https://api.ipify.org/", "https://ident.me/", "https://icanhazip.com/"]  # X-15: https so a MITM cannot substitute the IP
 cur_max_ip_queries: int = -1
@@ -123,7 +127,6 @@ COUNTRY_PROVIDERS: List[dict] = [
 
 from ._common import (
     _ALLOWED_URL_SCHEMES,
-    _SENSITIVE_HEADER_NAMES,
     _ensure_http_scheme,
     _error_log_throttle,
     _parse_retry_after,
@@ -137,6 +140,37 @@ from .proxy_pool import get_new_smartproxy, is_rotating_proxy, make_proxies_dict
 from .config import connect, init_vars, set_params, set_proxy
 from .fetching import get_new_session, get_url, handle_blocking
 from .downloads import download_in_parallel, download_to_file
+
+# The names above that hold state rather than functions: they are rebound while the package is in use, so whoever offers them under another path
+# (``pyutilz.web``) has to look them up here each time instead of copying them.
+_STATE_NAMES = frozenset(
+    (
+        "IP_PROVIDERS",
+        "COUNTRY_PROVIDERS",
+        "cur_max_ip_queries",
+        "delay",
+        "failed_dict",
+        "headers",
+        "last_used_dict",
+        "max_ip_queries",
+        "max_proxy_wait_seconds",
+        "min_failed_idle_interval_minutes",
+        "min_idle_interval_minutes",
+        "num_ip_queries",
+        "proxies",
+        "proxy_max_port",
+        "proxy_min_port",
+        "proxy_pass",
+        "proxy_port",
+        "proxy_server",
+        "proxy_type",
+        "proxy_user",
+        "sess",
+        "template_headers",
+        "timeout",
+        "was_blocked",
+    )
+)
 
 # Preserved from the flat module: the session state must be in its documented default shape
 # (headers={}, timeout=10, ...) the moment the module finishes importing, since callers may fetch
@@ -175,6 +209,7 @@ __all__ = [
     "min_idle_interval_minutes",
     "failed_dict",
     "min_failed_idle_interval_minutes",
+    "max_proxy_wait_seconds",
     "IP_PROVIDERS",
     "COUNTRY_PROVIDERS",
     "cur_max_ip_queries",

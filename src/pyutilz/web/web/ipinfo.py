@@ -6,11 +6,15 @@ The provider lists themselves (``IP_PROVIDERS``/``COUNTRY_PROVIDERS``) live in t
 """
 
 import http
-import ssl
+import ipaddress
+from contextlib import closing
 from dataclasses import dataclass
 from random import shuffle
-from typing import Any, Optional, Sequence
+from typing import Any, Callable, Optional, Sequence
 
+from pyutilz.text.secrets_scrub import log_excerpt, redact_secrets
+
+from ..exceptions import WebError
 from ..url_guard import _CheckedRedirectHandler, urlopen_checked
 from ._common import _ensure_http_scheme, logger
 
@@ -55,10 +59,24 @@ def _proxy_opener(proxy_user: Optional[str], proxy_pass: Optional[str], proxy_se
     return _facade.urllib.request.build_opener(_facade.urllib.request.ProxyHandler(proxies), _CheckedRedirectHandler())
 
 
+def _read_text(urlopen: Callable[..., Any], url: str) -> str:
+    """The text that ``url`` answers with. Raises for any status but 200, and for everything that can go wrong before the last byte has been read."""
+    # timeout= is required: urlopen's default is socket._GLOBAL_DEFAULT_TIMEOUT, which
+    # blocks forever unless something else in the process called
+    # socket.setdefaulttimeout() (nothing in this package does) -- a single stalled
+    # provider would otherwise hang the caller indefinitely instead of letting it move
+    # on to the next one. `is not None`, not `or`: a caller-set timeout=0 must not be silently rewritten to 10
+    timeout = _facade.timeout if _facade.timeout is not None else 10
+    with closing(urlopen(_ensure_http_scheme(url), timeout=timeout)) as resp:  # nosec B310 - scheme validated here AND on every redirect hop by the opener
+        if resp.status != http.HTTPStatus.OK:
+            raise WebError(f"status {resp.status}")
+        return str(resp.read().decode("utf8").strip())
+
+
 def get_external_ip(
     proxy_user: Optional[str] = None, proxy_pass: Optional[str] = None, proxy_server: Optional[str] = None, proxy_port: Optional[int] = None
 ) -> Optional[str]:
-    """Return this machine's external IP by querying ``IP_PROVIDERS`` (shuffled) until one responds with a plausible address, or None if all fail.
+    """Return this machine's external IP by querying ``IP_PROVIDERS`` (shuffled) until one responds with an IP address, or None if all fail.
 
     When ``proxy_server`` is given the query goes THROUGH that proxy, so the answer is the proxy's exit
     address - the only reason a caller hands proxy credentials to an external-IP lookup at all. With no
@@ -76,25 +94,17 @@ def get_external_ip(
 
     for source in providers:
         try:
-            # timeout= is required: urlopen's default is socket._GLOBAL_DEFAULT_TIMEOUT, which
-            # blocks forever unless something else in the process called
-            # socket.setdefaulttimeout() (nothing in this package does) -- a single stalled
-            # provider would otherwise hang this whole function indefinitely instead of moving
-            # on to the next shuffled IP_PROVIDERS entry.
-            resp = urlopen(  # nosec B310 - scheme validated above -- `is not None`, not `or`: a caller-set timeout=0 must not be silently rewritten to 10
-                _ensure_http_scheme(source), timeout=_facade.timeout if _facade.timeout is not None else 10
-            )
-        except ssl.SSLCertVerificationError:  # noqa: PERF203 -- per-iteration fault isolation is intentional (skip this provider, try the next)
-            pass
-        except Exception as e:
-            logger.exception(e)  # audit-exempt: unthrottled_hot_loop_log -- one per failed provider attempt, bounded by the provider list
+            answer = _read_text(urlopen, source)
+        except Exception as e:  # per-iteration fault isolation is intentional (skip this provider, try the next)
+            logger.warning("No external IP from %s: %s", redact_secrets(source), redact_secrets(str(e)))  # audit-exempt: unthrottled_hot_loop_log -- one per failed provider attempt, bounded by the provider list
+            continue
+        try:
+            ipaddress.ip_address(answer)
+        except ValueError:
+            # A captive portal and a gateway in trouble answer 200 as well, with a page of theirs
+            logger.warning("Weird IP address received from provider %s: %s", redact_secrets(source), log_excerpt(answer))  # audit-exempt: unthrottled_hot_loop_log -- one per provider response, bounded by the provider list
         else:
-            if resp.status == http.HTTPStatus.OK:
-                res = resp.read().decode("utf8").strip()
-                if "." in res or ":" in res:
-                    return res  # type: ignore[no-any-return]  # resp comes from an untyped pooled-HTTP helper, so .read() is Any
-                else:
-                    logger.warning("Weird IP address received from provider %s: %s", source, res)  # audit-exempt: unthrottled_hot_loop_log -- one per provider response, bounded by the provider list
+            return answer
     return None
 
 
@@ -167,30 +177,16 @@ def get_country_by_ip(ip: Optional[str] = None, providers: Optional[Sequence[dic
 
 
 def get_ipinfo(use_urllib: bool = False, url: str = "https://api.ipify.org?format=json") -> Optional[Any]:
-    """Fetch JSON IP info from ``url``, either directly via ``urllib`` (``use_urllib=True``) or via the module's ``get_url`` (session/proxy-aware) fetcher."""
-    json_loads: Any = jsonlib.loads
+    """Fetch JSON IP info from ``url``, either directly via ``urllib`` (``use_urllib=True``) or via the module's ``get_url`` (session/proxy-aware) fetcher.
 
-    if use_urllib:
-        try:
-            resp = _direct_urlopen(  # nosec B310 - scheme validated here AND on every redirect hop by _direct_urlopen; timeout= avoids blocking forever, see get_external_ip's identical fix -- `is not None`, not `or`: a caller-set timeout=0 must not be silently rewritten to 10
-                _ensure_http_scheme(url), timeout=_facade.timeout if _facade.timeout is not None else 10
-            )
-        except Exception as e:
-            logger.exception(e)
-            return None
-        else:
-            if resp.status == http.HTTPStatus.OK:
-                return json_loads(resp.read().decode("utf8").strip())
-            # Regression fix (2026-07-21 audit round 2, LOW): a non-200 response used to return
-            # `{}` here while an exception (above) returned None -- two different failure values
-            # for the same "the request failed" outcome, unlike get_external_ip's single None
-            # convention and this function's own use_urllib=False branch below.
-            return None
-    else:
+    Returns None, after a warning, whatever it is that went wrong: no connection, another status than 200 (with ``urllib``), a body that is not JSON.
+    """
+    try:
+        if use_urllib:
+            return jsonlib.loads(_read_text(_direct_urlopen, url))
         res = _facade.get_url(url, target="ipinfo", inject_headers={"user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"})
-        try:
-            res = res.json() if res is not None else None
-        except Exception as e:
-            logger.exception(e)
-            res = None
-        return res
+        return res.json() if res is not None else None
+    except Exception as e:
+        # No traceback: get_country_by_ip asks one provider after the other, and that some of them refuse is ordinary there
+        logger.warning("No IP info from %s: %s", redact_secrets(url), redact_secrets(str(e)))
+        return None
