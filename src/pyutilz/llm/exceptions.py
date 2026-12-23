@@ -101,11 +101,12 @@ class ClaudeCodeCallError(LLMProviderError, RuntimeError):
 class ClaudeCodeRateLimitError(ClaudeCodeCallError):
     """The subscription's usage limit is reached. Raised instead of waiting for the reset when the provider was built with ``on_rate_limit="raise"``.
 
-    ``reset_in_seconds`` is the wait until the reset the CLI's message names, None when it names none.
+    ``reset_in_seconds`` is the wait until the reset the CLI's message names, None when it names none; ``details`` carries it too, for a handler that logs
+    the details of every provider error alike.
     """
 
     def __init__(self, message: str, details: dict | None = None, reset_in_seconds: int | None = None):
-        super().__init__(message, details)
+        super().__init__(message, {**(details or {}), "reset_in_seconds": reset_in_seconds})
         self.reset_in_seconds = reset_in_seconds
 
 

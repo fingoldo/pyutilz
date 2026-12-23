@@ -119,7 +119,8 @@ def test_neither_backend_lets_the_cli_buy_a_session_title(spawned, sdk):
         asyncio.run(ccp.ClaudeCodeProvider(backend=backend).generate("the question"))
 
     assert spawned.environments[0]["CLAUDE_CODE_DISABLE_TERMINAL_TITLE"] == "1"
-    assert spawned.environments[0].keys() >= {"PATH"} & os.environ.keys(), "the child keeps the rest of the environment"
+    keeps_the_rest = os.environ.keys() - ccp.ClaudeCodeProvider._NESTED_BLOCK_VARS <= spawned.environments[0].keys()
+    assert keeps_the_rest, "the child keeps the rest of the environment"
     assert sdk.options.env["CLAUDE_CODE_DISABLE_TERMINAL_TITLE"] == "1"
 
 
@@ -190,6 +191,7 @@ def test_a_usage_limit_is_raised_with_the_time_to_its_reset(spawned, sdk, no_sle
         asyncio.run(ccp.ClaudeCodeProvider(backend=backend, on_rate_limit="raise").generate("q"))
     assert isinstance(caught.value, LLMProviderError)
     assert caught.value.reset_in_seconds is not None and 0 < caught.value.reset_in_seconds <= 24 * 3600 + 60
+    assert caught.value.details["reset_in_seconds"] == caught.value.reset_in_seconds
 
 
 def test_a_limit_without_a_time_says_so(spawned, no_sleep):
@@ -197,6 +199,7 @@ def test_a_limit_without_a_time_says_so(spawned, no_sleep):
     with pytest.raises(ClaudeCodeRateLimitError) as caught:
         asyncio.run(ccp.ClaudeCodeProvider(backend="cli", on_rate_limit="raise").generate("q"))
     assert caught.value.reset_in_seconds is None
+    assert caught.value.details["result_event"]["result"] == "usage limit reached", "the details of the failure behind it are kept"
 
 
 def test_another_failure_is_not_a_usage_limit(spawned, no_sleep):
