@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Behaviour change
 
+- `read_config_file` returns None with a warning when the file or the section does not exist; it returned True.
+- `write_config_file` and `read_config_file` keep the case of names; both find a name in any case, but reading without `variables` returns names as written.
 - `cloud.connect_to_s3` returns None with a warning when the settings file lacks a credential; it used to connect with whatever AWS account the machine offers.
 - `web.browser.init` raises `TypeError` for a name that is not a setting; it used to accept it without effect.
 - `web.browser.LoginAndGetCookies` returns True only with every cookie of `required_cookies`; it repeats the login while one is missing and then raises.
@@ -46,6 +48,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `core.atomic_write.replace_content` replaces the content of a file in one step and leaves its permissions as they are.
 - `web.proxy.ProxyRelay` opens a port on this machine in front of a proxy that wants a user name and a password.
 - `web.get_url(idempotent=False)` sends a request again only while it has not reached the server; when its answer is lost, `web.exceptions.OutcomeUnknownError` is raised.
 - `web.set_params(m_max_proxy_wait_seconds=...)` limits the wait for a free proxy; then `web.exceptions.NoFreeProxyError` is raised.
@@ -105,6 +108,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `write_config_file`, `serialize` and `save_tokens_to_file` leave the older file as it was when the write fails.
+- `read_config_file` accepts a space after the comma in `variables`, and a file with a byte order mark.
+- Writing a file that another program has open for a moment on Windows waits instead of failing.
 - `cloud.get_from_s3_or_cache`: a damaged zip no longer leaves a broken object that passes for the real one, and is not downloaded for ever.
 - `cloud.mailru`: names with a space, `#`, `?` or a letter outside ASCII lead to the right file.
 - `cloud.mailru.open_public_file` raises `IncompleteRead` when the connection breaks, instead of ending as if the file were complete.

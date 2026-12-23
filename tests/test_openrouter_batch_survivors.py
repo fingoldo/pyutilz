@@ -57,7 +57,8 @@ class TestAtomicWrite:
         assert path.read_text(encoding="utf-8").index('"a"') < path.read_text(encoding="utf-8").index('"b"')
         assert not (tmp_path / "state.json.tmp").exists()
 
-    def test_the_temporary_file_is_the_target_with_a_tmp_suffix(self, tmp_path, monkeypatch):
+    def test_each_write_has_a_temporary_file_of_its_own_beside_the_target(self, tmp_path, monkeypatch):
+        """With one name for all, two processes on the same state wrote into each other's file."""
         seen = []
         real_replace = ob.os.replace
 
@@ -66,9 +67,27 @@ class TestAtomicWrite:
             real_replace(src, dst)
 
         monkeypatch.setattr(ob.os, "replace", record)
-        path = tmp_path / "state.json"
-        ob._atomic_write_json(path, {"x": 1})
-        assert seen == [(str(path) + ".tmp", str(path))]
+        targets = [tmp_path / "state.json", tmp_path / "other.json"]
+        for path in targets:
+            ob._atomic_write_json(path, {"x": 1})
+        assert [dst for _src, dst in seen] == [str(path) for path in targets]
+        assert all(src.startswith(dst + ".tmp.") for src, dst in seen)
+
+    def test_the_state_of_a_paid_batch_survives_a_reader_and_is_on_disk_at_once(self, tmp_path, monkeypatch):
+        """On Windows a reader keeps a file from being replaced for a moment; the write failed, and the id of the batch was in no file."""
+        refusals, synced = [PermissionError("in use"), PermissionError("in use")], []
+        real_replace, real_fsync = ob.os.replace, ob.os.fsync
+
+        def busy(src, dst):
+            if refusals:
+                raise refusals.pop()
+            real_replace(src, dst)
+
+        monkeypatch.setattr(ob.os, "replace", busy)
+        monkeypatch.setattr(ob.os, "fsync", lambda fd: synced.append(real_fsync(fd)))
+        ob._atomic_write_json(tmp_path / "state.json", {"batch_id": "b1"})
+        assert json.loads((tmp_path / "state.json").read_text(encoding="utf-8")) == {"batch_id": "b1"}
+        assert refusals == [] and len(synced) == 1
 
     def test_the_parent_directory_is_created_when_missing(self, tmp_path):
         path = tmp_path / "nested" / "dir" / "state.json"

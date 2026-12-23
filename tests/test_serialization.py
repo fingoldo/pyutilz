@@ -477,9 +477,6 @@ class TestAtomicWrite:
             atomic_write_bytes(str(target), lambda f: f.write(b"x"))
         assert list(tmp_path.iterdir()) == []
 
-    def test_the_counter_gives_each_write_its_own_temp_name(self):
-        assert ser_mod._atomic_write_counter() != ser_mod._atomic_write_counter()
-
     def test_a_failed_descriptor_adoption_closes_the_raw_descriptor(self, tmp_path):
         with _patch("pyutilz.core.serialization.os.fdopen", side_effect=RuntimeError("no fdopen")), _patch(
             "pyutilz.core.serialization.os.close"

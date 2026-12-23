@@ -48,6 +48,7 @@ except ImportError:  # optional extra 'llm': absent in a core-only install
     httpx = None
 
 from pyutilz.core import jsonlib
+from pyutilz.core.atomic_write import replace_content
 from pyutilz.llm import _reasoning
 from pyutilz.llm.exceptions import LLMProviderError
 
@@ -111,11 +112,12 @@ class BatchResult:
 
 
 def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
-    """Write ``payload`` as JSON through a temporary file and a rename, so a crash never leaves a half-written file."""
+    """Write ``payload`` as JSON through a temporary file and a rename, so a crash never leaves a half-written file.
+
+    On disk before it returns (``fsync``): without the id in this file a batch that is paid for cannot be found again.
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_bytes(jsonlib.dumps_bytes(payload, indent=True, sort_keys=True))
-    os.replace(tmp, path)
+    replace_content(path, jsonlib.dumps_bytes(payload, indent=True, sort_keys=True), fsync=True)
 
 
 def load_job_state(state_path: str | os.PathLike[str]) -> dict[str, Any] | None:

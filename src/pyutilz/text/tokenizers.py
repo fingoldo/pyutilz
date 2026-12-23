@@ -339,7 +339,8 @@ class AdvancedTokenizer:
         # --------------------------------------------------------------------------------------------------------------------------------------------------------------------
         # Save computed data
         # --------------------------------------------------------------------------------------------------------------------------------------------------------------------
-        import pickle, gzip  # nosec B403 - pickle is only used below to serialize this class's own in-memory stats dict to a local file; no untrusted data is ever unpickled here
+        import io, pickle, gzip  # nosec B403 - pickle is only used below to serialize this class's own in-memory stats dict to a local file; no untrusted data is ever unpickled here
+        from pyutilz.core.atomic_write import replace_content
 
         whole = dict()
 
@@ -351,8 +352,10 @@ class AdvancedTokenizer:
         for var in vars_to_use:
             whole[var] = getattr(self, var)
 
-        with gzip.open(f"{file_name}.pickle", "wb") as handle:
+        packed = io.BytesIO()
+        with gzip.open(packed, "wb") as handle:
             pickle.dump(whole, handle, protocol=pickle.HIGHEST_PROTOCOL)
+        replace_content(f"{file_name}.pickle", packed.getvalue())
         # X-06: record a sha256 sidecar so load_tokens(..., verify_sidecar=True) can detect a swapped file.
         from pyutilz.core.safe_pickle import write_sidecar
 

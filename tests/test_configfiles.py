@@ -73,10 +73,71 @@ class TestRead:
         write_config_file(ini_path, {"a": 1}, section="MAIN", encryption=None)
         assert read_config_file(ini_path, {}, section=5) is None
 
-    def test_a_missing_file_reads_nothing_and_still_succeeds(self, tmp_path):
+    @pytest.mark.parametrize(
+        ("name", "section", "said"),
+        [("absent.ini", "MAIN", "it does not exist or cannot be opened"), ("settings.ini", "NOPE", "it has no section [NOPE]"), ("absent.ini", None, "it does not exist")],
+    )
+    def test_what_is_not_there_is_a_failure_that_is_named(self, tmp_path, ini_path, caplog, name, section, said):
+        """``if read_config_file(...)`` is how callers ask whether they have their credentials."""
+        write_config_file(ini_path, {"api_key": 1}, section="MAIN", encryption=None)
         out: dict = {}
-        assert read_config_file(str(tmp_path / "absent.ini"), out, section=None) is True
-        assert out == {}
+        with caplog.at_level(logging.WARNING):
+            assert read_config_file(str(tmp_path / name), out, section=section, variables="api_key, mode") is None
+        assert out == ({} if section is None else {"api_key": None, "mode": None})
+        assert f"Nothing was read from the config file {tmp_path / name}: {said}" in caplog.text
+        assert "Traceback" not in caplog.text
+
+    def test_a_missing_variable_is_named(self, ini_path, caplog):
+        write_config_file(ini_path, {"a": 1}, section="ONE", encryption=None)
+        write_config_file(ini_path, {"b": 2}, section="TWO", encryption=None)
+        with caplog.at_level(logging.WARNING):
+            assert read_config_file(ini_path, {}, section="ONE", variables="a, b, c", encryption=None) is True
+            assert read_config_file(ini_path, {}, variables="a,b,c", encryption=None) is True  # each is in one of the sections, except c
+        assert caplog.messages == [f"The config file {ini_path} has no b, c in section [ONE]", f"The config file {ini_path} has no c"]
+
+    @pytest.mark.parametrize("variables", ["api_key, mode", " api_key ,mode,", ("api_key", "mode")])
+    def test_spaces_and_a_last_comma_in_the_list_do_not_matter(self, ini_path, variables):
+        write_config_file(ini_path, {"api_key": 5, "mode": "x"}, encryption=None)
+        out: dict = {}
+        assert read_config_file(ini_path, out, section="MAIN", variables=variables, encryption=None) is True
+        assert out == {"api_key": 5, "mode": "x"}
+
+    def test_a_byte_order_mark_is_not_part_of_the_first_section(self, tmp_path, ini_path):
+        """PowerShell 5.1 (``-Encoding utf8``) and the older Notepad write one, and the whole file was refused."""
+        (tmp_path / "settings.ini").write_text("[MAIN]\na = 1\n", encoding="utf-8-sig")
+        assert write_config_file(ini_path, {"b": 2}, encryption=None) is True
+        out: dict = {}
+        assert read_config_file(ini_path, out, section="MAIN", encryption=None) is True
+        assert out == {"a": 1, "b": 2}
+
+
+class TestTheCaseOfNames:
+    def test_a_name_comes_back_as_it_was_written(self, ini_path):
+        write_config_file(ini_path, {"API_KEY": 5, "Mode": "x"}, encryption=None)
+        out: dict = {}
+        read_config_file(ini_path, out, section="MAIN", encryption=None)
+        assert out == {"API_KEY": 5, "Mode": "x"}
+
+    @pytest.mark.parametrize("written", ["api_key", "API_KEY", "Api_Key"])
+    def test_a_name_is_found_in_whatever_case_the_file_has_it(self, ini_path, written):
+        """Files that an older version has written hold all names in lower case."""
+        write_config_file(ini_path, {written: 5}, encryption=None)
+        out: dict = {}
+        read_config_file(ini_path, out, section="MAIN", variables="API_KEY,api_key", encryption=None)
+        assert out == {"API_KEY": 5, "api_key": 5}
+
+    def test_a_new_spelling_takes_the_place_of_the_older_one(self, ini_path):
+        write_config_file(ini_path, {"api_key": "old", "other": 1}, encryption=None)  # pragma: allowlist secret -- made up
+        write_config_file(ini_path, {"API_KEY": "new"}, encryption=None)  # pragma: allowlist secret -- made up
+        out: dict = {}
+        read_config_file(ini_path, out, section="MAIN", encryption=None)
+        assert out == {"other": 1, "API_KEY": "new"}  # pragma: allowlist secret -- made up
+
+    def test_the_entry_of_a_section_goes_before_the_default(self, tmp_path, ini_path):
+        (tmp_path / "settings.ini").write_text("[DEFAULT]\nhost = everywhere\nport = 1\n[DB]\nHost = here\n", encoding="utf-8")
+        out: dict = {}
+        read_config_file(ini_path, out, section="DB", variables="host,Host,PORT", encryption=None)
+        assert out == {"host": "here", "Host": "here", "PORT": 1}
 
 
 class TestWriteModes:
@@ -99,6 +160,26 @@ class TestWriteModes:
         out: dict = {}
         read_config_file(ini_path, out, section="MAIN", encryption=None)
         assert out == {"a": 1}
+
+    @pytest.mark.parametrize("failure", ["a value that cannot be encoded", "a file that cannot be read"])
+    def test_a_failed_write_leaves_every_section_as_it_was(self, tmp_path, ini_path, caplog, monkeypatch, failure):
+        """The file was emptied first and then filled section by section, and a file that could not be opened was taken for an empty one."""
+        for section in ("MAIN", "DB", "S3"):
+            write_config_file(ini_path, {"key": section}, section=section, encryption=None)
+        before = (tmp_path / "settings.ini").read_bytes()
+        real_open = open
+
+        def _locked(file, mode="r", *args, **kwargs):
+            if failure == "a file that cannot be read" and str(file) == ini_path and "r" in mode:
+                raise PermissionError(13, "in use", ini_path)
+            return real_open(file, mode, *args, **kwargs)
+
+        monkeypatch.setattr("builtins.open", _locked)
+        value = "caf\ud83d" if failure == "a value that cannot be encoded" else "fine"
+        assert write_config_file(ini_path, {"title": value}, encryption=None) is None
+        monkeypatch.undo()
+        assert (tmp_path / "settings.ini").read_bytes() == before
+        assert f"The config file {ini_path} was not written" in caplog.text
 
     def test_a_variable_absent_from_the_values_is_warned_and_skipped(self, ini_path, caplog):
         with caplog.at_level(logging.WARNING):

@@ -11,13 +11,12 @@ connection pool of boto3 or redis that several threads share.
 import contextlib
 import http
 import os
-import shutil
 import uuid
 from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
 from typing import Any, Callable, Deque, Dict, List, NamedTuple, Optional, Sequence, Tuple
 
-from pyutilz.core.safe_pickle import _replace_with_retry
+from pyutilz.core.atomic_write import can_be_replaced, put_in_place
 from pyutilz.text.secrets_scrub import redact_secrets
 
 from ..exceptions import UnsafeURLError, WebError
@@ -294,33 +293,16 @@ def _open(url: str, headers: Optional[dict], timeout: Optional[float], stream: b
 def _save_body(response: Any, filename: str, chunk_size: int) -> None:
     """Write the body of ``response`` to ``filename``, which is not touched before the whole of it has arrived."""
     path = os.path.realpath(filename)  # a symbolic link stays one: what it points to is replaced
-    if os.path.exists(path) and not _can_be_replaced(path):
+    if os.path.exists(path) and not can_be_replaced(path):
         _copy_body(response, path, chunk_size)
         return
     part = os.path.join(os.path.dirname(path), f".{uuid.uuid4().hex}.part")
     try:
         _copy_body(response, part, chunk_size)
-        if os.path.exists(path):
-            _take_over_rights(path, part)
-        _replace_with_retry(part, path)
+        put_in_place(part, path)
     finally:
         with contextlib.suppress(OSError):  # it is gone already when all went well
             os.remove(part)
-
-
-def _can_be_replaced(path: str) -> bool:
-    """False for what can only be written into: a device or a pipe, a file that is mounted by itself, a file in a folder that takes no new ones."""
-    return os.path.isfile(path) and not os.path.ismount(path) and os.access(os.path.dirname(path), os.W_OK)
-
-
-def _take_over_rights(path: str, part: str) -> None:
-    """Give ``part`` the permissions of the file at ``path``, which it is going to replace, and its owner where the system lets us."""
-    chown = getattr(os, "chown", None)  # not on Windows
-    if chown is not None:
-        info = os.stat(path)
-        with contextlib.suppress(OSError):  # only root may give a file away
-            chown(part, info.st_uid, info.st_gid)
-    shutil.copymode(path, part)
 
 
 def _copy_body(response: Any, path: str, chunk_size: int) -> None:

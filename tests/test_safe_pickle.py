@@ -355,46 +355,6 @@ class TestSafeLoadMessages:
             safe_load(str(tmp_path / "absent.pkl"))
 
 
-class TestReplaceRetry:
-    def test_the_retry_backs_off_by_a_growing_tenth_of_a_second(self, tmp_path):
-        sleeps = []
-        calls = []
-
-        def flaky(src, dst):
-            calls.append(1)
-            if len(calls) < 4:
-                raise PermissionError("busy")
-
-        with _patch("pyutilz.core.safe_pickle.os.replace", side_effect=flaky), _patch("pyutilz.core.safe_pickle.time.sleep", side_effect=sleeps.append):
-            sp._replace_with_retry("a", "b")
-        assert sleeps == [0.01, 0.02, 0.03]
-        assert len(calls) == 4
-
-    def test_the_retry_budget_is_ten_attempts(self):
-        calls = []
-
-        def always_busy(src, dst):
-            calls.append(1)
-            raise PermissionError("busy")
-
-        with _patch("pyutilz.core.safe_pickle.os.replace", side_effect=always_busy), _patch("pyutilz.core.safe_pickle.time.sleep"), pytest.raises(
-            PermissionError
-        ):
-            sp._replace_with_retry("a", "b")
-        assert len(calls) == 10
-
-    def test_other_errors_are_not_retried(self):
-        calls = []
-
-        def boom(src, dst):
-            calls.append(1)
-            raise OSError("disk gone")
-
-        with _patch("pyutilz.core.safe_pickle.os.replace", side_effect=boom), pytest.raises(OSError):
-            sp._replace_with_retry("a", "b")
-        assert len(calls) == 1
-
-
 class TestKeywordOnlyAndSidecarShape:
     def test_verify_sidecar_refuses_a_positional_allow_unverified(self, tmp_path):
         p = tmp_path / "kw.pkl"
@@ -419,11 +379,6 @@ class TestKeywordOnlyAndSidecarShape:
         with pytest.raises(TypeError):
             safe_dump({"a": 1}, str(p), 2)
         assert not p.exists()
-
-    def test_replace_with_retry_refuses_a_positional_attempts(self):
-        with _patch("pyutilz.core.safe_pickle.os.replace") as replace, pytest.raises(TypeError):
-            sp._replace_with_retry("a", "b", 3)
-        replace.assert_not_called()
 
     def test_a_sidecar_with_trailing_text_after_the_digest_is_refused_and_logged(self, tmp_path, caplog):
         p = tmp_path / "trailing.pkl"

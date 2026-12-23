@@ -62,7 +62,8 @@ from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Unio
 import numpy as np
 
 from pyutilz.core._hash_parts import array_parts, parts_of, prints_in_full, table_types
-from pyutilz.core.safe_pickle import PickleVerificationError, _HashingWriter, _replace_with_retry, _write_sidecar_digest, safe_load
+from pyutilz.core.atomic_write import replace_with_retry
+from pyutilz.core.safe_pickle import PickleVerificationError, _HashingWriter, _write_sidecar_digest, safe_load
 
 
 class _KeyLockEntry:
@@ -668,7 +669,7 @@ class DiskCache:
                 with os.fdopen(os.open(tmp_path, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600), "wb") as f:
                     hashing = _HashingWriter(f)  # the sidecar needs no second pass over the file, and follows at once
                     pickle.dump(value, hashing, protocol=_PICKLE_PROTOCOL)
-                _replace_with_retry(str(tmp_path), str(path))
+                replace_with_retry(str(tmp_path), str(path))
                 try:
                     _write_sidecar_digest(str(path), hashing.hexdigest())
                     stored = True

@@ -26,7 +26,7 @@ from typing import Any, Dict, FrozenSet, List, NamedTuple, Optional, Tuple, cast
 from pyutilz.core import jsonlib
 from pyutilz.core.env_flag import env_flag
 from pyutilz.core.retry_after import retry_after_seconds
-from pyutilz.core.serialization import atomic_write_bytes
+from pyutilz.core.atomic_write import atomic_write_bytes
 from pyutilz.text.secrets_scrub import redact_secrets
 from pyutilz.web.exceptions import UnsafeURLError
 from pyutilz.web.url_guard import ALLOWED_SCHEMES, require_http_url, urlopen_checked
@@ -227,10 +227,16 @@ class CachedHttpClient:
         return self.cache_dir / tag / f"{digest}.json"
 
     def _write_cache_entry(self, path: Path, payload: Dict[str, Any]) -> None:
-        """Atomically write a JSON cache entry, creating parent directories as needed."""
-        path.parent.mkdir(parents=True, exist_ok=True)
+        """Atomically write a JSON cache entry, creating parent directories as needed.
+
+        A failure is logged and no more: the document is there, and all that is lost is that the next call has to ask the server again.
+        """
         body = jsonlib.dumps_bytes(payload)
-        atomic_write_bytes(str(path), lambda f: f.write(body))
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            atomic_write_bytes(str(path), lambda f: f.write(body))
+        except OSError as exc:
+            logger.warning("cached_client: the cache entry %s cannot be written: %s", path, exc)
 
     def _stored(self, path: Path, field: str) -> Tuple[bool, Any]:
         """``(True, value)`` of ``field`` in the cache entry at ``path``; ``(False, None)`` when there is none, or a damaged one, which is fetched again."""

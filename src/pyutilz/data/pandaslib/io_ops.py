@@ -9,7 +9,8 @@ import contextlib
 import shutil
 import tempfile
 
-from pyutilz.core.safe_pickle import PickleVerificationError, _replace_with_retry, verify_sidecar, write_sidecar
+from pyutilz.core.atomic_write import put_in_place
+from pyutilz.core.safe_pickle import PickleVerificationError, verify_sidecar, write_sidecar
 
 from ._common import (
     gc,
@@ -61,9 +62,7 @@ def _write_frame(df: pd.DataFrame, path: str, write_fcn: str) -> None:
     staging = tempfile.mkdtemp(prefix=".", dir=folder or os.curdir)
     try:
         getattr(df, write_fcn)(join(staging, name))
-        if os.name == "posix" and os.path.exists(path):
-            shutil.copymode(path, join(staging, name))
-        _replace_with_retry(join(staging, name), path)
+        put_in_place(join(staging, name), path)
     finally:
         shutil.rmtree(staging, ignore_errors=True)
     if os.path.isfile(f"{path}{_SIDECAR}"):

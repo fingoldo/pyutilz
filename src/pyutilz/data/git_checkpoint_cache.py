@@ -32,22 +32,19 @@ is itself the durability guarantee a project already relies on for everything el
 from __future__ import annotations
 
 import gzip
-import os
-import uuid
 from pathlib import Path
 from typing import Any
 
 from pyutilz.core import jsonlib
+from pyutilz.core.atomic_write import replace_content
 
 
 def _atomic_write_bytes(path: Path, payload: bytes) -> None:
-    """Write ``payload`` to ``path`` via a per-process-unique temp file then ``Path.replace`` --
+    """Write ``payload`` to ``path`` via a per-process-unique temp file that then replaces it --
     atomic on both POSIX and Windows (same volume), so a crash mid-write never leaves ``path``
     holding a torn/partial file that a reader could mistake for valid data."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = path.with_suffix(f".{os.getpid()}.{uuid.uuid4().hex[:8]}{path.suffix}.tmp")
-    tmp_path.write_bytes(payload)
-    tmp_path.replace(path)
+    replace_content(path, payload)
 
 
 def write_json_checkpoint(obj: Any, checkpoint_path: Path) -> None:

@@ -250,6 +250,18 @@ class TestTheStoreNeverClaimsTextItDidNotWrite:
 
         assert _run(DirectoryContentStore(blocker / "texts").put("hello")) is None
 
+    def test_a_text_that_another_writer_has_just_stored_counts_as_stored(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Windows does not replace a file that somebody is reading, and the answer was reported as lost although it was there."""
+        store = DirectoryContentStore(tmp_path)
+
+        def refused(src: str, dst: Path) -> None:
+            Path(dst).write_text("same", encoding="utf-8")  # the other writer
+            raise PermissionError(13, "in use")
+
+        monkeypatch.setattr("os.replace", refused)
+        assert _run(store.put("same")) == sha256_text("same")
+        assert [p.name for p in tmp_path.iterdir()] == [f"{sha256_text('same')}.txt"]
+
     def test_the_same_text_twice_is_one_file(self, tmp_path: Path) -> None:
         store = DirectoryContentStore(tmp_path)
         first, second = _run(store.put("same")), _run(store.put("same"))

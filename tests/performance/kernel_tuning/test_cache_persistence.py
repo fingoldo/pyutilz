@@ -65,6 +65,21 @@ class TestAtomicWrite:
         warned = [r for r in caplog.records if r.levelname == "WARNING" and "atomic write" in r.getMessage()]
         assert len(warned) == 1 and "share violation" in warned[0].getMessage()
 
+    @pytest.mark.parametrize("obstacle", ["a value that is not JSON", "a folder that cannot be made"])
+    def test_it_is_not_the_business_of_the_caller(self, tmp_path, caplog, obstacle):
+        """update() raised, although a failed cache write must never break dispatch, and the temporary file stayed for good."""
+        target, payload = tmp_path / "k.json", {"a": 1}
+        if obstacle == "a value that is not JSON":
+            payload = {"a": object()}
+        else:
+            (tmp_path / "taken").write_text("a file")
+            target = tmp_path / "taken" / "k.json"
+        before = sorted(tmp_path.iterdir())
+        with caplog.at_level("WARNING", logger="pyutilz.performance.kernel_tuning.cache.cache_persistence"):
+            assert _CachePersistenceMixin._atomic_write_json(str(target), payload, backoff=0.0) is False
+        assert sorted(tmp_path.iterdir()) == before
+        assert str(target) in caplog.text
+
 
 class TestRecencyKey:
     def test_the_tuning_time_decides_before_the_mtime(self, tmp_path):

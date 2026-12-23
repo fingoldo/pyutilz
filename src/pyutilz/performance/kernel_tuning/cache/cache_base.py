@@ -6,6 +6,7 @@ import datetime as _dt
 import errno
 import hashlib
 from pyutilz.core import jsonlib
+from pyutilz.core.atomic_write import replace_content
 from pyutilz.core.env_flag import env_flag
 import logging
 import os
@@ -638,10 +639,7 @@ def _copy_entries_adopting(legacy_dir: str, new_dir: str, legacy_fp: str, new_fp
                 except (ValueError, TypeError):
                     pass  # not a record: copied as it is
                 os.makedirs(os.path.dirname(dst), exist_ok=True)
-                tmp = f"{dst}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex}.tmp"
-                with open(tmp, "wb") as f:
-                    f.write(data)
-                os.replace(tmp, dst)
+                replace_content(dst, data)
                 adopted += 1
             except OSError as e:
                 logger.debug("adopting %s failed: %s", src, e)

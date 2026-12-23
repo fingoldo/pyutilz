@@ -69,24 +69,30 @@ class _CachePersistenceMixin(_CacheState):
         without FILE_SHARE_DELETE can make ``os.replace`` transiently raise
         ``OSError`` errno 5/13). Returns True on success, False on persistent
         failure (logged at WARNING -- a failed cache write must never break
-        dispatch). Each attempt writes a FRESH uniquely-named temp file so a
+        dispatch); the same for a payload that JSON cannot hold and for a folder
+        that cannot be made. Each attempt writes a FRESH uniquely-named temp file so a
         concurrent writer never collides on the temp name."""
-        os.makedirs(os.path.dirname(final_path), exist_ok=True)
+        try:
+            body = jsonlib.dumps(payload, indent=True, sort_keys=True)
+        except (TypeError, ValueError) as e:
+            logger.warning("kernel_tuning_cache: %s is not written, its content is not JSON: %s", final_path, e)
+            return False
         last_err: Optional[Exception] = None
         for attempt in range(max(1, retries)):
             tmp = f"{final_path}.{os.getpid()}.{random.randrange(1 << 30):x}.tmp"  # nosec B311 - unique-ish temp filename suffix to avoid concurrent-writer collisions, not security/cryptographic use
             try:
+                os.makedirs(os.path.dirname(final_path), exist_ok=True)
                 with open(tmp, "w", encoding="utf-8") as f:
-                    f.write(jsonlib.dumps(payload, indent=True, sort_keys=True))
+                    f.write(body)
                 os.replace(tmp, final_path)
                 return True
             except OSError as e:
                 last_err = e
-                with contextlib.suppress(OSError):
-                    if os.path.exists(tmp):
-                        os.remove(tmp)
-                if attempt < retries - 1:
-                    time.sleep(backoff * (attempt + 1))
+            finally:
+                with contextlib.suppress(OSError):  # it is gone already when it has become the target
+                    os.remove(tmp)
+            if attempt < retries - 1:
+                time.sleep(backoff * (attempt + 1))
         # WARNING, not DEBUG: the caller keeps the tuning in memory only, so a lost write reads as "the sweep persisted nothing" on the next start.
         logger.warning("kernel_tuning_cache: atomic write of %s failed after %d tries: %s", final_path, retries, last_err)
         return False

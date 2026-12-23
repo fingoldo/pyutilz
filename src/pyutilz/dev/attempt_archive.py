@@ -29,6 +29,7 @@ that made the call, where the per-call attributes are still this call's.
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import functools
 import hashlib
@@ -173,13 +174,15 @@ class DirectoryContentStore:
             try:
                 with os.fdopen(fd, "wb") as fh:
                     fh.write(text.encode("utf-8"))
-                os.replace(tmp, target)
-            except BaseException:
                 try:
+                    os.replace(tmp, target)
+                except PermissionError:
+                    # Windows does not replace a file that somebody is reading. The name is the digest of the content, so if it is there, the text is stored.
+                    if not target.exists():
+                        raise
+            finally:
+                with contextlib.suppress(OSError):  # it is gone already when it has become the target
                     os.unlink(tmp)
-                except OSError:
-                    pass
-                raise
         except OSError as exc:
             logger.warning("could not store response text %s under %s: %s", digest[:12], self.root, exc)
             return None

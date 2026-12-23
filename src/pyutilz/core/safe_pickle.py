@@ -48,10 +48,11 @@ import os
 import pickle  # nosec B403 - this module's whole purpose is guarding pickle.load behind sha256 sidecar verification (see safe_load below and the module-level THREAT MODEL CAVEAT docstring); callers needing tamper-resistance against a co-located attacker must layer keyed integrity on top
 import re
 import threading
-import time
 import uuid
 from os.path import isfile
 from typing import Any, Dict, Iterator, Optional
+
+from pyutilz.core.atomic_write import replace_with_retry as _replace_with_retry
 
 logger = logging.getLogger(__name__)
 
@@ -330,11 +331,9 @@ def safe_dump(obj: Any, path: str, *, protocol: int = pickle.HIGHEST_PROTOCOL) -
                 f.flush()
                 os.fsync(f.fileno())
             _replace_with_retry(tmp, path)
-        except Exception:
-            try:
+        except BaseException:
+            with contextlib.suppress(OSError):
                 os.remove(tmp)
-            except OSError:
-                pass
             raise
         # The digest of the bytes written, computed while dumping: no read-back of the whole payload.
         _write_sidecar_digest(path, hashing.hexdigest())
@@ -363,19 +362,3 @@ class _HashingWriter:
     def hexdigest(self) -> str:
         """Lowercase hex sha256 of everything written so far."""
         return self._h.hexdigest()
-
-
-def _replace_with_retry(src: str, dst: str, *, attempts: int = 10, base_delay: float = 0.01) -> None:
-    """``os.replace(src, dst)`` retrying transient Windows sharing-violation ``PermissionError``.
-
-    Only ``PermissionError`` is retried (the concurrent-replace race); any other exception propagates
-    immediately on the first attempt.
-    """
-    for attempt in range(attempts):
-        try:
-            os.replace(src, dst)
-            return
-        except PermissionError:  # noqa: PERF203 -- per-attempt retry loop; the try/except IS the retry mechanism
-            if attempt == attempts - 1:
-                raise
-            time.sleep(base_delay * (attempt + 1))

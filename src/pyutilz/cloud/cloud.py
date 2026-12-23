@@ -20,6 +20,8 @@ from os.path import exists
 from time import sleep
 from typing import Any as _Any, Optional as _Optional
 
+from pyutilz.core.atomic_write import replace_with_retry
+
 # --------------------------------------------------------------------------------------------------------------
 # Inits
 # --------------------------------------------------------------------------------------------------------------
@@ -216,7 +218,7 @@ def _move_into(source: str, target: str) -> None:
         if os.path.isdir(moved) and os.path.isdir(place):
             _move_into(moved, place)
         else:
-            os.replace(moved, place)
+            replace_with_retry(moved, place)
 
 
 def _unpack_whole(archive: str, target: str) -> None:

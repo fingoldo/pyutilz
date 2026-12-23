@@ -186,7 +186,7 @@ class TestTheFileOnDisk:
 
     def test_a_device_is_written_into_and_not_replaced(self, monkeypatch):
         serve(monkeypatch, [Reply(body=b"content")])
-        monkeypatch.setattr(downloads, "_replace_with_retry", lambda *_args: pytest.fail("replaced the null device"))
+        monkeypatch.setattr(downloads, "put_in_place", lambda *_args: pytest.fail("replaced the null device"))
         assert web.download_to_file(A, os.devnull) is True
 
     @pytest.mark.parametrize("obstacle", [("access", False), ("ismount", True)], ids=["folder takes no new files", "file is mounted by itself"])
@@ -195,7 +195,7 @@ class TestTheFileOnDisk:
         path.write_bytes(b"older version")
         name, answer = obstacle
         monkeypatch.setattr(downloads.os if name == "access" else downloads.os.path, name, lambda *_args: answer)
-        monkeypatch.setattr(downloads, "_replace_with_retry", lambda *_args: pytest.fail("tried to replace it"))
+        monkeypatch.setattr(downloads, "put_in_place", lambda *_args: pytest.fail("tried to replace it"))
         serve(monkeypatch, [Reply(body=b"new version")])
         assert web.download_to_file(A, str(path)) is True
         assert path.read_bytes() == b"new version"

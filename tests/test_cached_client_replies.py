@@ -292,3 +292,18 @@ def test_no_log_line_shows_the_key_in_the_address(client, serve, caplog, monkeyp
     assert len(caplog.records) >= 2
     assert "q=1" in caplog.text
     assert key not in caplog.text
+
+
+class TestACacheThatCannotBeWritten:
+    def test_the_document_is_returned_all_the_same(self, serve, client, monkeypatch, caplog):
+        """It had been fetched, and the caller got the PermissionError of the cache file in its place."""
+        serve(lambda: _full(b'{"a": 1}'))
+
+        def refused(*_args, **_kwargs):
+            raise PermissionError(13, "in use")
+
+        monkeypatch.setattr(cached_client, "atomic_write_bytes", refused)
+        with caplog.at_level(logging.WARNING, logger=cached_client.logger.name):
+            assert client.get_json(URL, "tag") == {"a": 1}
+            assert client.get_text(URL, "tag") == '{"a": 1}'
+        assert [message for message in caplog.messages if "cannot be written: [Errno 13] in use" in message] == caplog.messages and len(caplog.messages) == 2
