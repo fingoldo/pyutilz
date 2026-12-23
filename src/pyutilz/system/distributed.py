@@ -213,4 +213,4 @@ def heartbeat_scraper(status: str = "ok", ip: Optional[str] = None) -> None:
     # and None as parameters, so no heartbeat could ever execute.
     sql, params = get_heartbeat_sql(status, ip)
     if sql:
-        db.safe_execute(sql, params)
+        db.safe_execute(sql, params, replay=True)  # an upsert of the current state: applying it twice does no harm

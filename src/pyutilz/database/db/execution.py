@@ -6,7 +6,10 @@ SQLAlchemy-engine raw-SQL escape hatches (``select``/``execute_alchemy``/``showc
 ``explain_table``).
 """
 
-from typing import Any, Dict, Iterable, Optional, Tuple, Union
+from collections.abc import MutableMapping
+from functools import partial
+from itertools import islice
+from typing import Any, Dict, FrozenSet, Iterable, Iterator, List, NamedTuple, Optional, Tuple, Union
 
 from pyutilz.core import jsonlib
 from pyutilz.database.exceptions import SQLValidationError
@@ -19,12 +22,13 @@ from ._common import (
     timezone,
     execute_values,
     DuplicateTable,
-    OperationalError,
-    InternalError,
     InterfaceError,
+    psycopg2,
     sqlalchemy,
     PAGE_SIZE,
 )
+from ._replay import ROLLED_BACK_CODES, Call, Outcome, in_transaction, is_cursor_collision, may_repeat, outcome_of
+from .connection import _note_connection_used, _probe_connection, _reconnect_for_retry
 from .sql_helpers import construct_templates_and_values, validate_sql_identifier
 
 # See the PROJECT IDIOM comment in connection.py: attribute access on the facade is what keeps the
@@ -37,18 +41,22 @@ _DB_RETRY_SLEEP_SECONDS = 1
 # pause before reconnecting after a dropped connection.
 _DB_RECONNECT_SLEEP_SECONDS = 3
 
+# Attempts for one statement when the caller does not set max_retries.
+_DEFAULT_ATTEMPTS = 5
+
+
 def get_table_fields(table: str, alias: str, prefix: str = "", suffix: str = "", excluding: Union[str, Iterable[str]] = "") -> str:
     """Returns a comma-separated ``<alias>.<column> <prefix><column><suffix>`` select list for a table.
 
     Column names are read from the driver's cursor description of an empty (``where 0=1``) probe query,
-    so the list always follows the live schema. ``excluding`` accepts a comma-separated string or an
-    iterable of column names to leave out.
+    so the list always follows the live schema. ``excluding`` accepts a comma-separated string (blanks around
+    the names do not matter) or an iterable of column names to leave out.
 
     Always returns a string, never ``None``: the result exists to be concatenated into a larger
     SELECT, so a driver that reports no ``cursor.description`` for the probe raises here rather
     than letting ``None`` (or the literal text ``None``) reach the SQL.
     """
-    excluded: Iterable[str] = excluding.split(",") if isinstance(excluding, str) else excluding
+    excluded = {name.strip() for name in excluding.split(",")} if isinstance(excluding, str) else set(excluding)
     # Validate table name to prevent SQL injection
     validate_sql_identifier(table)
     # alias, prefix and suffix are spliced into the returned select list (audit X-18), so they get
@@ -58,11 +66,8 @@ def get_table_fields(table: str, alias: str, prefix: str = "", suffix: str = "",
         validate_sql_identifier(prefix)
     if suffix:
         validate_sql_identifier(suffix)
-    # Must use the CALLING thread's own cursor: the module-global `cur` can be rebound by another
-    # thread between execute() and fetchall(), silently returning another table's description.
-    local_cur = _facade.get_cursor(_facade.get_cursor_type(None, None))
-    local_cur.execute("select * from " + table + " where 0=1")  # nosec B608 - table validated by validate_sql_identifier above
-    local_cur.fetchall()
+    # A cursor of its own: the module-global `cur` can be rebound by another thread before its description is read here.
+    local_cur = _facade.safe_execute("select * from " + table + " where 0=1", return_cursor=True)  # nosec B608 - table validated by validate_sql_identifier above
     if local_cur.description is None:
         raise RuntimeError(f"Could not read the column list for table {table!r}: the driver reported no cursor description for the probe query.")
     return ",".join([alias + "." + col.name + " " + prefix + col.name + suffix for col in local_cur.description if col.name not in excluded])
@@ -71,7 +76,6 @@ def get_table_fields(table: str, alias: str, prefix: str = "", suffix: str = "",
 def _close_local_named_cursor(cursor_name: Optional[str], local_cur: Any) -> None:
     """Close a named/server-side cursor this call declared, best-effort, before its error is re-raised.
 
-    Split out of ``basic_db_execute`` to keep that function within the project's C901 budget.
     Only a NAMED cursor is closed here: an unnamed one is the shared per-thread cursor the module
     keeps alive on purpose.
     """
@@ -86,9 +90,9 @@ def _close_local_named_cursor(cursor_name: Optional[str], local_cur: Any) -> Non
 def _close_colliding_named_cursor(cursor_name: Optional[str]) -> None:
     """CLOSE the server-side cursor whose name a DECLARE just collided with, best-effort.
 
-    Split out of ``basic_db_execute`` to keep that function within the project's C901 budget.
-    Failure to close is logged and swallowed: the caller is already on a retry path, and a cursor
-    that cannot be closed is not a reason to abandon the statement.
+    ``get_cursor`` never caches a named cursor, so closing it by its name is the only way to reach one that an
+    earlier statement left open. Failure to close is logged and swallowed: the caller is already on a retry path,
+    and a cursor that cannot be closed is not a reason to abandon the statement.
     """
     if cursor_name is None:
         return
@@ -101,9 +105,9 @@ def _close_colliding_named_cursor(cursor_name: Optional[str]) -> None:
         logger.warning("Could not close the colliding server-side cursor %r: %s", cursor_name, close_exc)
 
 
-def _validate_retry_args(max_retries: int, auto_commit: bool) -> None:
+def _validate_retry_args(max_retries: Optional[int], auto_commit: bool) -> None:
     """Reject a non-positive retry budget and warn that ``auto_commit=False`` is not honoured."""
-    if max_retries < 1:
+    if max_retries is not None and max_retries < 1:
         # A non-positive budget made `while retry_count < max_retries` skip the body entirely: the
         # statement never reached the database and the function returned None -- indistinguishable
         # from a statement with no result set, with no log line either.
@@ -122,48 +126,96 @@ def _execute_on_cursor(local_cur: Any, ex_type: str, statement: Any, data: Any, 
         execute_values(local_cur, statement, data, page_size=page_size)
 
 
-def _reconnect_for_retry() -> None:
-    """Re-establish the module connection from the facade's stored settings before a retry."""
-    _facade.connect_to_db(
-        m_db_name=_facade.db_name,
-        m_db_host=_facade.db_host,
-        m_db_port=_facade.db_port,
-        m_db_username=_facade.username,
-        m_db_pwd=_facade.pwd,
-        m_init_params_fn=_facade.init_params_fn,
-        m_db_flavor=_facade.db_flavor if _facade.db_flavor is not None else "postgres",
-        m_db_schema=_facade.db_schema,
-        m_db_sslmode=_facade.db_sslmode,
-    )
+def _log_giving_up(error: Exception, call: Call, outcome: Outcome, attempts: int) -> None:
+    """Say why the statement is not sent again; the caller raises the error."""
+    if may_repeat(outcome, call):
+        logger.error("Max retries (%s) exceeded for database operation (statement=%s): %s", attempts, call.preview, error)
+    elif outcome is Outcome.UNKNOWN:
+        logger.error(
+            "The connection was lost before the server answered. The statement may have been applied, so it is not sent again; "
+            "pass replay=True if repeating it does no harm (statement=%s): %s",
+            call.preview,
+            error,
+        )
+    else:
+        logger.error("Database operation failed (statement=%s): %s", call.preview, error, exc_info=error)
 
 
-def _close_cursor_after_internal_error(cursor_name: Optional[str], local_cur: Any) -> None:
-    """Close a named cursor left open by an InternalError, logging (not raising) any failure to close it."""
-    if cursor_name is not None and local_cur is not None:
-        try:
-            local_cur.close()
-        except Exception as close_exc:
-            logger.exception(close_exc)
-
-
-def _recover_from_cursor_collision(cursor_name: Optional[str], retry_count: int, max_retries: int, stmt_preview: str) -> int:
-    """Count one cursor-collision retry, close the colliding named cursor and pause; re-raises once the budget is spent."""
-    retry_count += 1
-    if retry_count >= max_retries:
-        logger.error("Max retries (%s) exceeded for database operation (cursor collision, statement=%s)", max_retries, stmt_preview)
-        raise
-    # Regression fix: the recovery used to be `_get_thread_cursors().pop(cursor_type)`,
-    # which is unconditionally a no-op -- get_cursor() never CACHES a named cursor
-    # ("_named" is excluded from both its read and its write), so nothing was ever there
-    # to pop. The retry then re-issued DECLARE <same name> and collided again, burning
-    # the whole retry budget. Close the colliding server-side cursor for real instead.
-    _close_colliding_named_cursor(cursor_name)
+def _prepare_next_attempt(error: Exception, call: Call, conn: Any, attempts_left: int) -> None:
+    """Pause, and then remove what stopped the statement: a taken cursor name or a lost connection."""
     _facade.sleep(_DB_RETRY_SLEEP_SECONDS)
-    return retry_count
+    if is_cursor_collision(error, call):
+        _close_colliding_named_cursor(call.cursor_name)
+        return
+    only_the_cursor_failed = isinstance(error, InterfaceError) and not getattr(conn, "closed", True)
+    if getattr(error, "pgcode", None) not in ROLLED_BACK_CODES and not only_the_cursor_failed:
+        _reconnect_for_retry(conn, None if call.max_retries is None else attempts_left)
+
+
+def _open_cursor(call: Call) -> Any:
+    """The cursor for one attempt; a caller that gets the cursor back gets one of its own, not the shared one of the thread."""
+    options: Dict[str, Any] = {"cursor_factory": call.cursor_factory, "cursor_name": call.cursor_name, "itersize": call.itersize}
+    if call.return_cursor and call.cursor_name is None:
+        options["fresh"] = True
+    return _facade.get_cursor(cursor_type=_facade.get_cursor_type(call.cursor_factory, call.cursor_name), **options)
+
+
+def _run_statement(call: Call, data: Any) -> Any:
+    """Send the statement, again where that is safe, and return its cursor; None when it creates something that exists already."""
+    attempts = _DEFAULT_ATTEMPTS if call.max_retries is None else call.max_retries
+    attempt = 0
+    while True:
+        attempt += 1
+        conn = _facade.conn
+        inside_transaction = in_transaction(conn)
+        # `local_cur` (a genuine Python local, NOT the module-global `cur`) is what execute() and the later fetch work on: another
+        # thread can rebind the module-global one in between. `cur` is still updated below, purely as a "last cursor used"
+        # convenience for external callers and tests; nothing here reads it back.
+        local_cur = None
+        sent = False
+        try:
+            _probe_connection()
+            local_cur = _open_cursor(call)
+            sent = True
+            _execute_on_cursor(local_cur, call.ex_type, call.statement, data, call.page_size)
+        except DuplicateTable as e:
+            logger.warning("DuplicateTable (statement=%s): %s", call.preview, e)
+            _close_local_named_cursor(call.cursor_name, local_cur)
+            return None
+        except Exception as e:
+            if not is_cursor_collision(e, call):
+                _close_local_named_cursor(call.cursor_name, local_cur)
+            outcome = outcome_of(e, call, sent, inside_transaction)
+            if attempt >= attempts or not may_repeat(outcome, call):
+                _log_giving_up(e, call, outcome, attempts)
+                raise
+            logger.warning("Database operation failed, trying again (%s/%s) (statement=%s): %s", attempt, attempts, call.preview, e)
+            _prepare_next_attempt(e, call, conn, attempts - attempt)
+        else:
+            _note_connection_used()
+            _facade.cur = local_cur
+            return local_cur
+
+
+def _pages(rows: Any, page_size: int) -> Iterator[Any]:
+    """The rows of an ``execute_values`` call in lists of ``page_size``; a list that fits one page is passed on as it is."""
+    if isinstance(rows, (list, tuple)) and len(rows) <= page_size:
+        if rows:
+            yield rows
+        return
+    remaining = iter(rows)
+    while True:
+        page = list(islice(remaining, page_size))
+        if not page:
+            return
+        yield page
 
 
 def _finish_execution(local_cur: Any, return_cursor: bool, cursor_name: Optional[str]) -> Any:
-    """Return the cursor, or its fetched rows (closing a named cursor), depending on ``return_cursor`` and the result set."""
+    """Return the cursor, or its fetched rows (closing a named cursor), depending on ``return_cursor`` and the result set.
+
+    An unnamed cursor without a description has no result set. A named one has none until its first fetch, so it is always read.
+    """
     # A named/server-side cursor (withhold=True) corresponds to a real Postgres
     # `DECLARE ... CURSOR ... WITH HOLD`, kept alive across commits until explicitly
     # closed. When this function isn't handing the cursor back to the caller
@@ -173,7 +225,7 @@ def _finish_execution(local_cur: Any, return_cursor: bool, cursor_name: Optional
         return local_cur
     rows = None
     try:
-        rows = local_cur.fetchall() if local_cur.description is not None else []
+        rows = local_cur.fetchall() if cursor_name is not None or local_cur.description is not None else []
     finally:
         # A fetch that raises must not leave the named server-side cursor open: close it here, log (not
         # raise) any failure to close, and let the fetch error propagate. On success the close raises as before.
@@ -195,94 +247,51 @@ def basic_db_execute(
     return_cursor: bool = False,
     itersize: Optional[int] = None,
     page_size: int = PAGE_SIZE,
-    max_retries: int = 5,
+    max_retries: Optional[int] = None,
+    replay: Optional[bool] = None,
 ) -> Any:
     """Runs one statement (``ex_type`` selects ``execute`` or psycopg2's batched ``execute_values``) and
     returns its rows, or the cursor itself when ``return_cursor`` is set.
 
-    Reconnects and retries up to ``max_retries`` times on a dropped connection or a named-cursor name
-    collision; a statement with no result set yields an empty list. Server-side cursors this function
-    does not hand back to the caller are closed here so they cannot leak for the connection's lifetime.
+    A statement that certainly was not applied is sent again: the connection turned out to be lost before anything was
+    sent, the server was shutting down or starting, or it rolled the statement back because of a deadlock or a
+    serialization conflict. When the connection breaks before the answer arrives, the statement may have been applied.
+    Then it is repeated only if it just reads (a ``select`` that calls a function with side effects needs
+    ``replay=False``), or if ``replay=True`` says that repeating it does no harm. Any other error of the server, such as a
+    timeout or a taken lock, goes to the caller at once.
+
+    ``max_retries`` bounds the attempts, those to reconnect included. None means 5 attempts for the statement, while
+    reconnecting goes on for as long as ``connect_to_db`` was told to: by default until the database is back.
+
+    A statement with no result set yields an empty list. ``execute_values`` sends the rows in pages of ``page_size``, each
+    of them a statement of its own that is committed on its own: after an error the earlier pages stay applied. The rows
+    returned are those of all pages. A cursor handed back with ``return_cursor`` belongs to the caller, and after several
+    pages it holds the rows of the last one. Server-side cursors this function does not hand back to the caller are closed
+    here so they cannot leak for the connection's lifetime.
     """
+    if ex_type not in ("execute", "execute_values"):
+        raise ValueError(f"ex_type must be 'execute' or 'execute_values', got {ex_type!r}")
+    if page_size < 1:
+        raise ValueError(f"page_size must be >= 1, got {page_size}")
     _validate_retry_args(max_retries, auto_commit)
 
-    cursor_type = _facade.get_cursor_type(cursor_factory, cursor_name)
-    stmt_preview = str(statement)[:500]
-
-    # Add circuit breaker to prevent infinite retry loops
-    retry_count = 0
-    while retry_count < max_retries:
-        # `local_cur` (a genuine Python local, NOT the module-global `cur`) is what the
-        # execute()/fetchall() critical section below operates on -- regression fix (2026-07-21
-        # audit round 2): with `global cur` covering this whole function, a concurrent thread's
-        # own `cur = get_cursor(...)` reassignment could swap the module-global `cur` out from
-        # under this thread BETWEEN its own execute() and fetchall() calls, silently handing this
-        # thread another thread's cursor/result buffer. `cur` is still updated below (after the
-        # critical section completes) purely as a best-effort "last cursor used" introspection
-        # convenience for external callers/tests, never read back for this function's own logic.
-        local_cur = None
-        try:
-            local_cur = _facade.get_cursor(cursor_type=cursor_type, cursor_factory=cursor_factory, cursor_name=cursor_name, itersize=itersize)
-
-            _execute_on_cursor(local_cur, ex_type, statement, data, page_size)
-
-            # if '_named' not in cursor_type:
-            # if auto_commit: conn.commit()
-
-        except (OperationalError, InterfaceError) as e:
-            # The named cursor declared for this attempt dies with the broken connection; close it
-            # on this branch too, not only on the InternalError and generic paths (audit R-03).
-            _close_local_named_cursor(cursor_name, local_cur)
-            retry_count += 1
-            if retry_count >= max_retries:
-                logger.error("Max retries (%s) exceeded for database operation (statement=%s)", max_retries, stmt_preview)
-                raise
-            logger.exception("Database operation failed (statement=%s): %s", stmt_preview, e)
-            logger.info("Retrying database operation (%s/%s)...", retry_count, max_retries)
-            _facade.sleep(_DB_RETRY_SLEEP_SECONDS)
-            _reconnect_for_retry()
-            continue  # Retry the operation
-        except DuplicateTable as e:
-            logger.warning("DuplicateTable (statement=%s): %s", stmt_preview, e)
-            _close_local_named_cursor(cursor_name, local_cur)  # audit R-03
-            # conn.commit()
-            # Empty list, not a bare `return`: a CREATE that collided produced no result set, which
-            # is the case the docstring already documents as an empty list.
+    call = Call(ex_type, statement, cursor_factory, cursor_name, return_cursor, itersize, page_size, max_retries, replay)
+    rows: List[Any] = []
+    local_cur = None
+    for page in _pages(data, page_size) if ex_type == "execute_values" else [data]:
+        local_cur = _run_statement(call, page)
+        if local_cur is None:
+            # Empty list, not None: a CREATE that collided produced no result set, which the docstring documents as an empty list.
             return []
-        except InternalError as e:
-            logger.exception("InternalError (statement=%s): %s", stmt_preview, e)
-            # logger.warning("rolling back operation...")
-            # conn.rollback()
-            # InternalError indicates real corruption/state issues; do not silently
-            # fall through to an implicit None (indistinguishable from "no rows") or
-            # spin forever in the retry loop - propagate it to the caller.
-            _close_cursor_after_internal_error(cursor_name, local_cur)
-            raise
-        except Exception as e:
-            logger.exception("Database operation failed (statement=%s): %s", stmt_preview, e)
-            if "cursor" in str(e) and "already exists" in str(e):
-                # Regression fix: this branch previously never touched retry_count, so the
-                # circuit breaker documented at the top of this function ("prevent infinite
-                # retry loops") never applied here -- a named/server-side cursor collision that
-                # keeps recurring (e.g. left open by a prior failed transaction) looped forever.
-                # Also, `cur = get_cursor(...)` above raised BEFORE completing its assignment, so
-                # the module-level `cur` still held whatever the PREVIOUS call left it as -- an
-                # unrelated cursor, not the one that actually collided -- so `cur.close()` was
-                # closing the wrong object. The recovery below closes the colliding cursor BY NAME
-                # instead, which is the only handle this function can positively identify.
-                retry_count = _recover_from_cursor_collision(cursor_name, retry_count, max_retries, stmt_preview)
-                continue
+        if not return_cursor:
+            fetched = _finish_execution(local_cur, return_cursor, cursor_name)
+            if rows:
+                rows.extend(fetched)
             else:
-                _close_local_named_cursor(cursor_name, local_cur)
-                raise
-        else:
-            _facade.cur = local_cur
-            return _finish_execution(local_cur, return_cursor, cursor_name)
-
-    # The retry budget is exhausted: every attempt raised OperationalError/InterfaceError and
-    # reconnected. Falling off the end here returned None, which a caller cannot tell apart from
-    # the documented "no result set yields an empty list".
-    raise RuntimeError(f"basic_db_execute gave up after {max_retries} connection retries (statement={stmt_preview!r})")
+                rows = fetched
+    if return_cursor:
+        return local_cur if local_cur is not None else _open_cursor(call)
+    return rows
 
 
 def safe_execute(
@@ -293,10 +302,18 @@ def safe_execute(
     cursor_name: Optional[str] = None,
     return_cursor: bool = False,
     itersize: Optional[int] = None,
+    *,
+    max_retries: Optional[int] = None,
+    replay: Optional[bool] = None,
 ) -> Any:
-    """Runs a single statement through ``basic_db_execute`` in plain ``execute`` mode, with its
-    reconnect-and-retry handling; returns the rows, or the cursor when ``return_cursor`` is set."""
-    return _facade.basic_db_execute("execute", statement, data, auto_commit, cursor_factory, cursor_name, return_cursor, itersize=itersize)
+    """Runs a single statement through ``basic_db_execute`` in plain ``execute`` mode; returns the rows, or the cursor when
+    ``return_cursor`` is set.
+
+    A lost connection is replaced, but a statement that may have been applied already is not sent twice: see
+    ``basic_db_execute`` for the rule, for ``replay`` and for ``max_retries``."""
+    return _facade.basic_db_execute(
+        "execute", statement, data, auto_commit, cursor_factory, cursor_name, return_cursor, itersize=itersize, max_retries=max_retries, replay=replay
+    )
 
 
 def safe_execute_values(
@@ -308,16 +325,29 @@ def safe_execute_values(
     return_cursor: bool = False,
     itersize: Optional[int] = None,
     page_size: int = PAGE_SIZE,
+    *,
+    max_retries: Optional[int] = None,
+    replay: Optional[bool] = None,
 ) -> Any:
     """Runs a statement over many rows at once via psycopg2's ``execute_values``, sending them in
     batches of ``page_size``; otherwise behaves exactly like ``safe_execute``."""
     return _facade.basic_db_execute(
-        "execute_values", statement, data, auto_commit, cursor_factory, cursor_name, return_cursor, itersize=itersize, page_size=page_size
+        "execute_values",
+        statement,
+        data,
+        auto_commit,
+        cursor_factory,
+        cursor_name,
+        return_cursor,
+        itersize=itersize,
+        page_size=page_size,
+        max_retries=max_retries,
+        replay=replay,
     )
 
 
 def fetch_db_elements(self, elements: Any, fields: Any, indices: Any = None, prefix: str = "") -> None:
-    """Copies fetched rows onto ``self`` as attributes named ``<prefix><field>``.
+    """Copies fetched rows onto ``self`` as attributes named ``<prefix><field>``, or as items with such keys when it is a mapping.
 
     ``fields`` is a comma-separated string or a list of names; ``"*"`` resolves them from the last
     cursor's description. ``indices`` maps each field to its position within a row, defaulting to the
@@ -346,17 +376,19 @@ def fetch_db_elements(self, elements: Any, fields: Any, indices: Any = None, pre
             fields = [col.name for col in local_cur.description]
         if indices is None:
             indices = range(len(fields))
+        into_mapping = isinstance(self, MutableMapping)
+        store = self.__setitem__ if into_mapping else partial(setattr, self)
         # Keep each field's ORIGINAL position when skipping an unusable name, so the remaining
         # fields stay aligned with their columns.
         usable = []
         for i, field in enumerate(fields):
-            if not field.isidentifier():
+            if not into_mapping and not field.isidentifier():
                 logger.warning("fetch_db_elements: skipping %r -- not a valid Python attribute name (expression or alias in the fields list?)", field)  # audit-exempt: unthrottled_hot_loop_log -- per invalid field of a caller-supplied field list, bounded by its length
                 continue
             usable.append((i, field))
         for element in elements:
             for i, field in usable:
-                setattr(self, prefix + field, element[indices[i]])
+                store(prefix + field, element[indices[i]])
 
 
 def _db_command_args_valid(mode: str, where_fields: Any, set_fields: Any) -> bool:
@@ -503,12 +535,41 @@ def db_command(
     return res
 
 
-def _settings_read_due(interval_minutes) -> bool:
-    """True when settings were never read or the last read is at least ``interval_minutes`` old."""
+class _SettingsRead(NamedTuple):
+    """One load of the ``settings`` table into a namespace."""
+
+    read_at: datetime
+    interval_minutes: float
+    names: FrozenSet[str]
+
+    def is_older_than(self, minutes: float) -> bool:
+        """True when the load is at least ``minutes`` old."""
+        return (datetime.now(timezone.utc) - self.read_at).total_seconds() / 60 >= minutes
+
+
+# The last load into each namespace, by the id of the dict and the filter on the names.
+_settings_reads: Dict[Tuple[int, Optional[str]], _SettingsRead] = {}
+
+
+def _settings_read_due(g: Dict[str, Any], interval_minutes: float, settings_names_contains: Optional[str]) -> bool:
+    """True when these settings were never loaded into ``g`` or the last load is at least ``interval_minutes`` old.
+
+    The id of a dict can pass to a new one, so an earlier load counts only while the names it brought are still in ``g``.
+    Setting ``last_db_settings_read_at`` to None makes every namespace due again.
+    """
     if _facade.last_db_settings_read_at is None:
-        return True
+        _settings_reads.clear()
+    last = _settings_reads.get((id(g), settings_names_contains))
+    return last is None or last.is_older_than(interval_minutes) or any(name not in g for name in last.names)
+
+
+def _remember_settings_read(g: Dict[str, Any], interval_minutes: float, settings_names_contains: Optional[str], names: FrozenSet[str]) -> None:
+    """Record a load, and forget those that have run out: their namespaces may be gone."""
+    for key in [key for key, read in _settings_reads.items() if read.is_older_than(read.interval_minutes)]:
+        del _settings_reads[key]
     now_time = datetime.now(timezone.utc)
-    return bool((now_time - _facade.last_db_settings_read_at).total_seconds() / 60 >= interval_minutes)
+    _settings_reads[(id(g), settings_names_contains)] = _SettingsRead(now_time, interval_minutes, names)
+    _facade.last_db_settings_read_at = now_time
 
 
 def _cast_number_setting(setting_name, typename, val, ltypename: str):
@@ -563,10 +624,10 @@ def read_db_settings(g: Dict[str, Any], interval_minutes: int = 10, settings_nam
     """Loads the ``settings`` table into the namespace dict ``g``, keyed by setting name.
 
     Each value is cast according to the row's declared type (int/float/str/json/bool), leaving it
-    untouched when it fails to parse. Re-reads at most once per ``interval_minutes``; passing
-    ``settings_names_contains`` restricts the load to settings whose name contains that substring.
+    untouched when it fails to parse. Re-reads at most once per ``interval_minutes`` for the same ``g`` and the
+    same ``settings_names_contains``, which restricts the load to settings whose name contains that substring.
     """
-    if not _settings_read_due(interval_minutes):
+    if not _settings_read_due(g, interval_minutes, settings_names_contains):
         return
     sql = "select name,value,type from settings"
     sql_params = None
@@ -575,9 +636,11 @@ def read_db_settings(g: Dict[str, Any], interval_minutes: int = 10, settings_nam
         sql += " where strpos(name,%s)>0"
         sql_params = (settings_names_contains,)
 
+    names = []
     for setting_name, val, typename in _facade.safe_execute(sql, sql_params):
         g[setting_name] = _cast_setting_value(setting_name, typename, val)
-    _facade.last_db_settings_read_at = datetime.now(timezone.utc)
+        names.append(setting_name)
+    _remember_settings_read(g, interval_minutes, settings_names_contains, frozenset(names))
 
 
 _LOG_TO_DB_KNOWN_LEVELS = frozenset({"info", "warning", "warn", "error", "critical", "fatal"})
@@ -586,7 +649,26 @@ _LOG_TO_DB_KNOWN_LEVELS = frozenset({"info", "warning", "warn", "error", "critic
 _JSON_PATH_RE = re.compile(r"^(?:'[A-Za-z0-9_ .-]+'|[0-9]+)(?:->>?(?:'[A-Za-z0-9_ .-]+'|[0-9]+))*$")
 
 
-def _compose_log_text(message, details, more_details) -> Any:
+def _as_text(value: Any) -> str:
+    """The text of ``value``; an object whose text is empty, such as an exception without arguments, is shown by its ``repr``."""
+    return value if isinstance(value, str) else str(value) or repr(value)
+
+
+def _storable(value: Any) -> Any:
+    """``value`` in a form the driver can bind: a dict becomes JSON, an exception or another object without an adapter its text."""
+    try:
+        psycopg2.extensions.adapt(value)
+    except psycopg2.ProgrammingError:
+        if not isinstance(value, dict):
+            return _as_text(value)
+        try:
+            return jsonlib.dumps(value, default=str, non_str_keys=True)
+        except TypeError:  # a key that JSON does not know
+            return str(value)
+    return value
+
+
+def _compose_log_text(message: str, details: Any, more_details: Any) -> str:
     """Append ``details``/``more_details`` to ``message`` in brackets for the Python log line."""
     s = message
     if details:
@@ -642,7 +724,8 @@ def log_to_db(
     """Emits a message to the Python logger AND inserts it as a row into the ``logs`` table.
 
     ``details``/``more_details`` are appended to the logged text in brackets and stored in their own
-    columns. ``level`` picks the logger method and the numeric severity, degrading to ``info`` (with a
+    columns. The message can be any object, for example an exception; its text is logged and stored.
+    ``level`` picks the logger method and the numeric severity, degrading to ``info`` (with a
     warning) when unrecognized; ``append_severity`` also prefixes the stored message with the level.
     The originating node and application default to the values found on the facade or in the caller's
     stack when not supplied.
@@ -660,15 +743,16 @@ def log_to_db(
     # raise over a bad level string and abort the caller's actual operation).
     if level not in _LOG_TO_DB_KNOWN_LEVELS:
         logger.warning("log_to_db: unrecognized level %r, treating as 'info' (known levels: %s)", level, sorted(_LOG_TO_DB_KNOWN_LEVELS))
-    s = _compose_log_text(message, details, more_details)
-    severity, message = _log_level_to_severity(level, s, message, append_severity)
+    message_text = _as_text(message)
+    severity, stored_message = _log_level_to_severity(level, _compose_log_text(message_text, details, more_details), message_text, append_severity)
     node, application = _resolve_node_and_application(application)
 
     # Validate table name to prevent SQL injection
     validate_sql_identifier(table_name)
     _facade.safe_execute(
         "insert into " + table_name + "(node,message,details,more_details,severity,application) values (%s,%s,%s,%s,%s,%s)",  # nosec B608 - table_name validated above
-        (node, message, details, more_details, severity, application),
+        (node, None if message is None else stored_message, _storable(details), _storable(more_details), severity, application),
+        replay=True,  # a log row written twice does less harm than an error in place of the caller's own work
     )
 
 
@@ -718,31 +802,32 @@ def execute_alchemy(sql: str, max_retries: int = 3) -> None:
     This function is an intentional raw-SQL escape hatch - `sql` must NEVER be built
     from external/user-controlled input directly; only pass trusted, hard-coded or
     internally-constructed statements.
+
+    A failure to connect is tried again, up to `max_retries` attempts in all, and so is a statement that the server
+    rolled back because of a deadlock or a serialization conflict. Any other error is raised at once: the statement
+    would fail again, or it may have been applied already.
     """
     if max_retries < 1:
-        # Same shape as basic_db_execute: with a non-positive budget the loop body never ran, so the
-        # statement was never sent, last_exc stayed None (skipping the `raise last_exc` below) and the
-        # function returned None after logging "giving up after 0 attempts".
+        # With a non-positive budget the loop body would never run: the statement would not be sent, and the caller would not be told.
         raise ValueError(f"max_retries must be >= 1, got {max_retries}")
     conn_alchemy = _facade.conn_alchemy
     assert conn_alchemy is not None, "execute_alchemy() requires conn_alchemy to be configured first"
-    n = 0
-    last_exc: Optional[Exception] = None
-    while n < max_retries:
+    attempt = 0
+    while True:
+        attempt += 1
+        connected = False
         try:
-            n += 1
             with conn_alchemy.connect() as connection:
+                connected = True
+                # SQLAlchemy 1.4 has no Connection.commit(); there the transaction that begin() returns is committed.
+                transaction = connection if hasattr(connection, "commit") else connection.begin()
                 connection.execute(sqlalchemy.text(sql))
-                connection.commit()
+                transaction.commit()
             return
-        except Exception as e:  # noqa: PERF203 -- per-attempt retry loop; the try/except IS the retry mechanism
+        except Exception as e:
             logger.exception(e)
-            last_exc = e
-            _facade.sleep(_DB_RECONNECT_SLEEP_SECONDS)
-    # Regression fix: previously fell off the end of the function with no return/raise once
-    # `n < max_retries` became false -- a permanently-broken statement (SQL syntax error,
-    # permission denied) failed identically on every attempt (retried as if transient) and then
-    # returned None silently, with no way for the caller to know the statement never executed.
-    logger.error("execute_alchemy: giving up after %d attempts", max_retries)
-    if last_exc is not None:
-        raise last_exc
+            rolled_back = getattr(getattr(e, "orig", None), "pgcode", None) in ROLLED_BACK_CODES
+            if attempt >= max_retries or (connected and not rolled_back):
+                logger.error("execute_alchemy: giving up after %d attempt(s)", attempt)
+                raise
+        _facade.sleep(_DB_RECONNECT_SLEEP_SECONDS)

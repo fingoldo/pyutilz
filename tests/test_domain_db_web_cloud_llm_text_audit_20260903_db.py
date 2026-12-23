@@ -221,7 +221,7 @@ def test_create_range_partitions_bigint_degree_still_accepts_datetime(monkeypatc
 def test_get_id_by_key_field_binds_the_key_value(monkeypatch):
     captured = {}
 
-    def fake_safe_execute(sql, data=None):
+    def fake_safe_execute(sql, data=None, **kwargs):
         captured["sql"] = sql
         captured["data"] = data
         return [(7,)]
@@ -241,7 +241,7 @@ def test_get_id_by_key_field_binds_the_key_value(monkeypatch):
 def test_get_id_by_key_field_binds_the_key_value_with_alternate_fields(monkeypatch):
     captured = {}
 
-    def fake_safe_execute(sql, data=None):
+    def fake_safe_execute(sql, data=None, **kwargs):
         captured["sql"] = sql
         captured["data"] = data
         return [(9,)]
@@ -371,6 +371,9 @@ def test_named_cursor_collision_closes_the_colliding_cursor(monkeypatch):
 
         def execute(self, statement, data=None):
             executed.append(statement)
+
+        def fetchall(self):
+            return []
 
         def close(self):
             pass

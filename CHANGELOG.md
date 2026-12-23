@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Behaviour change
 
+- `db.safe_execute` and `safe_execute_values` no longer repeat a write whose answer was lost with the connection; `replay=True` allows it, `replay=False` forbids repeating a read.
+- `db`: an explicit `max_retries` also bounds the attempts to reconnect; without one, reconnecting keeps the limit given to `connect_to_db`.
+- `db.execute_alchemy` repeats only a failed connection or a statement the server rolled back; any other error is raised at once.
+- SQLAlchemy inserts outside the engine of `db.connect_to_db` no longer get `ON CONFLICT DO NOTHING`.
+- `import pyutilz.database.db` without sqlalchemy or psycopg2 raises an `ImportError` that names the `database` extra.
 - `hash_object` raises `TypeError` for what has no content to hash (a function, a lock, an open file, a polars `LazyFrame`) instead of hashing its `repr`.
 - `pyutilz.dev.meta_test_utils` is gone and so are its 13 lazy re-exports on `pyutilz.dev` (`assert_fields_roundtrip`, `capture_module_surface`, `clear_repo_scan_caches`, `consumer_corpus`, `count_user_deferred_entries`, `enumerate_test_files`, `findings_ratchet`, `optional_scalar_fields`, `public_top_level_symbols`, `safe_import`, `snake_case_variants_of`, `strip_lineno`, `unbacked_audit_dispositions`). The module moved to `py_ci_shared.meta_test_utils` (py-ci-shared owns the gates and meta-test tooling); import it from there. No shim is left. py-ci-shared stays a development-time dependency found through `PY_CI_SHARED_DIR`, not a declared one. `dev._pruned_walk` stays because `persistence_sweep` needs a pruned walk at import time without py-ci-shared.
 
@@ -67,6 +72,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `db.safe_execute_values` returned only the rows of the last page, and a retry sent the earlier pages again.
+- `db.safe_execute(cursor_name=...)` returned no rows, and the next statement overwrote a cursor returned with `return_cursor=True`.
+- `db.connect_to_db` broke passwords with `@` or `%`, and threads that lost the connection together closed the new connections of each other.
+- `db.read_db_settings` left a second namespace empty; `fetch_into` failed for a dict, and `log_to_db` for an exception or a dict.
+- `db.get_table_fields(excluding=...)` did not exclude names written after a blank.
 - `redact_secrets` left passphrases, private and access keys, cookies, values with escaped quotes, many API tokens and cut-off private keys readable.
 - `redact_secrets` masked ordinary words and numbers, such as `author: ...`, `Basic usage` and `max_tokens=4096`.
 - `logged` and `initialize_function_log` stored passwords in clear text when they were passed as positional arguments or read from the frame.

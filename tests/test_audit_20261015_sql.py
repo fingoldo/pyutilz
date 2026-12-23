@@ -8,7 +8,7 @@ import pyutilz.database.db as db
 @pytest.fixture
 def captured(monkeypatch):
     calls = []
-    monkeypatch.setattr(db, "safe_execute", lambda stmt, params=None: calls.append((stmt, params)) or [(7,)])
+    monkeypatch.setattr(db, "safe_execute", lambda stmt, params=None, **kwargs: calls.append((stmt, params)) or [(7,)])
     return calls
 
 

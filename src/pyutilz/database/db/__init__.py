@@ -10,6 +10,7 @@ Submodules:
   _common      - shared third-party/stdlib imports + the ``pyutilz.database.db`` logger
   connection   - connect_to_db, per-thread cursor cache, cursor accessors, the Insert compiler hook
   execution    - basic_db_execute/safe_execute*, db_command, settings + logging, alchemy raw SQL
+  _replay      - the rule for sending a failed statement once more
   schema       - DDL: table existence/autocreate, id<->name dicts, range partitions, enums, JSON advisor
   regjobs      - the ``regular_jobs`` cooperative scheduler helpers
   legacy       - deprecated PascalCase/Hungarian-notation wrappers
@@ -91,6 +92,8 @@ username: Optional[str] = None
 pwd: Optional[str] = None
 init_params_fn: Optional[Any] = None
 db_sslmode: Optional[str] = None
+# The ``max_retries`` given to connect_to_db(); a later reconnect keeps to it. None: until the database is back.
+connect_max_retries: Optional[int] = None
 
 # Optional override for log_to_db()'s "node" column -- callers may set
 # pyutilz.database.db.node_id = "..." directly; falls back to lookup_in_stack()

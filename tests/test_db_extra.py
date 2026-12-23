@@ -799,7 +799,7 @@ def test_log_to_db_unrecognized_level_warns_and_degrades_to_info(monkeypatch, ca
     import pyutilz.database.db as db
 
     captured = {}
-    monkeypatch.setattr(db, "safe_execute", lambda stmt, params: captured.setdefault("params", params))
+    monkeypatch.setattr(db, "safe_execute", lambda stmt, params, **kwargs: captured.setdefault("params", params))
 
     with caplog.at_level(logging.WARNING, logger="pyutilz.database.db"):
         db.log_to_db("something happened", level="Critical!!!")
@@ -812,7 +812,7 @@ def test_log_to_db_critical_maps_to_error_severity(monkeypatch):
     import pyutilz.database.db as db
 
     captured = {}
-    monkeypatch.setattr(db, "safe_execute", lambda stmt, params: captured.setdefault("params", params))
+    monkeypatch.setattr(db, "safe_execute", lambda stmt, params, **kwargs: captured.setdefault("params", params))
 
     db.log_to_db("disk full", level="critical")
 
@@ -823,7 +823,7 @@ def test_log_to_db_fatal_maps_to_error_severity(monkeypatch):
     import pyutilz.database.db as db
 
     captured = {}
-    monkeypatch.setattr(db, "safe_execute", lambda stmt, params: captured.setdefault("params", params))
+    monkeypatch.setattr(db, "safe_execute", lambda stmt, params, **kwargs: captured.setdefault("params", params))
 
     db.log_to_db("disk full", level="fatal")
 
@@ -834,7 +834,7 @@ def test_log_to_db_warning_maps_to_warning_severity(monkeypatch):
     import pyutilz.database.db as db
 
     captured = {}
-    monkeypatch.setattr(db, "safe_execute", lambda stmt, params: captured.setdefault("params", params))
+    monkeypatch.setattr(db, "safe_execute", lambda stmt, params, **kwargs: captured.setdefault("params", params))
 
     db.log_to_db("disk getting full", level="warning")
 
@@ -965,7 +965,7 @@ def test_log_to_db_defaults_to_stack_lookup_when_node_id_unset(monkeypatch):
     monkeypatch.setattr(db, "lookup_in_stack", lambda name: "stack-node" if name == "node_id" else "stack-app")
 
     captured = {}
-    monkeypatch.setattr(db, "safe_execute", lambda sql, params: captured.update(sql=sql, params=params))
+    monkeypatch.setattr(db, "safe_execute", lambda sql, params, **kwargs: captured.update(sql=sql, params=params))
 
     db.log_to_db("hello")
 
@@ -979,7 +979,7 @@ def test_log_to_db_honors_explicit_node_id_override(monkeypatch):
     monkeypatch.setattr(db, "lookup_in_stack", lambda name: (_ for _ in ()).throw(AssertionError(f"lookup_in_stack({name!r}) should not be called when node_id is set")))
 
     captured = {}
-    monkeypatch.setattr(db, "safe_execute", lambda sql, params: captured.update(sql=sql, params=params))
+    monkeypatch.setattr(db, "safe_execute", lambda sql, params, **kwargs: captured.update(sql=sql, params=params))
 
     db.log_to_db("hello", application="myapp")
 

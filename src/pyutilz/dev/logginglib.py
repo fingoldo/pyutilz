@@ -282,6 +282,7 @@ def finalize_function_log(results_log: dict, db_path: Optional[str] = None, verb
         safe_execute_values(
             f"insert into {db_path} ({db_fields}) values %s",  # nosec B608 - db_path validated above; db_fields is a fixed internal constant
             [[field if not isinstance(field, dict) else json_pg_dumps(field) for field in [results_log.get(field) for field in db_fields.split(",")]]],
+            replay=True,  # a row written twice does less harm than an error that costs the caller the results of the run
         )
     else:
         if verbose:

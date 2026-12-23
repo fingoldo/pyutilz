@@ -98,6 +98,7 @@ def _regjobs_update(job_name: str, result: Dict[str, Any], table_name: str, *, t
     """).format(table_name=sql.Identifier(table_name), ts_column=sql.Identifier(ts_column), result_column=sql.Identifier(result_column)),
         # psycopg2 cannot adapt a bare dict; Json() is the documented adapter for jsonb columns.
         {"job_name": job_name, "result": Json(result) if isinstance(result, (dict, list)) else result},
+        replay=True,  # sets the same values again
     )
 
 

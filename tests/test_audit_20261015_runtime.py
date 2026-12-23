@@ -262,15 +262,15 @@ def test_r03_named_cursor_closed_on_operational_error_retries(monkeypatch: pytes
         return cur
 
     def failing_execute(local_cur: Any, ex_type: str, statement: Any, data: Any, page_size: int) -> None:
-        raise execution_mod.OperationalError("connection dropped")
+        raise db_facade.OperationalError("connection dropped")
 
     monkeypatch.setattr(db_facade, "get_cursor", fake_get_cursor, raising=False)
     monkeypatch.setattr(db_facade, "get_cursor_type", lambda *a, **k: "named", raising=False)
     monkeypatch.setattr(db_facade, "sleep", lambda s: None, raising=False)
     monkeypatch.setattr(execution_mod, "_execute_on_cursor", failing_execute)
-    monkeypatch.setattr(execution_mod, "_reconnect_for_retry", lambda: None)
+    monkeypatch.setattr(execution_mod, "_reconnect_for_retry", lambda lost, max_retries: None)
 
-    with pytest.raises(execution_mod.OperationalError):
+    with pytest.raises(db_facade.OperationalError):
         execution_mod.basic_db_execute("execute", "select 1", cursor_name="c1", max_retries=2)
 
     assert len(cursors) == 2

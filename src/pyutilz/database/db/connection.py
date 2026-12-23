@@ -1,10 +1,12 @@
 """Connection / engine setup and cursor management for ``pyutilz.database.db``.
 
-Holds ``connect_to_db`` plus the per-thread cursor cache and the cursor accessors built on it. The
-mutable connection state itself (``conn``/``cur``/``conn_alchemy``/credentials) lives on the
+Holds ``connect_to_db``, the reconnect that all threads share, plus the per-thread cursor cache and the cursor
+accessors built on it. The mutable connection state itself (``conn``/``cur``/``conn_alchemy``/credentials) lives on the
 ``pyutilz.database.db`` facade so every submodule reads and writes ONE namespace.
 """
 
+import select
+from time import monotonic
 from typing import Any, Callable, Dict, Optional, Union, cast
 
 from ._common import (
@@ -15,6 +17,8 @@ from ._common import (
     compiles,
     Insert,
     OnConflictDoNothing,
+    InterfaceError,
+    OperationalError,
 )
 
 # PROJECT IDIOM for a re-export package's submodules (see the comment block in
@@ -31,15 +35,31 @@ import pyutilz.database.db as _facade
 # pause before retrying a failed database connection.
 _CONNECT_RETRY_SLEEP_SECONDS = 5
 
+# A connection that nobody has used for this long is probed before it gets the next statement.
+_IDLE_PROBE_SECONDS = 30.0
+
+# Set on the dialect of the engine that connect_to_db creates; prefix_inserts changes only the inserts compiled for such a dialect.
+_SKIP_DUPLICATES_FLAG = "pyutilz_skip_duplicates"
+
+# Held while the module connection is being replaced. Re-entrant: the caller's init function runs under it and may lose the connection itself.
+_connect_lock = threading.RLock()
+
+# time.monotonic() of the last statement sent over the module connection, None while there has been none.
+_last_used_at: Optional[float] = None
+
+
 @compiles(Insert, "postgresql")
 def prefix_inserts(insert: Any, compiler: Any, **kw: Any) -> Any:
-    """SQLAlchemy compilation hook making every PostgreSQL INSERT default to ``ON CONFLICT DO NOTHING``.
+    """SQLAlchemy compilation hook: inserts sent through ``conn_alchemy`` default to ``ON CONFLICT DO NOTHING``.
 
-    Only applies when the statement carries no post-VALUES clause of its own, so an explicit
-    ``on_conflict_*`` written by the caller is left alone.
+    SQLAlchemy calls the hook for every PostgreSQL insert of the process, so it looks at the dialect first: only the engine
+    that ``connect_to_db`` created carries the mark, and the inserts of any other engine are compiled as they were written.
+    A statement with a post-VALUES clause of its own (an explicit ``on_conflict_*``) is left alone too.
     """
 
-    if insert._post_values_clause is None:
+    if getattr(compiler.dialect, _SKIP_DUPLICATES_FLAG, False) and insert._post_values_clause is None:
+        # A copy: the statement object belongs to the caller, who may run it through another engine as well.
+        insert = insert._clone()
         insert._post_values_clause = OnConflictDoNothing()
     return compiler.visit_insert(insert, **kw)
 
@@ -86,6 +106,15 @@ def _dispose_previous_engine() -> None:
         logger.warning("disposing the previous SQLAlchemy engine failed: %s", exc)
 
 
+def _engine_url(drivername: str, username: Any, pwd: Any, db_host: Any, db_port: Any, db_name: Any, query: Optional[Dict[str, str]] = None) -> Any:
+    """The SQLAlchemy URL of the engine, built from its parts.
+
+    Formatting the parts into a string changed every password with an ``@`` or a ``%``: the parser cut it at the first ``@`` and took
+    the rest for the host name, and decoded ``%41`` to ``A``.
+    """
+    return _facade.sqlalchemy.engine.URL.create(drivername, username=username, password=pwd, host=db_host, port=db_port, database=db_name, query=query or {})
+
+
 def _setup_postgres_session(
     conn: Any,
     username: Any,
@@ -99,21 +128,25 @@ def _setup_postgres_session(
     """Autocommit, SQLAlchemy engine, thread-cursor reset and default cursor for a fresh psycopg2 connection."""
     conn.set_isolation_level(ISOLATION_LEVEL_AUTOCOMMIT)
 
-    conn_string = "postgresql+psycopg2://%s:%s@%s:%s/%s?" % (username, pwd, db_host, db_port, db_name)  # pragma: allowlist secret
-
+    query: Dict[str, str] = {}
     if db_sslmode:
-        conn_string += f"&sslmode={db_sslmode}"
+        query["sslmode"] = db_sslmode
     if db_schema:
-        conn_string += f"&options=--search_path%3D{db_schema},public"
+        query["options"] = f"--search_path={db_schema},public"
+    url = _engine_url("postgresql+psycopg2", username, pwd, db_host, db_port, db_name, query)
 
     _dispose_previous_engine()
-    _facade.conn_alchemy = _facade.sqlalchemy.create_engine(conn_string, paramstyle="format")
+    # pool_pre_ping: a pooled connection that died while it was idle is replaced before it gets a statement, so execute_alchemy
+    # does not have to send one twice.
+    engine = _facade.sqlalchemy.create_engine(url, paramstyle="format", pool_pre_ping=True)
     # https://stackoverflow.com/questions/25917741/sqlalchemy-with-postgres-insert-into-a-table-whose-columns-have-parentheses
+    dialect = getattr(engine, "dialect", None)
+    if dialect is not None:
+        setattr(dialect, _SKIP_DUPLICATES_FLAG, True)
+    _facade.conn_alchemy = engine
 
-    # Only clears THIS (the connecting) thread's own cursor cache -- any other thread
-    # already holding cached cursors against a stale/prior connection keeps them
-    # until it next touches get_cursor() and (if the old connection is truly dead)
-    # gets a real error from psycopg2 rather than a silent cross-thread mix-up.
+    # Only clears THIS (the connecting) thread's own cursor cache. The other threads still hold cursors of the
+    # connection being replaced; get_cursor() compares a cached cursor's connection with the current one and drops them.
     thread_cursors = _get_thread_cursors()
     thread_cursors.clear()
 
@@ -141,13 +174,90 @@ def _setup_mysql_engine(username: Any, pwd: Any, db_host: Any, db_port: Any, db_
     import pymysql  # noqa: F401 -- the import IS the availability check for the engine URL built below
 
     _dispose_previous_engine()
-    _facade.conn_alchemy = _facade.sqlalchemy.create_engine(f"mysql+pymysql://{username}:{pwd}@{db_host}:{db_port}/{db_name}")
+    _facade.conn_alchemy = _facade.sqlalchemy.create_engine(_engine_url("mysql+pymysql", username, pwd, db_host, db_port, db_name), pool_pre_ping=True)
 
 
 def _check_db_flavor(db_flavor: str) -> None:
     """Reject a db_flavor other than postgres/mysql; it only steers if/elif branching, never spliced into SQL."""
     if db_flavor not in ("postgres", "mysql"):
         raise AssertionError(f"db_flavor must be 'postgres' or 'mysql', got {db_flavor!r}")
+
+
+def _connect_once() -> None:
+    """One attempt to connect with the settings stored on the facade.
+
+    The new connection takes the place of the old one only when its session is ready, so a failed attempt leaves the old one
+    where it was. Threads that still use it get an error of a closed connection and take their turn at reconnecting, while
+    without any connection they would be told to call ``connect_to_db`` first.
+    """
+    global _last_used_at
+    new_conn = None
+    try:
+        settings = (_facade.username, _facade.pwd, _facade.db_host, _facade.db_port, _facade.db_name)
+        if _facade.db_flavor == "postgres":
+            #!pip install psycopg2
+            params = _postgres_connect_params(
+                _facade.db_name, _facade.db_host, _facade.db_port, _facade.username, _facade.pwd, _facade.db_schema, _facade.db_sslmode
+            )
+            new_conn = _facade.psycopg2.connect(**params)
+            _setup_postgres_session(new_conn, *settings, _facade.db_schema, _facade.db_sslmode)
+            previous_conn, _facade.conn = _facade.conn, new_conn
+            _last_used_at = monotonic()
+            # Rebinding the global alone let the old socket live until it was garbage collected; this path runs on every reconnect.
+            _close_replaced_connection(previous_conn, new_conn)
+        elif _facade.db_flavor == "mysql":
+            _setup_mysql_engine(*settings)
+
+        if _facade.init_params_fn is not None:
+            _facade.init_params_fn()
+    except Exception:
+        if new_conn is not None:
+            try:
+                new_conn.close()
+            except Exception as close_exc:
+                logger.exception(close_exc)
+        raise
+
+
+def _was_replaced(lost: Any) -> bool:
+    """True when another thread has already put an open connection in the place of ``lost``."""
+    return _facade.conn is not None and _facade.conn is not lost and not getattr(_facade.conn, "closed", False)
+
+
+def _connect_with_retries(max_retries: Optional[int], lost: Any = None) -> None:
+    """Connect with the stored settings, pausing between the attempts; ``max_retries=None`` never gives up.
+
+    With ``lost`` (the connection that a statement has just failed on) this is a reconnect. Threads share one connection, and
+    connecting closes the connection it replaces, so only the first thread that reports the loss connects. The others wait for
+    the lock, find a connection that is not the lost one, and go on with it.
+    """
+    attempt = 0
+    while True:
+        attempt += 1
+        with _connect_lock:
+            if lost is not None and _was_replaced(lost):
+                return
+            logger.info("Connecting to the DB %s...", _facade.db_name)
+            try:
+                _connect_once()
+            except Exception as e:
+                logger.exception(e)
+                if max_retries is not None and attempt >= max_retries:
+                    logger.error("connect_to_db: giving up after %d attempts", attempt)
+                    raise
+            else:
+                logger.info("Connected to the DB %s", _facade.db_name)
+                return
+        # Outside the lock, so that several waiting threads pause at the same time and not one after another.
+        _facade.sleep(_CONNECT_RETRY_SLEEP_SECONDS)
+
+
+def _reconnect_for_retry(lost: Any, max_retries: Optional[int]) -> None:
+    """Reconnect after ``lost`` has failed, unless another thread has done so already.
+
+    ``max_retries=None`` keeps to what the application chose in ``connect_to_db``: by default to wait until the database is back.
+    """
+    _connect_with_retries(max_retries if max_retries is not None else _facade.connect_max_retries, lost)
 
 
 def connect_to_db(
@@ -168,7 +278,8 @@ def connect_to_db(
     long-running services that should keep waiting out a DB outage. Pass an int to bound it
     (e.g. for a one-shot script/CLI where "wrong host/credentials" should fail fast instead of
     looping forever) -- once exhausted, the last connection exception is re-raised rather than
-    silently retrying past a permanent (not transient) failure like bad credentials.
+    silently retrying past a permanent (not transient) failure like bad credentials. The same limit applies when
+    ``safe_execute`` and its relatives have to reconnect later, unless they get a ``max_retries`` of their own.
 
     ``m_db_flavor="mysql"`` is PARTIAL support: it only builds ``conn_alchemy`` (SQLAlchemy
     engine), so only the SQLAlchemy-based helpers (``select()``, ``execute_alchemy()``,
@@ -184,62 +295,21 @@ def connect_to_db(
     against); this docstring exists so the gap is discoverable up front instead of via a
     confusing assert deep in an unrelated helper.
     """
+    _check_db_flavor(m_db_flavor)
     # The connection state lives on the facade (see the _facade comment above), so these are
     # facade attribute writes rather than the pre-split ``global`` statement.
-    _facade.db_flavor = db_flavor = m_db_flavor
-    _facade.db_name = db_name = m_db_name
-    _facade.db_host = db_host = m_db_host
-    _facade.db_port = db_port = m_db_port
-    _facade.db_schema = db_schema = m_db_schema
-    _facade.username = username = m_db_username
-    _facade.pwd = pwd = m_db_pwd
-    _facade.init_params_fn = init_params_fn = m_init_params_fn
-    _facade.db_sslmode = db_sslmode = m_db_sslmode
-
-    _check_db_flavor(db_flavor)
-
-    attempt = 0
-    while True:
-        attempt += 1
-        conn_opened_this_iteration = False
-        try:
-            logger.info("Connecting to the DB %s...", db_name)
-
-            if db_flavor == "postgres":
-                #!pip install psycopg2
-
-                params = _postgres_connect_params(db_name, db_host, db_port, username, pwd, db_schema, db_sslmode)
-                conn = _facade.psycopg2.connect(**params)
-                # Close the connection being replaced (audit R-01). Rebinding the global alone let
-                # the old socket live until GC; this path runs on every reconnect after a failure.
-                previous_conn = _facade.conn
-                _facade.conn = conn
-                _close_replaced_connection(previous_conn, conn)
-                conn_opened_this_iteration = True
-                _setup_postgres_session(conn, username, pwd, db_host, db_port, db_name, db_schema, db_sslmode)
-            elif db_flavor == "mysql":
-                _setup_mysql_engine(username, pwd, db_host, db_port, db_name)
-
-            if init_params_fn is not None:
-                init_params_fn()
-        except Exception as e:
-            logger.exception(e)
-            if conn_opened_this_iteration and _facade.conn is not None:
-                try:
-                    _facade.conn.close()
-                except Exception as close_exc:
-                    logger.exception(close_exc)
-                # Leaving the global bound to a CLOSED connection makes get_cursor()'s
-                # "call connect_to_db() first" assert pass and fail later with an opaque
-                # InterfaceError instead.
-                _facade.conn = None
-            if max_retries is not None and attempt >= max_retries:
-                logger.error("connect_to_db: giving up after %d attempts", attempt)
-                raise
-            _facade.sleep(_CONNECT_RETRY_SLEEP_SECONDS)
-        else:
-            logger.info("Connected to the DB %s", db_name)
-            return
+    with _connect_lock:
+        _facade.db_flavor = m_db_flavor
+        _facade.db_name = m_db_name
+        _facade.db_host = m_db_host
+        _facade.db_port = m_db_port
+        _facade.db_schema = m_db_schema
+        _facade.username = m_db_username
+        _facade.pwd = m_db_pwd
+        _facade.init_params_fn = m_init_params_fn
+        _facade.db_sslmode = m_db_sslmode
+        _facade.connect_max_retries = max_retries
+    _connect_with_retries(max_retries)
 
 
 def get_cursor_type(cursor_factory: Any, cursor_name: Optional[str] = None) -> str:
@@ -252,14 +322,58 @@ def get_cursor_type(cursor_factory: Any, cursor_name: Optional[str] = None) -> s
     return cursor_type
 
 
-def get_cursor(cursor_type: str, cursor_factory: Any = None, cursor_name: Optional[str] = None, itersize: Optional[int] = None) -> Any:
+def _is_usable(cur: Any) -> bool:
+    """True for a cached cursor that is open and belongs to the current module connection."""
+    return not getattr(cur, "closed", False) and getattr(cur, "connection", _facade.conn) is _facade.conn
+
+
+def _may_be_dropped(conn: Any) -> bool:
+    """True when the server or a firewall may have dropped the connection since its last statement.
+
+    Two signs are checked, without any traffic: nobody has used the connection for a while, or something has arrived that nobody
+    asked for, which is how a connection closed by the server looks. While another thread waits for an answer neither means anything.
+    """
+    if _last_used_at is None or conn.get_transaction_status() == psycopg2.extensions.TRANSACTION_STATUS_ACTIVE:
+        return False
+    return monotonic() - _last_used_at > _IDLE_PROBE_SECONDS or bool(select.select([conn], [], [], 0)[0])
+
+
+def _probe_connection() -> None:
+    """Send ``select 1`` first when the module connection may have been dropped since its last statement.
+
+    The probe finds the loss before the caller's statement is sent, so the statement can go over a new connection. Without it the
+    loss shows on the statement itself, and after a write nobody can tell whether the server had applied it. Only a lost
+    connection is reported; whatever else is wrong will show on the statement.
+    """
+    if _facade.conn is None:
+        return
+    try:
+        if _may_be_dropped(_facade.conn):
+            with _facade.conn.cursor() as probe:
+                probe.execute("select 1")
+            _note_connection_used()
+    except (OperationalError, InterfaceError):
+        raise
+    except Exception as exc:
+        logger.debug("could not probe the DB connection: %s", exc)
+
+
+def _note_connection_used() -> None:
+    """Remember that the module connection has just answered."""
+    global _last_used_at
+    _last_used_at = monotonic()
+
+
+def get_cursor(cursor_type: str, cursor_factory: Any = None, cursor_name: Optional[str] = None, itersize: Optional[int] = None, fresh: bool = False) -> Any:
     """Returns a cursor of the requested type, reusing the calling thread's cached one when possible.
 
-    Unnamed cursors are cached per thread and per ``cursor_type``; a named (server-side) cursor is
-    created fresh every time, ``WITH HOLD``, and honours ``itersize`` as its fetch batch size.
+    Unnamed cursors are cached per thread and per ``cursor_type``, for as long as they are open and the connection has not been
+    replaced; ``fresh=True`` creates a new one that is not cached, for a caller that keeps it while other statements run. A
+    named (server-side) cursor is created fresh every time, ``WITH HOLD``, and honours ``itersize`` as its fetch batch size.
     """
     thread_cursors = _get_thread_cursors()
-    if cursor_type in thread_cursors and "_named" not in cursor_type:
+    cacheable = "_named" not in cursor_type and not fresh
+    if cacheable and cursor_type in thread_cursors and _is_usable(thread_cursors[cursor_type]):
         cur = thread_cursors[cursor_type]
     else:
         assert _facade.conn is not None, "get_cursor() requires connect_to_db() to have been called first"
@@ -267,7 +381,7 @@ def get_cursor(cursor_type: str, cursor_factory: Any = None, cursor_name: Option
         if itersize:
             if str(itersize).isnumeric():
                 cur.itersize = itersize
-        if "_named" not in cursor_type:
+        if cacheable:
             thread_cursors[cursor_type] = cur
     return cur
 

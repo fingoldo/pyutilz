@@ -1,17 +1,4 @@
 import pytest
-import ast
-
-
-def test_f08_basic_db_execute_has_no_implicit_none_terminal():
-    """Its retry loop can fall through (named-cursor collisions exhausting the budget); the terminal
-    is an explicit raise naming the budget, not an implicit None a caller reads as "no rows"."""
-    import inspect
-
-    from pyutilz.database.db import execution
-
-    tree = ast.parse(inspect.getsource(execution))
-    func = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "basic_db_execute")
-    assert isinstance(func.body[-1], ast.Raise)
 
 
 def test_f04_get_table_fields_never_returns_none(monkeypatch):

@@ -426,7 +426,7 @@ class TestFinalizeFunctionLog:
 
         calls: list = []
 
-        def fake_execute(query, rows):
+        def fake_execute(query, rows, **kwargs):
             calls.append((query, rows))
 
         monkeypatch.setattr(dbpkg, "safe_execute_values", fake_execute, raising=False)

@@ -277,16 +277,19 @@ def get_id_by_key_field_and_insert_if_needed(
                 rs = _facade.safe_execute(
                     f"insert into {table} ({key_field_name} , {alternate_fields_names}) values (%s,{alt_fragment}) on conflict ({unique_constraint_fields}) do update set {make_set_excluded_clause(key_field_name, add_updated_at_timestamp)} returning {id_field_name}",  # nosec B608
                     (bound_key_value, *alt_values),
+                    replay=True,  # an upsert that sets the same values: applying it twice gives the same row and the same id
                 )
             else:
                 rs = _facade.safe_execute(
                     f"insert into {table} ({alternate_fields_names}) values ({alt_fragment}) on conflict ({unique_constraint_fields}) do update set {make_set_excluded_clause(alternate_fields_names, add_updated_at_timestamp)} returning {id_field_name}",  # nosec B608
                     tuple(alt_values),
+                    replay=True,
                 )
         else:
             rs = _facade.safe_execute(
                 f"insert into {table} ({key_field_name}) values (%s) on conflict ({unique_constraint_fields}) do update set {make_set_excluded_clause(key_field_name, add_updated_at_timestamp)} returning {id_field_name}",  # nosec B608
                 (bound_key_value,),
+                replay=True,
             )
 
         the_id = rs[0][0]

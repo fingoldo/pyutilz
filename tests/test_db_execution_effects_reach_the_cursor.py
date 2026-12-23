@@ -73,21 +73,23 @@ class TestTheRawEscapeHatchCommits:
         assert order == ["commit", "close"]
 
     def test_a_transient_failure_is_retried(self, alchemy):
-        """The retry is why this returns None rather than raising on the first blip."""
-        attempts = {"n": 0}
-
-        def _flaky(*_a, **_k):
-            attempts["n"] += 1
-            if attempts["n"] == 1:
-                raise RuntimeError("server closed the connection unexpectedly")
-            return MagicMock()
-
-        alchemy._connection.execute.side_effect = _flaky
+        """The database was away for a moment. The statement was not sent yet, so trying again is safe."""
+        alchemy.connect.side_effect = [OSError("connection refused"), alchemy._connection]
 
         execution.execute_alchemy("CREATE INDEX idx ON t (a)", max_retries=3)
 
-        assert attempts["n"] == 2
+        assert len(_statements(alchemy)) == 1
         alchemy._connection.commit.assert_called_once()
+
+    @pytest.mark.parametrize("step", ["execute", "commit"])
+    def test_a_failure_after_the_statement_was_sent_is_not_retried(self, alchemy, step):
+        """The statement may have been applied, and raw SQL can be anything: an increment, an insert, a second index."""
+        getattr(alchemy._connection, step).side_effect = RuntimeError("server closed the connection unexpectedly")
+
+        with pytest.raises(RuntimeError, match="server closed the connection"):
+            execution.execute_alchemy("UPDATE t SET a = a + 1", max_retries=3)
+
+        assert len(_statements(alchemy)) == 1
 
     def test_a_permanently_broken_statement_raises_rather_than_returning(self, alchemy):
         """The regression the module's own comment records: it used to fall off the end once the
