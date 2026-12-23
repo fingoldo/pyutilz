@@ -334,10 +334,13 @@ class TestErrorBodiesAndEndpoint:
         class _Settings:
             openai_api_key = None
 
+        monkeypatch.delenv("PYUTILZ_LLM_ENV_FILE", raising=False)
         monkeypatch.setattr(op, "get_llm_settings", lambda: _Settings())
         with pytest.raises(ValueError) as info:
             op.OpenAIProvider(api_key=None)
-        assert str(info.value) == "OpenAI API key not provided. Set OPENAI_API_KEY in .env or pass api_key="
+        assert str(info.value) == (
+            "OpenAI API key not provided: pass api_key=, set OPENAI_API_KEY in the environment, or name a .env file that holds it in PYUTILZ_LLM_ENV_FILE."
+        )
 
     def test_the_endpoint_and_provider_name_are_pinned(self):
         assert op.OpenAIProvider._base_url == "https://api.openai.com/v1"

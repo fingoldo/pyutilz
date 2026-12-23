@@ -350,9 +350,9 @@ class _OneFailThenOkStream:
         if self._fail_first and type(self).calls == 1:
             raise _retryable_status_error()
 
-    async def aiter_lines(self):
-        yield 'data: {"choices":[{"delta":{"content":"hi"}}]}'
-        yield "data: [DONE]"
+    async def aiter_text(self):
+        yield 'data: {"choices":[{"delta":{"content":"hi"}}]}' + "\n"
+        yield "data: [DONE]" + "\n"
 
 
 class TestStreamingRetry:
@@ -360,12 +360,11 @@ class TestStreamingRetry:
     async def test_stream_retries_before_first_token(self, monkeypatch):
         # Sleep is no-op so the test is instant; honour-Retry-After path still
         # exercised (the 429 carries retry-after:0).
-        import pyutilz.llm.openai_compat as oc
 
         async def _no_sleep(_s):
             return None
 
-        monkeypatch.setattr(oc.asyncio, "sleep", _no_sleep)
+        monkeypatch.setattr("asyncio.sleep", _no_sleep)
 
         p = _make_compat()
         _OneFailThenOkStream.calls = 0
@@ -406,7 +405,7 @@ class TestStreamingRetry:
                 response = httpx.Response(400, request=request)
                 raise httpx.HTTPStatusError("bad", request=request, response=response)
 
-            async def aiter_lines(self):
+            async def aiter_text(self):
                 if False:
                     yield ""  # pragma: no cover
 

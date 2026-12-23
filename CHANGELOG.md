@@ -9,6 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Behaviour change
 
+- An LLM call that fails for good raises an `LLMProviderError` that is also the `httpx` or SDK error, so `except` for either class catches it.
+- OpenAI-compatible LLM providers raise for an answer that broke off, was filtered or refused, instead of returning the fragment or an empty text.
+- OpenAI-compatible LLM providers repeat only HTTP 402, 408, 409, 425, 429 and 5xx; a 413, a redirect and the like now fail at once.
+- `generate_stream` raises `LLMProviderError` for a stream without any text or tool call; it ended as an empty answer.
+- `generate_stream` gives up by the same deadline, timeout and billing limits as `generate`.
+- LLM calls fail at once when the `Retry-After` of the server reaches beyond `PYUTILZ_LLM_MAX_CALL_SECONDS`; they used to wait for it.
+- `json_schema` on a model that cannot enforce one asks for plain JSON, as documented; it asked for no format at all.
+- `XAIProvider(live_search=True).generate_stream` searches and yields the answer in one piece; it used to ignore the option.
+- `XAIProvider` fails at once when the team has no credit left; it repeated the request for two hours.
 - `pyutilz.dev.code_audit` with its CLI and `pyutilz.dev.field_text_agreement` are gone; both live in py-ci-shared, as `py_ci_shared.code_audit` and `py_ci_shared.code_audit.field_text_agreement`.
 - `unserialize` and `load_file` refuse a pickle without a matching `.sha256` file beside it; `verify_sidecar=False` or `allow_unverified=True` reads it anyway.
 - `filemaker.init` refuses an `http://` address unless `allow_insecure_http=True`.
@@ -60,6 +69,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Errors and retry warnings of OpenAI-compatible LLM providers name the reason that the server gave, with secrets masked.
+- `get_session_cost()["calls_without_usage"]` of OpenAI-compatible LLM providers: answers without token counts, which the totals do not include.
+- `core.env_number` with `env_number`, `env_int` and `finite_float`: numbers from text, with a warning and a default for anything else.
 - `system.get_max_affordable_workers_count(ram_per_worker_gb=...)` also limits the number of workers to what the free memory can hold.
 - Extra `polars-ds` for the Lempel-Ziv, correlation, regression and similar features of `polarslib`; it is not part of `all`, because some platforms have no wheel.
 - `core.atomic_write.replace_content` replaces the content of a file in one step and leaves its permissions as they are.
@@ -121,6 +133,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `generate_stream` no longer loses the text of a chunk that contains U+2028, U+2029 or U+0085.
+- A stream chunk that cannot be read ends `generate_stream` with an error; its text was missing from the answer without a word.
+- A reply cut at `max_tokens` inside a tool call raises `LLMTruncationError`; it returned an empty text and the broken call.
+- `generate_stream` with `n` above 1 yields the first answer only; it mixed the pieces of all answers.
+- `DeepSeekProvider(wait_on_insufficient_balance=True)` waits until the account is topped up; it gave up after five minutes.
+- `XAIProvider.generate` takes `tools`, `tool_choice` and `extra_body` like the other providers.
+- `last_json_schema_applied` is False after an answer that came without the schema because the request had to be repeated.
+- Session costs include the tokens of a stream that failed.
+- An LLM key with a line break at its end works; every request with it failed and was repeated for hours.
+- The file named by `PYUTILZ_LLM_ENV_FILE` may begin with a byte order mark; the key in its first line was not found.
+- A misspelled or `nan` number in a `PYUTILZ_` variable gives a warning and the default; it broke an import or switched a limit off.
 - `core.image.get_image_properties` leaves the info of an opened image alone, and always puts Pillow's switch for truncated images back.
 - `core.image.get_image_properties` names the extra to install when Pillow is missing.
 - `db.safe_execute` recognises a lost connection that an old libpq reports as an ordinary error, and opens a new one.

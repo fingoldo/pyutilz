@@ -93,7 +93,7 @@ def require_env(names: Sequence[str]) -> None:
     """Raise `CredentialError` naming every variable in `names` that is unset or empty."""
     missing = [n for n in names if not os.environ.get(n)]
     if missing:
-        raise CredentialError(f"missing environment variable(s): {', '.join(missing)}; set them in the environment or in .env")
+        raise CredentialError(f"missing environment variable(s): {', '.join(missing)}; set them in the environment of this process, no .env file is read")
 
 
 def file_sha256(path: Path) -> str:

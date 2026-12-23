@@ -6,7 +6,7 @@ import logging
 import re
 from typing import Any
 
-from pyutilz.llm.config import get_llm_settings
+from pyutilz.llm.config import get_llm_settings, resolve_api_key
 from pyutilz.llm.exceptions import LLMSafetyBlockError, LLMTruncationError
 from pyutilz.llm._retry import infinite_retry_kwargs, lazy_retry
 from pyutilz.llm._messages import build_gemini_parts
@@ -181,10 +181,7 @@ class GeminiProvider(LLMProvider):
         if not GENAI_AVAILABLE:
             raise ImportError("google-genai package not installed. Run: pip install google-genai")
 
-        settings = get_llm_settings()
-        self.api_key = api_key or (settings.gemini_api_key.get_secret_value() if settings.gemini_api_key else None)  # audit-exempt: default_via_or -- empty api_key means unset; the settings secret is the intended fallback
-        if not self.api_key:
-            raise ValueError("Gemini API key not provided. Set GEMINI_API_KEY in .env or pass api_key=")
+        self.api_key = resolve_api_key("Gemini", "GEMINI_API_KEY", api_key, get_llm_settings().gemini_api_key)
 
         # HttpOptions.timeout is in MILLISECONDS.
         self.client = genai.Client(api_key=self.api_key, http_options=types.HttpOptions(timeout=int(self._request_timeout_seconds * 1000)))

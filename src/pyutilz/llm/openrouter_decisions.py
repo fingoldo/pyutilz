@@ -37,6 +37,7 @@ try:
 except ImportError:  # optional extra 'llm': absent in a core-only install
     httpx = None
 
+from pyutilz.llm.config import resolve_api_key
 from pyutilz.llm.exceptions import LLMProviderError
 from pyutilz.llm._retry import log_retry
 from pyutilz.llm._retry import retry_wait as _shared_retry_wait
@@ -366,14 +367,12 @@ def _is_retryable(exc: BaseException) -> bool:
 
 def _resolve_api_key(api_key: Optional[str]) -> str:
     """The explicit key, or ``openrouter_api_key`` from pyutilz LLM settings; raises when neither exists."""
+    stored = None
     if api_key is None:
         from pyutilz.llm.config import get_llm_settings
 
-        s = get_llm_settings()
-        api_key = s.openrouter_api_key.get_secret_value() if s.openrouter_api_key else None
-    if not api_key:
-        raise ValueError("OpenRouter API key not provided. Set OPENROUTER_API_KEY in .env or pass api_key=")
-    return api_key
+        stored = get_llm_settings().openrouter_api_key
+    return resolve_api_key("OpenRouter", "OPENROUTER_API_KEY", api_key, stored)
 
 
 class OpenRouterDecisionsClient:

@@ -9,10 +9,11 @@ messages.count_tokens API instead of this module for that reason).
 from __future__ import annotations
 
 import logging
-import os
 import threading
 from collections import OrderedDict
 from typing import Optional
+
+from pyutilz.core.env_number import env_int
 
 logger = logging.getLogger(__name__)
 
@@ -39,7 +40,7 @@ except Exception as e:
 # elsewhere this round (see llm.factory._provider_cache). Unlike a lock cache, evicting a cached
 # Encoding is always safe: the next call for that model just re-resolves it via tiktoken.
 _encoding_cache: "OrderedDict[str, tiktoken.Encoding]" = OrderedDict()  # tiktoken may be unimported; forward-ref string annotation only
-_ENCODING_CACHE_MAX_SIZE = int(os.environ.get("PYUTILZ_TOKEN_ENCODING_CACHE_MAX_SIZE", "256"))
+_ENCODING_CACHE_MAX_SIZE = env_int("PYUTILZ_TOKEN_ENCODING_CACHE_MAX_SIZE", 256)
 # count_tokens is reached from fit_max_tokens_to_context on every generate() and from _health's
 # ThreadPoolExecutor, so the OrderedDict below is mutated from arbitrary threads: without this
 # lock a concurrent popitem() at the cap can raise KeyError between the len() check and the pop,

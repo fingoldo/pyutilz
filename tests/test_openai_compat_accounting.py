@@ -202,7 +202,7 @@ class TestParameterRejectionAndUnwrap:
         monkeypatch.setattr(oc_module, "logger", _WarnLog())
         self._recording_repair(monkeypatch, provider, repaired={"fixed": True})
         provider._repaired_body_or_raise(_StatusBodyResponse(400, {"error": {"message": "x" * 300}}), {}, False)
-        assert len(logged[0][-1]) == 160
+        assert logged[0][-1] == "x" * 160 + "... (300 characters)"
 
     def test_a_repaired_body_that_is_refused_again_raises_with_the_exact_message(self, monkeypatch):
         provider = _make_provider()
@@ -293,6 +293,7 @@ class TestCostAccountingAndGenerateJsonDefaults:
         summary = _make_provider().get_session_cost()
         assert set(summary) == {
             "calls",
+            "calls_without_usage",
             "prompt_tokens",
             "cache_hit_tokens",
             "cache_miss_tokens",
@@ -487,7 +488,7 @@ class TestGenerateStreamArgumentOrderAndTeardown:
             return original(*args, **kwargs)
 
         monkeypatch.setattr(provider, "_build_stream_body", spy)
-        provider._client = _SequenceStreamClient([_FakeStreamResponse(status=200, lines=("data: [DONE]",))])
+        provider._client = _SequenceStreamClient([_FakeStreamResponse(status=200, lines=(_content_line("{}"), "data: [DONE]"))])
         asyncio.run(_collect_stream(provider, json_mode=True, thinking="low", json_schema={"name": "x"}, images=["img"]))
         _prompt, _system, _temp, _max, json_mode, thinking, json_schema, images = seen[0]
         assert (json_mode, thinking, json_schema, images) == (True, "low", {"name": "x"}, ["img"])
@@ -540,10 +541,8 @@ class TestStreamRetryWarningAndTruncationFinish:
     def test_a_retried_stream_open_is_warned_with_attempt_error_and_wait(self, monkeypatch):
         import asyncio
 
-        import pyutilz.llm.openai_compat as oc_module
-
         recorder = _WarnRecorder()
-        monkeypatch.setattr(oc_module, "logger", recorder)
+        monkeypatch.setattr("pyutilz.llm._openai_compat_stream.logger", recorder)
         provider = _make_provider()
         _no_sleep(monkeypatch, provider, wait=7.0)
         ok = _FakeStreamResponse(status=200, lines=(_content_line("hi"), "data: [DONE]"))
@@ -559,10 +558,8 @@ class TestStreamRetryWarningAndTruncationFinish:
     def test_the_reason_in_the_retry_warning_is_cut_to_two_hundred_characters(self, monkeypatch):
         import asyncio
 
-        import pyutilz.llm.openai_compat as oc_module
-
         recorder = _WarnRecorder()
-        monkeypatch.setattr(oc_module, "logger", recorder)
+        monkeypatch.setattr("pyutilz.llm._openai_compat_stream.logger", recorder)
         provider = _make_provider()
         _no_sleep(monkeypatch, provider)
         long_failure = _StatusStreamResponse(status=503)

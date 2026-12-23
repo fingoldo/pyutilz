@@ -7,7 +7,7 @@ import asyncio
 import logging
 from typing import Any, ClassVar
 
-from pyutilz.llm.config import get_llm_settings
+from pyutilz.llm.config import get_llm_settings, resolve_api_key
 from pyutilz.llm._messages import build_anthropic_content
 from pyutilz.llm._retry import infinite_retry_kwargs, lazy_retry
 from pyutilz.llm._pricing import CACHE_WRITE_1H_MULT, CACHE_WRITE_5M_MULT, Pricing, price_call
@@ -253,10 +253,7 @@ class AnthropicProvider(LLMProvider):
         max_concurrent: int = 5,
         cache_ttl: str = "5m",
     ):
-        settings = get_llm_settings()
-        self.api_key = api_key or (settings.anthropic_api_key.get_secret_value() if settings.anthropic_api_key else None)  # audit-exempt: default_via_or -- empty api_key means unset; the settings secret is the intended fallback
-        if not self.api_key:
-            raise ValueError("Anthropic API key not provided. Set ANTHROPIC_API_KEY in .env or pass api_key=")
+        self.api_key = resolve_api_key("Anthropic", "ANTHROPIC_API_KEY", api_key, get_llm_settings().anthropic_api_key)
         if cache_ttl not in ("5m", "1h"):
             raise ValueError(f"cache_ttl must be '5m' or '1h', got {cache_ttl!r}")
 

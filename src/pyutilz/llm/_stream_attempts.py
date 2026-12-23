@@ -14,7 +14,7 @@ from collections.abc import Mapping
 from typing import Any
 
 from pyutilz.llm.base import PerCallAttr
-from pyutilz.llm.exceptions import LLMTruncationError
+from pyutilz.llm.exceptions import LLMRefusalError, LLMTruncationError
 
 logger = logging.getLogger(__name__)
 
@@ -23,7 +23,7 @@ class StreamAttemptsMixin:
     """Per-call record of abandoned streamed attempts, and the one repaired re-issue of a refused stream."""
 
     # Every streamed attempt of this call that ended without an answer, oldest first: ``{"attempt", "generation_id",
-    # "response_started", "generated_chunks", "error"}``.
+    # "response_started", "generated_chunks", "usage_recorded", "error"}``. ``usage_recorded``: its tokens are in the session totals.
     last_aborted_stream_attempts: PerCallAttr = PerCallAttr(list)
 
     def _body_after_rejected_request(self, _body: dict[str, Any], _status: int, _detail: str) -> dict[str, Any] | None:  # pragma: no cover - supplied by the provider
@@ -41,15 +41,17 @@ class StreamAttemptsMixin:
     def _note_aborted_stream_attempt(self, attempt: int, state: Mapping[str, Any], exc: BaseException) -> None:
         """Append one abandoned streamed attempt to ``last_aborted_stream_attempts`` (reassigned, so the per-call copy is the one changed).
 
-        A truncation is not one: it is an answer cut by ``max_tokens``, and its usage is the call's own.
+        A truncation is not one: it is an answer cut by ``max_tokens``, and its usage is the call's own. Neither is a refusal or an answer that the content
+        filter cut: the model did respond.
         """
-        if isinstance(exc, LLMTruncationError):
+        if isinstance(exc, (LLMTruncationError, LLMRefusalError)):
             return
         record = {
             "attempt": attempt,
             "generation_id": state.get("generation_id"),
             "response_started": bool(state.get("response_started")),
             "generated_chunks": int(state.get("generated_chunks") or 0),
+            "usage_recorded": bool(state.get("usage_recorded")),
             "error": f"{type(exc).__name__}: {exc}"[:300],
         }
         self.last_aborted_stream_attempts = [*(self.last_aborted_stream_attempts or []), record]

@@ -8,7 +8,9 @@ import hashlib
 from pyutilz.core import jsonlib
 from pyutilz.core.atomic_write import replace_content
 from pyutilz.core.env_flag import env_flag
+from pyutilz.core.env_number import env_number
 import logging
+import math
 import os
 import re
 import threading
@@ -668,13 +670,7 @@ def _kernel_dir(host_dir: str, kernel_name: str) -> str:
 
 def _sweep_budget_seconds() -> float:
     """Max-sweep budget (seconds) after which an INPROGRESS marker is steal-able."""
-    raw = os.environ.get("PYUTILZ_KERNEL_SWEEP_BUDGET_SEC", "").strip()
-    if raw:
-        try:
-            return max(1.0, float(raw))
-        except ValueError:
-            pass
-    return _DEFAULT_SWEEP_BUDGET_SECONDS
+    return max(1.0, env_number("PYUTILZ_KERNEL_SWEEP_BUDGET_SEC", _DEFAULT_SWEEP_BUDGET_SECONDS))
 
 
 # Windows kernel32 handle for the liveness probe, built lazily ONCE (a ``ctypes.WinDLL``
@@ -863,22 +859,14 @@ def provenance_changed(old: Optional[dict], new: Optional[dict]) -> bool:
 # avoids stealing the device the instant the caller needs it. Env-overridable; 0 disables the delay.
 def _async_sweep_start_delay() -> float:
     """Seconds to wait after deciding an async sweep is needed before starting it (env ``PYUTILZ_KERNEL_SWEEP_START_DELAY``, default 10s)."""
-    try:
-        return max(0.0, float(os.environ.get("PYUTILZ_KERNEL_SWEEP_START_DELAY", "10.0")))
-    except ValueError as exc:
-        logger.warning("_async_sweep_start_delay: PYUTILZ_KERNEL_SWEEP_START_DELAY is not a number, default used: %s: %s", type(exc).__name__, exc)
-        return 10.0
+    return max(0.0, env_number("PYUTILZ_KERNEL_SWEEP_START_DELAY", 10.0, minimum=-math.inf))  # a negative delay is none
 
 
 def _async_sweep_idle_max_wait() -> float:
     """Max seconds the async sweep waits for the hardware to go idle before sweeping ANYWAY (rather than
     abandoning and leaving the per-host cache empty forever). Env PYUTILZ_KERNEL_SWEEP_IDLE_MAX_WAIT,
     default 120s. 0 -> proceed immediately (no idle wait)."""
-    try:
-        return max(0.0, float(os.environ.get("PYUTILZ_KERNEL_SWEEP_IDLE_MAX_WAIT", "120.0")))
-    except ValueError as exc:
-        logger.warning("_async_sweep_idle_max_wait: PYUTILZ_KERNEL_SWEEP_IDLE_MAX_WAIT is not a number, default used: %s: %s", type(exc).__name__, exc)
-        return 120.0
+    return max(0.0, env_number("PYUTILZ_KERNEL_SWEEP_IDLE_MAX_WAIT", 120.0, minimum=-math.inf))
 
 
 def _async_sweep_hw_busy() -> bool:

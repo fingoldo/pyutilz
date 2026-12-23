@@ -1,4 +1,4 @@
-"""HTTP envelope parsing and SSE fragment reassembly for OpenAI-compatible providers.
+"""What the answers of OpenAI-compatible providers mean: statuses, error bodies, envelopes, finish reasons and the pieces of a tool call.
 
 Carved out of ``openai_compat.py`` (which had grown past the repo's 1000-LOC module budget) as a
 cohesive block: everything here is module-level, provider-independent and depends on nothing in
@@ -8,7 +8,9 @@ import parse_response_envelope`` keeps resolving.
 
 from __future__ import annotations
 
+import contextlib
 import logging
+import re
 from typing import Any
 
 httpx: Any
@@ -18,8 +20,15 @@ except ImportError:  # optional extra 'llm': absent in a core-only install
     httpx = None
 
 from pyutilz.core import jsonlib
-from pyutilz.llm._retry import infinite_retry_kwargs
-from pyutilz.llm.exceptions import LLMProviderError, LLMStreamInterruptedError, LLMUnparseableResponseError
+from pyutilz.llm._retry import infinite_retry_kwargs, parse_retry_after, wait_honoring_retry_after  # noqa: F401 -- the last two are re-exported
+from pyutilz.llm.exceptions import (
+    LLMProviderError,
+    LLMSafetyBlockError,
+    LLMStreamInterruptedError,
+    LLMTruncationError,
+    LLMUnparseableResponseError,
+)
+from pyutilz.text.secrets_scrub import log_excerpt
 
 logger = logging.getLogger(__name__)
 
@@ -28,25 +37,28 @@ _json_loads = jsonlib.loads
 _JSONDecodeError = jsonlib.JSONDecodeError
 
 
-_NON_RETRYABLE_STATUSES: frozenset[int] = frozenset({
-    400,  # bad request — body invalid, retry won't help
-    401,  # unauthorized — wrong/expired API key
-    403,  # forbidden — RBAC/region block
-    404,  # not found — model deprecated or misspelled; OpenRouter
-          # /chat/completions returns 404 even when /models/{id}/endpoints
-          # still lists provider endpoints (catalog can lag). Retrying with
-          # exponential backoff burns 30+ minutes per dead model before
-          # the wall-clock timeout fires.
-    405,  # method not allowed — endpoint doesn't accept POST. Same
-          # underlying pattern as 404: catalog claims model is alive, but
-          # the actual /chat/completions endpoint won't service the call.
-          # Observed 2026-05-05 on llama-guard-4-12b, nemotron-3-nano-30b-a3b,
-          # olmo-3.1-32b-instruct — 110+ calls each spinning through 50
-          # retry attempts, blocking the concurrency pool for hours.
-    410,  # gone — endpoint permanently removed; identical reasoning to 404.
-    422,  # unprocessable entity — request well-formed but semantically
-          # rejected (bad enum, schema violation); won't be accepted on retry.
+#: The statuses below 500 that another attempt can change.
+_TRANSIENT_CLIENT_STATUSES = frozenset({
+    402,  # out of credit: a balance is often topped up within minutes, so there is a short grace, see ``_retry.BILLING_GRACE_SECONDS``
+    408,  # the server gave up waiting for the request
+    409,  # a conflict with something that runs at the moment
+    425,  # too early
+    429,  # rate limit
 })
+#: The answers from 500 on that stay what they are: the server does not know the method, or the version of HTTP.
+_PERMANENT_SERVER_STATUSES = frozenset({501, 505})
+
+
+def status_is_transient(status: int) -> bool:
+    """Whether the same request may succeed later. Only what is known to pass is repeated; every other status ends the call.
+
+    The rule used to name the permanent ones instead (400, 401, 403, 404, 405, 410, 422), and what the list had forgotten was sent again for hours: a 413
+    (a prompt with large images), a redirect. Two of the old entries were learned the hard way. OpenRouter answers 404 for a dead or misspelled model even
+    while /models/{id}/endpoints still lists endpoints for it (the catalogue can lag), and 405 when the catalogue calls a model alive that its endpoint does
+    not serve: observed 2026-05-05 on llama-guard-4-12b, nemotron-3-nano-30b-a3b and olmo-3.1-32b-instruct, 110+ calls each spinning through 50 attempts
+    and blocking the concurrency pool for hours.
+    """
+    return status in _TRANSIENT_CLIENT_STATUSES or (status >= 500 and status not in _PERMANENT_SERVER_STATUSES)
 
 
 #: String error codes OpenRouter (and upstreams it relays) put in a 200 body or chunk, mapped to the HTTP status that
@@ -70,54 +82,166 @@ _STRING_ERROR_CODE_STATUS: dict[str, int] = {
 
 
 def error_code_status(raw_code: Any) -> int:
-    """The HTTP status an in-body error ``code`` stands for: a numeric code as is, a known transient string mapped, else 0."""
-    if isinstance(raw_code, bool):
-        return 0
-    if isinstance(raw_code, int):
-        return raw_code
-    if isinstance(raw_code, str):
-        text = raw_code.strip()
-        if text.isdigit():
-            return int(text)
-        return _STRING_ERROR_CODE_STATUS.get(text.lower(), 0)
-    return 0
+    """The HTTP status an in-body error ``code`` stands for: a status as is, a known transient string mapped, else 0.
+
+    A number outside 100 to 599 is a code of the vendor's own, such as MiniMax's 1004 for a wrong key. Taken for a status it would be "above 500", and
+    the call would be repeated for hours.
+    """
+    text = str(raw_code).strip().lower()  # a bool gives "true" or "false" and None gives "none": no code
+    if text.isdigit():
+        return int(text) if 100 <= int(text) <= 599 else 0
+    return _STRING_ERROR_CODE_STATUS.get(text, 0)
 
 
-def _status_is_transient(status: int) -> bool:
-    """429, 402 and 5xx are worth another attempt; anything else (including the unknown 0) is not."""
-    return status in (402, 429) or status >= 500
+#: Words of an error without a code, and the status that carries the same meaning. Only what a server says about a passing state.
+_TRANSIENT_ERROR_WORDS: tuple[tuple[re.Pattern[str], int], ...] = (
+    (re.compile(r"rate.?limit|too many requests", re.IGNORECASE), 429),
+    (re.compile(r"overloaded|temporarily|try again (?:later|in )|timed? ?out", re.IGNORECASE), 503),  # "shorten it and try again" is no passing state
+)
+
+
+def error_object(payload: dict[str, Any]) -> dict[str, Any] | None:
+    """The ``error`` of a parsed body in its documented form, a dict with ``message`` and maybe ``code``; None when the body carries none.
+
+    Many gateways send a plain text instead, ``{"error": "overloaded"}``: it becomes the message, and a ``code`` beside it is kept.
+    """
+    error = payload.get("error")
+    if not error:
+        return None
+    return error if isinstance(error, dict) else {"message": str(error), "code": payload.get("code")}
+
+
+def error_message(error: dict[str, Any]) -> str:
+    """The text of an ``error`` object. OpenRouter wraps the answer of the upstream: the reason is then in ``metadata.raw``, and is added."""
+    message = str(error.get("message") or error)
+    metadata = error.get("metadata")
+    raw = metadata.get("raw") if isinstance(metadata, dict) else None
+    return f"{message}: {raw}" if isinstance(raw, str) and raw.strip() else message
+
+
+def error_status(error: dict[str, Any]) -> int:
+    """The HTTP status an ``error`` object stands for: by its code, else by its type, else by words that name a passing state; 0 when nothing tells."""
+    status = error_code_status(error.get("code"))
+    if status == 0:
+        status = error_code_status(error.get("type"))
+    if status == 0:
+        text = str(error.get("message") or "")
+        status = next((known for words, known in _TRANSIENT_ERROR_WORDS if words.search(text)), 0)
+    return status
 
 
 def raise_for_error_in_body(payload: dict[str, Any], request: httpx.Request, provider_name: str, partial_text: str = "") -> None:
     """Raise the error a 200 body or stream chunk carries; return when it carries none.
 
-    * A chunk WITH choices and an ``error`` (OpenRouter's mid-stream error event) raises :class:`LLMStreamInterruptedError`
-      carrying ``partial_text``: the upstream had started answering, so this is never an HTTP-level retry.
-    * A body with no choices and a code that maps to a status of 400 or above raises ``httpx.HTTPStatusError`` with that
-      status, so the shared policy retries 429/5xx and refuses 400/404 at once. String codes such as ``server_error`` map
-      through :func:`error_code_status`; they used to become 0 and a non-retryable plain error.
+    * An error beside choices (OpenRouter's mid-stream error event) raises :class:`LLMStreamInterruptedError` carrying ``partial_text``: the upstream had
+      started answering, so this is never an HTTP-level retry.
+    * An error alone that stands for a status of 400 or above raises ``httpx.HTTPStatusError`` with that status, so the shared policy retries 429/5xx and
+      refuses 400/404 at once. String codes such as ``server_error`` map through :func:`error_code_status`; they used to become 0 and a non-retryable
+      plain error.
     * Anything else raises ``LLMProviderError`` naming the message.
     """
-    error = payload.get("error")
-    if not isinstance(error, dict):
+    error = error_object(payload)
+    if error is None:
         return
     raw_code = error.get("code")
-    status = error_code_status(raw_code)
-    error_message = str(error.get("message") or error)
+    status = error_status(error)
+    message = log_excerpt(error_message(error), _REASON_CHARS)
     if payload.get("choices"):
         raise LLMStreamInterruptedError(
-            f"{provider_name} reported an error after it started answering (code={raw_code!r}): {error_message}",
+            f"{provider_name} reported an error after it started answering (code={raw_code!r}): {message}",
             code=raw_code,
             partial_text=partial_text,
-            retryable=status == 0 or _status_is_transient(status),
+            retryable=status == 0 or status_is_transient(status),
         )
     if status >= 400:
         raise httpx.HTTPStatusError(
-            f"{provider_name} returned error {raw_code} in place of choices: {error_message}",
+            f"{provider_name} returned error {status if raw_code is None else raw_code} in place of choices: {message}",
             request=request,
-            response=httpx.Response(status, request=request, text=error_message),
+            response=httpx.Response(status, request=request, text=message),
         )
-    raise LLMProviderError(f"{provider_name} returned no choices; error in body: {error_message}")
+    raise LLMProviderError(f"{provider_name} returned no choices; error in body: {message}")
+
+
+#: How much of the server's explanation goes into an error, and from there into the log.
+_REASON_CHARS = 500
+
+
+def reason_in_body(resp: Any) -> str:
+    """Why the server refused a request, in its own words: the message in the body, else the whole body; "" when the body has not been read."""
+    text, payload = "", None
+    # best-effort: a page of HTML or plain text is shown as it is, and a streamed reply that nobody has read has no text yet
+    with contextlib.suppress(ValueError, httpx.StreamError):
+        text = str(resp.text)
+        payload = resp.json()
+    error = error_object(payload) if isinstance(payload, dict) else None
+    return text if error is None else error_message(error)
+
+
+def reason_excerpt(resp: Any) -> str:
+    """:func:`reason_in_body` for an error or a log: one line, cut to a few hundred characters, secrets masked. A redirect without a text names its goal."""
+    text = reason_in_body(resp)
+    if not text.strip() and 300 <= resp.status_code < 400:
+        text = f"a redirect to {resp.headers.get('location')}"
+    return log_excerpt(text, _REASON_CHARS)
+
+
+def refused_request_error(resp: Any, provider_name: str) -> LLMProviderError:
+    """The error for a request that the server will refuse every time (see :func:`status_is_transient`)."""
+    return LLMProviderError(f"{provider_name} API error {resp.status_code}: {reason_excerpt(resp)}", details={"status_code": resp.status_code})
+
+
+def raise_for_status_with_reason(resp: Any, provider_name: str) -> None:
+    """``resp.raise_for_status()`` with the server's explanation in the error.
+
+    httpx names only the status and the address. The log of every retry and the error that ends the call show this text, and without the reason nobody could
+    see that a call which was repeated for two hours had no credit left.
+    """
+    try:
+        resp.raise_for_status()
+    except httpx.HTTPStatusError as exc:
+        reason = reason_excerpt(exc.response)
+        if reason:
+            exc.args = (f"{provider_name} API error {exc.response.status_code}: {reason}",)
+        raise
+
+
+#: Finish reasons of an answer that broke off on the side of the provider: OpenRouter's "error", and two that DeepSeek documents.
+_INTERRUPTED_FINISH_REASONS = frozenset({"error", "insufficient_system_resource", "aborted"})
+
+
+def raise_for_finish_reason(provider_name: str, reason: Any, text: str, *, streamed: bool = False) -> None:
+    """Raise when ``reason`` says that ``text`` is not the whole answer; return when it is one, or when the reason is unknown.
+
+    * Broken off by the provider: :class:`LLMStreamInterruptedError`. It is billed and failed, and a fragment is no answer. A fresh request may succeed.
+    * ``length``: :class:`LLMTruncationError`, whose contract is to ask again with a larger ``max_tokens``.
+    * ``content_filter``: :class:`LLMSafetyBlockError`, which the other providers raise for the same outcome. Asking again does not help.
+
+    Each error carries ``text``: the caller has paid for it and may want to keep it.
+    """
+    what = f"{provider_name} {'streamed response' if streamed else 'response'}"
+    if reason in _INTERRUPTED_FINISH_REASONS:
+        raise LLMStreamInterruptedError(f"{provider_name} {'stream' if streamed else 'response'} ended with finish_reason={reason!r}", partial_text=text)
+    if reason == "length":
+        raise LLMTruncationError(f"{what} truncated by max_tokens (finish_reason='length')", finish_reason="length", partial_text=text)
+    if reason == "content_filter":
+        raise LLMSafetyBlockError(f"{what} cut by the content filter (finish_reason='content_filter')", raw_text=text, details={"finish_reason": reason})
+
+
+def content_text(content: Any) -> str:
+    """The text of a message's ``content``: a string as it is, the text parts of the list that some servers send, and "" for anything else."""
+    if isinstance(content, list):
+        return "".join(part["text"] for part in content if isinstance(part, dict) and isinstance(part.get("text"), str))
+    return content if isinstance(content, str) else ""
+
+
+def first_choice(choices: Any) -> dict[str, Any] | None:
+    """The choice with index 0 (a missing index counts as 0), or None when there is none.
+
+    With ``n`` above 1 the chunks of a stream belong to several answers, and ``index`` says to which. Reading them all mixed the answers into one text.
+    """
+    if not isinstance(choices, list):
+        return None
+    return next((choice for choice in choices if isinstance(choice, dict) and not choice.get("index")), None)
 
 
 def merge_extra_body(body: dict[str, Any], extra: Any) -> dict[str, Any]:
@@ -138,43 +262,16 @@ def merge_extra_body(body: dict[str, Any], extra: Any) -> dict[str, Any]:
 
 
 def http_retry_policy() -> dict[str, Any]:
-    """Tenacity kwargs for transient HTTP errors, honouring ``Retry-After``. Built on first call (see ``lazy_retry``)."""
+    """Tenacity kwargs for transient HTTP errors. Built on first call (see ``lazy_retry``)."""
     from tenacity import retry_if_exception
 
-    kwargs = infinite_retry_kwargs()
-    return {"retry": retry_if_exception(_is_retryable_http_error), **kwargs, "wait": wait_honoring_retry_after(kwargs["wait"])}
-
-
-def wait_honoring_retry_after(base_wait: Any) -> Any:
-    """A tenacity wait: ``base_wait``'s delay, or the server's ``Retry-After`` on a 429 when that is longer.
-
-    The errors doc asks clients to respect ``Retry-After`` on 429; the buffered paths used the exponential schedule
-    alone and could retry inside the window the server named, re-triggering the limit.
-    """
-
-    def _wait(retry_state: Any) -> float:
-        """The base backoff, raised to the server's Retry-After when it asked for longer."""
-        delay = float(base_wait(retry_state))
-        outcome = getattr(retry_state, "outcome", None)
-        exc = outcome.exception() if outcome is not None and outcome.failed else None
-        response = getattr(exc, "response", None)
-        if getattr(response, "status_code", None) == 429:
-            hint = parse_retry_after(response)
-            if hint is not None and hint > delay:
-                return hint
-        return delay
-
-    return _wait
+    return {"retry": retry_if_exception(_is_retryable_http_error), **infinite_retry_kwargs()}
 
 
 def _is_retryable_http_error(exc: BaseException) -> bool:
-    """Return True for transient HTTP errors that should be retried infinitely.
-
-    Non-retryable: 400, 401, 403, 404, 410, 422 (see ``_NON_RETRYABLE_STATUSES``).
-    Retryable: 402 (billing), 429 (rate limit), 5xx, transport errors.
-    """
+    """Whether another attempt may succeed after ``exc``: a transient status (:func:`status_is_transient`), a failed transport, an unusable envelope."""
     if isinstance(exc, httpx.HTTPStatusError):
-        return exc.response.status_code not in _NON_RETRYABLE_STATUSES
+        return status_is_transient(exc.response.status_code)
     if isinstance(exc, LLMStreamInterruptedError):
         return exc.retryable
     # An empty or non-JSON body on an otherwise-successful response is the same class of transient fault as
@@ -182,7 +279,8 @@ def _is_retryable_http_error(exc: BaseException) -> bool:
     # matches neither branch above - so it used to escape this predicate entirely and fail the call outright.
     if isinstance(exc, LLMUnparseableResponseError):
         return True
-    return isinstance(exc, httpx.TransportError)
+    # An address that is no http(s) address stays one.
+    return isinstance(exc, httpx.TransportError) and not isinstance(exc, httpx.UnsupportedProtocol)
 
 
 def parse_response_envelope(resp: Any, provider_name: str) -> dict[str, Any]:
@@ -204,7 +302,7 @@ def parse_response_envelope(resp: Any, provider_name: str) -> dict[str, Any]:
         data = resp.json()
     except (ValueError, _JSONDecodeError) as exc:
         raise LLMUnparseableResponseError(
-            f"{provider_name} returned a non-JSON body with status {resp.status_code}: {exc}",
+            f"{provider_name} returned a non-JSON body with status {resp.status_code}: {exc}; it begins with: {log_excerpt(body, 100)}",
             status_code=resp.status_code,
             body_excerpt=body[:500],
         ) from exc
@@ -215,43 +313,6 @@ def parse_response_envelope(resp: Any, provider_name: str) -> dict[str, Any]:
             body_excerpt=body[:500],
         )
     return data
-
-
-def parse_retry_after(resp: Any) -> float | None:
-    """Parse ``Retry-After`` / ``retry-after-ms`` headers from an HTTP response.
-
-    Providers (Anthropic, OpenAI, Gemini) return ``Retry-After`` on 429 —
-    honouring it is cheaper than blind exponential backoff and avoids
-    re-triggering the rate limit. Returns seconds (float) or None.
-
-    Honoured by the manual retry loop in ``generate_stream`` (it takes
-    ``max(server_hint, exponential_floor)`` between attempts) and, through
-    :func:`wait_honoring_retry_after`, by the buffered ``generate()`` wait on
-    a 429: the delay is only ever lengthened, never shortened.
-    """
-    if resp is None:
-        return None
-    headers = getattr(resp, "headers", None)
-    if not headers:
-        return None
-    # Case-insensitive lookup via dict-like; httpx does this natively.
-    for key in ("retry-after-ms", "x-retry-after-ms"):
-        val = headers.get(key)
-        if val:
-            try:
-                return float(val) / 1000.0
-            except (TypeError, ValueError):
-                pass
-    for key in ("retry-after", "x-retry-after"):
-        val = headers.get(key)
-        if val:
-            try:
-                return float(val)
-            except (TypeError, ValueError):
-                # RFC-7231 also allows HTTP-date; fall back to None and
-                # let the generic backoff kick in.
-                pass
-    return None
 
 
 def _accumulate_stream_tool_calls(acc: dict, fragments: object) -> None:

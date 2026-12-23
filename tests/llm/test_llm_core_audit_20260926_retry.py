@@ -56,30 +56,22 @@ class TestCallDeadline:
         assert _is_read_timeout(ConnectTimeout()) is False
         assert _is_read_timeout(None) is False
 
-    def test_env_parsing(self, monkeypatch, caplog):
-        from pyutilz.llm._retry import _env_number
-
-        monkeypatch.setenv("PYUTILZ_TEST_NUM", "12.5")
-        assert _env_number("PYUTILZ_TEST_NUM", 7.0) == 12.5
-        monkeypatch.setenv("PYUTILZ_TEST_NUM", "abc")
-        assert _env_number("PYUTILZ_TEST_NUM", 7.0) == 7.0
-        monkeypatch.setenv("PYUTILZ_TEST_NUM", "-1")
-        assert _env_number("PYUTILZ_TEST_NUM", 7.0) == 7.0
-        monkeypatch.delenv("PYUTILZ_TEST_NUM")
-        assert _env_number("PYUTILZ_TEST_NUM", 7.0) == 7.0
-
-    def test_tenacity_actually_stops_on_the_deadline(self, monkeypatch):
+    def test_tenacity_starts_no_attempt_after_the_deadline(self, monkeypatch):
+        """The pause counts: at 9 s of a 10 s call, an attempt that would start at 12 s is not waited for."""
         tenacity = pytest.importorskip("tenacity")
         from pyutilz.llm import _retry
 
-        monkeypatch.setattr(_retry, "MAX_CALL_SECONDS", 0.05)
-        attempts = []
+        now = [100.0]
+        monkeypatch.setattr("time.monotonic", lambda: now[0])
+        monkeypatch.setattr(_retry, "MAX_CALL_SECONDS", 10.0)
+        started = []
 
-        @tenacity.retry(wait=tenacity.wait_fixed(0.03), stop=_retry._STOP, reraise=True)
+        @tenacity.retry(wait=tenacity.wait_fixed(3.0), stop=_retry._STOP, reraise=True, sleep=lambda seconds: now.__setitem__(0, now[0] + seconds))
         def flaky() -> None:
-            attempts.append(1)
+            started.append(now[0] - 100.0)
             raise ValueError("transient")
 
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError, match="transient"):
             flaky()
-        assert 1 < len(attempts) < 10
+        assert started == [0.0, 3.0, 6.0, 9.0]
+        assert now[0] == 109.0

@@ -429,9 +429,7 @@ class TestRateLimitHeaderCapture:
 
     @pytest.mark.asyncio
     async def test_generate_stream_captures_headers_on_429_before_raising(self, monkeypatch):
-        import pyutilz.llm.openai_compat as openai_compat_mod
-
-        monkeypatch.setattr(openai_compat_mod, "MAX_RETRY_ATTEMPTS", 1)
+        monkeypatch.setattr("pyutilz.llm._retry.MAX_RETRY_ATTEMPTS", 1)
 
         p = _make_provider()
         mock_resp = _MockStreamResponse(
@@ -475,6 +473,7 @@ class TestCumulativeUsageLogging:
         # -- generate_stream() --
         p2 = _make_provider()
         lines = [
+            f"data: {jsonlib.dumps({'choices': [{'delta': {'content': 'hi'}, 'finish_reason': 'stop'}]})}",
             f"data: {jsonlib.dumps({'choices': [], 'usage': usage})}",
             "data: [DONE]",
         ]
@@ -860,13 +859,11 @@ class TestAnErrorChunkInAStreamIsNotSkipped:
 
     @pytest.mark.asyncio
     async def test_an_error_before_any_content_reopens_the_stream(self, monkeypatch):
-        import pyutilz.llm.openai_compat as openai_compat_mod
-
         async def _no_sleep(_seconds):
             return None
 
-        monkeypatch.setattr(openai_compat_mod, "MAX_RETRY_ATTEMPTS", 3)
-        monkeypatch.setattr(openai_compat_mod.asyncio, "sleep", _no_sleep)
+        monkeypatch.setattr("pyutilz.llm._retry.MAX_RETRY_ATTEMPTS", 3)
+        monkeypatch.setattr("asyncio.sleep", _no_sleep)
         error_line = f"data: {jsonlib.dumps({'id': 'gen-1', 'error': {'code': 429, 'message': 'temporarily rate-limited upstream'}})}"
         answer_lines = [f"data: {jsonlib.dumps({'choices': [{'delta': {'content': 'ok'}, 'finish_reason': 'stop'}]})}", "data: [DONE]"]
         p = _make_provider()

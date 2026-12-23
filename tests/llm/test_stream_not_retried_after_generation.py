@@ -16,7 +16,6 @@ import pytest
 
 httpx = pytest.importorskip("httpx")
 
-import pyutilz.llm.openai_compat as openai_compat_mod
 from pyutilz.llm.openai_compat import OpenAICompatibleProvider
 
 
@@ -47,9 +46,9 @@ class _Stream:
         if self.status_code >= 400:
             raise httpx.HTTPStatusError("boom", request=self.request, response=httpx.Response(self.status_code, request=self.request))
 
-    async def aiter_lines(self) -> Any:
+    async def aiter_text(self) -> Any:
         for line in self._lines:
-            yield line
+            yield line + "\n"
         if self._fail is not None:
             raise self._fail
 
@@ -73,8 +72,8 @@ def provider(monkeypatch: pytest.MonkeyPatch) -> _Provider:
     async def _no_sleep(_seconds: float) -> None:
         return None
 
-    monkeypatch.setattr(openai_compat_mod, "MAX_RETRY_ATTEMPTS", 5)
-    monkeypatch.setattr(openai_compat_mod.asyncio, "sleep", _no_sleep)
+    monkeypatch.setattr("pyutilz.llm._retry.MAX_RETRY_ATTEMPTS", 5)
+    monkeypatch.setattr("asyncio.sleep", _no_sleep)
     p = _Provider(api_key="k", model="test-model")
     p._client = AsyncMock()
     return p

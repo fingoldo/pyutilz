@@ -27,11 +27,12 @@ from __future__ import annotations
 
 import functools
 import logging
-import os
 import statistics
 import threading
 import time
 from typing import Callable, Optional, Sequence
+
+from pyutilz.core.env_number import env_number
 
 logger = logging.getLogger(__name__)
 
@@ -56,11 +57,7 @@ def _busy_threshold(threshold: Optional[float]) -> float:
     """Resolve the effective busy threshold: `threshold` if given, else the ``PYUTILZ_KERNEL_SWEEP_HW_BUSY`` env var, else the default."""
     if threshold is not None:
         return float(threshold)
-    try:
-        return float(os.environ.get("PYUTILZ_KERNEL_SWEEP_HW_BUSY", DEFAULT_HW_BUSY_THRESHOLD))
-    except ValueError as exc:
-        logger.warning("_busy_threshold: PYUTILZ_KERNEL_SWEEP_HW_BUSY is not a number, default used: %s: %s", type(exc).__name__, exc)
-        return DEFAULT_HW_BUSY_THRESHOLD
+    return env_number("PYUTILZ_KERNEL_SWEEP_HW_BUSY", DEFAULT_HW_BUSY_THRESHOLD)
 
 
 def hardware_busy(threshold: Optional[float] = None, *, check_cpu: bool = True, check_gpu: bool = True, timer: Callable[[], float] = time.perf_counter) -> bool:

@@ -156,9 +156,11 @@ before the first one. Gemini always raises it, and Claude Code asks the CLI.
 input / output / cached-input / cache-write multipliers), and `price_call()` prices one request, billing the WHOLE
 request at the tier once its own prompt crosses the threshold. The tier depends on each request's prompt, so it is
 charged per call and `get_session_cost()` reports it as `long_context_surcharge_usd` with a `long_context_calls`
-count; `estimate_cost()` applies it as well. Tiers: xAI doubles every rate at >=200K prompt tokens; Gemini 2.5 Pro and
-3.1 Pro bill input and cached input x2, output x1.5 above 200K; OpenAI gpt-6-astra / 6.1-sol / 6-sol / 6-luna,
-gpt-5.6-sol / terra / luna, gpt-5.5 and gpt-5.4 bill input, cached input and cache writes x2, output x1.5 above 272K
+count; `estimate_cost()` applies it as well. For the OpenAI-compatible providers `get_session_cost()` also counts, in
+`calls_without_usage`, the answers that came without token counts; the totals do not include them. Tiers: xAI doubles
+every rate at >=200K prompt tokens; Gemini 2.5 Pro and 3.1 Pro bill input and cached input x2, output x1.5 above 200K;
+OpenAI gpt-6-astra / 6.1-sol / 6-sol / 6-luna, gpt-5.6-sol / terra / luna, gpt-5.5 and gpt-5.4 bill input, cached
+input and cache writes x2, output x1.5 above 272K
 (whole request assumed; OpenAI's page does not say). Cache writes: Anthropic 1.25x input (5 min) / 2x (1 h); OpenAI
 1.25x on GPT-5.6 and later, read from `cache_write_tokens` in the usage block; OpenRouter prices them from its
 catalogue per served model.
@@ -220,11 +222,15 @@ failure after generation started (OpenRouter's mid-stream error event, or `finis
 **Errors, retries and cache keys (every provider)** — every provider error derives from `LLMProviderError`
 (`from pyutilz.llm import ...`): `LLMTruncationError` (output limit hit; `partial_text`), `LLMStreamInterruptedError`
 (upstream failed after generating; `partial_text`, `code`, `retryable`), `JSONParsingError` (also for JSON nested too
-deep to decode), `LLMRefusalError`, `LLMSafetyBlockError`, `LLMUnparseableResponseError`. Transient failures are
-retried with backoff up to `PYUTILZ_LLM_MAX_RETRIES` attempts (default 50, 0 = unlimited), within a total per-call
-deadline `PYUTILZ_LLM_MAX_CALL_SECONDS` (default 7200 s, 0 = none; checked between attempts only, so a long stream is
-never cut) and at most `PYUTILZ_LLM_MAX_CONSECUTIVE_TIMEOUTS` read timeouts in a row (default 3, 0 = no cap); HTTP 402
-gets `PYUTILZ_LLM_BILLING_GRACE_SECONDS` (default 300). `generate_json(..., json_schema=...)` constrains output where
+deep to decode), `LLMRefusalError`, `LLMSafetyBlockError`, `LLMUnparseableResponseError`. An error of the HTTP client
+or of a vendor's SDK that ends a call is an `LLMProviderError` too, with the status of the reply in
+`details["status_code"]`; it is still an instance of its own class, so `except httpx.HTTPStatusError` keeps working.
+Transient failures are retried with backoff, or after the server's `Retry-After` when that is longer, up to
+`PYUTILZ_LLM_MAX_RETRIES` attempts (default 50, 0 = unlimited), within a total per-call deadline
+`PYUTILZ_LLM_MAX_CALL_SECONDS` (default 7200 s, 0 = none; checked between attempts only, so a long stream is never cut)
+and at most `PYUTILZ_LLM_MAX_CONSECUTIVE_TIMEOUTS` read timeouts in a row (default 3, 0 = no cap); HTTP 402 gets
+`PYUTILZ_LLM_BILLING_GRACE_SECONDS` (default 300). A status that waiting does not change, such as 401, 404 or 413, ends
+the call at once, with the reason that the server gave. `generate_json(..., json_schema=...)` constrains output where
 the provider supports it, and `generate_batch` forwards each request's `images`, `thinking`, `json_mode` and
 `json_schema`. `provider.route_fingerprint()` is a SHA-256 over the provider, model and (on OpenRouter) every routing
 and request-shaping option, for keying response caches and benchmark results: equal configurations give equal keys,

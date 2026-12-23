@@ -50,6 +50,7 @@ except ImportError:  # optional extra 'llm': absent in a core-only install
 from pyutilz.core import jsonlib
 from pyutilz.core.atomic_write import replace_content
 from pyutilz.llm import _reasoning
+from pyutilz.llm.config import resolve_api_key
 from pyutilz.llm.exceptions import LLMProviderError
 
 logger = logging.getLogger(__name__)
@@ -243,7 +244,9 @@ def parse_result_item(item: Mapping[str, Any]) -> BatchResult:
     res.reasoning = _reasoning.from_message(msg) if isinstance(msg, dict) else None
     res.finish_reason = choice.get("finish_reason")
     if res.text is None:
-        res.error = f"empty content (finish_reason={res.finish_reason})"
+        # OpenAI models decline in a field of their own and leave the content empty.
+        refusal = msg.get("refusal")
+        res.error = f"refused: {refusal}" if refusal else f"empty content (finish_reason={res.finish_reason})"
     return res
 
 
@@ -272,14 +275,13 @@ class OpenRouterBatchClient:
         sleep: Callable[[float], None] = time.sleep,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
+        stored = None
         if api_key is None:
             from pyutilz.llm.config import get_llm_settings
 
-            s = get_llm_settings()
-            api_key = s.openrouter_api_key.get_secret_value() if s.openrouter_api_key else None
-        if not api_key:
-            raise ValueError("OpenRouter API key not provided. Set OPENROUTER_API_KEY in .env or pass api_key=")
-        self._client = httpx.Client(base_url=base_url, transport=transport, timeout=timeout, headers={"Authorization": f"Bearer {api_key}"})
+            stored = get_llm_settings().openrouter_api_key
+        key = resolve_api_key("OpenRouter", "OPENROUTER_API_KEY", api_key, stored)
+        self._client = httpx.Client(base_url=base_url, transport=transport, timeout=timeout, headers={"Authorization": f"Bearer {key}"})
         self._sleep = sleep
         self._clock = clock
 

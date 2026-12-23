@@ -109,15 +109,13 @@ class TestStreamRetryBackoff:
 
     @pytest.fixture
     def no_jitter(self, monkeypatch):
-        import pyutilz.llm.openai_compat as oc_module
-
         draws: list = []
 
         def fake_uniform(low, high):
             draws.append((low, high))
             return 0.0
 
-        monkeypatch.setattr(oc_module.random, "uniform", fake_uniform)
+        monkeypatch.setattr("random.uniform", fake_uniform)
         return draws
 
     def _wait(self, attempt, exc=None):
@@ -135,9 +133,7 @@ class TestStreamRetryBackoff:
         assert self._wait(20) == 300.0
 
     def test_the_jitter_is_drawn_from_zero_to_five_and_added(self, no_jitter, monkeypatch):
-        import pyutilz.llm.openai_compat as oc_module
-
-        monkeypatch.setattr(oc_module.random, "uniform", lambda low, high: 2.5)
+        monkeypatch.setattr("random.uniform", lambda low, high: 2.5)
         assert self._wait(4) == 18.5
         assert no_jitter == []
 
@@ -263,7 +259,7 @@ class TestStreamAttemptOpensAndChecks:
     def test_the_stream_posts_to_the_chat_completions_path(self):
         import asyncio
 
-        response = _FakeStreamResponse(lines=())
+        response = _FakeStreamResponse(lines=("data: [DONE]",))
         provider = _make_provider()
         client = _FakeStreamingHttpClient(response)
         provider._client = client
@@ -283,10 +279,10 @@ class TestStreamAttemptOpensAndChecks:
             asyncio.run(_drain_stream(provider))
         assert response.aread_calls == 1
 
-    def test_a_status_just_below_four_hundred_is_not_read_as_an_error(self, monkeypatch):
+    def test_the_last_status_of_success_is_not_read_as_an_error(self, monkeypatch):
         import asyncio
 
-        response = _FakeStreamResponse(status=399, lines=())
+        response = _FakeStreamResponse(status=299, lines=("data: [DONE]",))
         provider = _make_provider()
         provider._client = _FakeStreamingHttpClient(response)
         monkeypatch.setattr(provider, "_handle_special_status", lambda resp: None)
@@ -296,7 +292,7 @@ class TestStreamAttemptOpensAndChecks:
     def test_the_special_status_hook_is_consulted_on_every_response(self, monkeypatch):
         import asyncio
 
-        response = _FakeStreamResponse(status=200, lines=())
+        response = _FakeStreamResponse(status=200, lines=("data: [DONE]",))
         provider = _make_provider()
         provider._client = _FakeStreamingHttpClient(response)
         seen: list = []
@@ -307,7 +303,7 @@ class TestStreamAttemptOpensAndChecks:
     def test_a_started_response_sets_the_response_started_flag(self):
         import asyncio
 
-        response = _FakeStreamResponse(status=200, lines=())
+        response = _FakeStreamResponse(status=200, lines=("data: [DONE]",))
         provider = _make_provider()
         provider._client = _FakeStreamingHttpClient(response)
         state = asyncio.run(_drain_stream(provider))
@@ -434,11 +430,9 @@ class TestGenerateStreamRetryAndFinish:
     def test_the_attempt_cap_stops_retrying(self, monkeypatch):
         import asyncio
 
-        import pyutilz.llm.openai_compat as oc_module
-
         provider = _make_provider()
         waits = _no_sleep(monkeypatch, provider)
-        monkeypatch.setattr(oc_module, "MAX_RETRY_ATTEMPTS", 2)
+        monkeypatch.setattr("pyutilz.llm._retry.MAX_RETRY_ATTEMPTS", 2)
         client = _SequenceStreamClient([_StatusStreamResponse(status=503)])
         provider._client = client
         with pytest.raises(httpx.HTTPStatusError):
@@ -449,11 +443,9 @@ class TestGenerateStreamRetryAndFinish:
     def test_a_zero_cap_retries_without_limit(self, monkeypatch):
         import asyncio
 
-        import pyutilz.llm.openai_compat as oc_module
-
         provider = _make_provider()
         _no_sleep(monkeypatch, provider)
-        monkeypatch.setattr(oc_module, "MAX_RETRY_ATTEMPTS", 0)
+        monkeypatch.setattr("pyutilz.llm._retry.MAX_RETRY_ATTEMPTS", 0)
         ok = _FakeStreamResponse(status=200, lines=(_content_line("late"), "data: [DONE]"))
         provider._client = _SequenceStreamClient([_StatusStreamResponse(status=503), _StatusStreamResponse(status=503), ok])
         assert asyncio.run(_collect_stream(provider)) == ["late"]
@@ -543,7 +535,7 @@ class TestGenerateStreamRetryAndFinish:
             return original(*args, **kwargs)
 
         monkeypatch.setattr(provider, "_build_stream_body", spy)
-        ok = _FakeStreamResponse(status=200, lines=("data: [DONE]",))
+        ok = _FakeStreamResponse(status=200, lines=(_content_line("x"), "data: [DONE]"))
         provider._client = _SequenceStreamClient([ok])
         asyncio.run(_collect_stream(provider))
         _prompt, _system, temperature, max_tokens, json_mode, thinking, json_schema, images = seen[0]
@@ -596,7 +588,7 @@ class TestApplyStreamChunkAndUsage:
         import pyutilz.llm.openai_compat as oc_module
 
         noted: list = []
-        monkeypatch.setattr(oc_module, "note_stream_progress", lambda piece, content: noted.append((piece, content)))
+        monkeypatch.setattr("pyutilz.llm._openai_compat_stream.note_stream_progress", lambda piece, content: noted.append((piece, content)))
         provider = _make_provider()
         delta = {"reasoning_content": "think", "content": "answer"}
         piece = oc_module._reasoning.from_payload(delta)
@@ -927,7 +919,7 @@ class _AbortSignal(BaseException):
 
 
 class _AbortingStreamResponse(_FakeStreamResponse):
-    async def aiter_lines(self):
+    async def aiter_text(self):
         raise _AbortSignal()
         yield  # pragma: no cover - makes this an async generator
 
@@ -954,10 +946,8 @@ class TestStreamFailureRouting:
     def test_the_repair_warning_names_the_provider_then_the_model(self, monkeypatch):
         import asyncio
 
-        import pyutilz.llm.openai_compat as oc_module
-
         recorder = _WarnRecorder()
-        monkeypatch.setattr(oc_module, "logger", recorder)
+        monkeypatch.setattr("pyutilz.llm._openai_compat_stream.logger", recorder)
         provider = _make_provider()
         _no_sleep(monkeypatch, provider)
 

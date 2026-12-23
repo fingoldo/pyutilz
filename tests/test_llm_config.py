@@ -136,3 +136,50 @@ class TestEnvFileSentinel:
         config_module.get_llm_settings()
         assert config_module._cached_env_file == str(tmp_path / "from_env.env"), "omitting env_file consults PYUTILZ_LLM_ENV_FILE"
         config_module.clear_llm_settings_cache()
+
+
+class TestResolveApiKey:
+    """Where a key comes from, and what the error says when there is none."""
+
+    @staticmethod
+    def _stored(value):
+        from pydantic import SecretStr
+
+        return None if value is None else SecretStr(value)
+
+    @pytest.mark.parametrize(
+        "given, stored, key", [("own", "saved", "own"), (None, "saved", "saved"), ("", "saved", "saved"), ("  ", " saved\r\n", "saved"), (" own\n", None, "own")]
+    )
+    def test_the_callers_key_comes_first_and_white_space_is_removed(self, given, stored, key):
+        assert config_module.resolve_api_key("DeepSeek", "DEEPSEEK_API_KEY", given, self._stored(stored)) == key
+
+    def test_the_advice_of_the_error_works(self, monkeypatch, tmp_path):
+        """A .env file in the working directory is not read, so the text must not send anybody there."""
+        from pyutilz.llm.deepseek_provider import DeepSeekProvider
+
+        monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
+        monkeypatch.delenv("PYUTILZ_LLM_ENV_FILE", raising=False)
+        monkeypatch.chdir(tmp_path)
+        env_file = tmp_path / ".env"
+        env_file.write_text("DEEPSEEK_API_KEY=from-file\n", encoding="utf-8-sig")  # with the mark that Windows editors put first
+        advice = r"pass api_key=, set DEEPSEEK_API_KEY in the environment, or name a \.env file that holds it in PYUTILZ_LLM_ENV_FILE"
+        with pytest.raises(ValueError, match=advice):
+            DeepSeekProvider()
+
+        assert DeepSeekProvider(api_key="given").api_key == "given"  # pragma: allowlist secret
+        monkeypatch.setenv("PYUTILZ_LLM_ENV_FILE", str(env_file))
+        assert DeepSeekProvider().api_key == "from-file"  # pragma: allowlist secret
+        monkeypatch.setenv("DEEPSEEK_API_KEY", "from-environment")
+        config_module.clear_llm_settings_cache()
+        assert DeepSeekProvider().api_key == "from-environment"  # pragma: allowlist secret
+
+    def test_the_error_says_what_is_wrong_with_the_file(self, monkeypatch, tmp_path):
+        missing = tmp_path / "missing.env"
+        monkeypatch.setenv("PYUTILZ_LLM_ENV_FILE", str(missing))
+        with pytest.raises(ValueError) as caught:
+            config_module.resolve_api_key("xAI", "XAI_API_KEY", None, None)
+        assert f"(it names {missing}, which does not exist)" in str(caught.value)
+        missing.write_text("OTHER=1\n", encoding="utf-8")
+        with pytest.raises(ValueError) as caught:
+            config_module.resolve_api_key("xAI", "XAI_API_KEY", None, None)
+        assert f"(it names {missing}, which holds no XAI_API_KEY)" in str(caught.value)

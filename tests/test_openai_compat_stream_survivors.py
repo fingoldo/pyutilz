@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from pyutilz.llm.exceptions import LLMProviderError
 from pyutilz.llm.openai_compat import OpenAICompatibleProvider
-from tests.openai_compat_support import _MockStreamResponse, _TestProvider, _make_provider, _mock_response
+from tests.openai_compat_support import _MockStreamResponse, _TestProvider, _content_line, _make_provider, _mock_response
 httpx = pytest.importorskip("httpx")
 
 
@@ -20,7 +20,7 @@ class TestStreamDefaultsSurvivors:
     async def test_a_plain_stream_call_sends_the_documented_defaults(self):
         p = _make_provider()
         p._client = AsyncMock()
-        p._client.stream = MagicMock(return_value=_MockStreamResponse(lines=["data: [DONE]"]))
+        p._client.stream = MagicMock(return_value=_MockStreamResponse(lines=[_content_line("ok"), "data: [DONE]"]))
         async for _ in p.generate_stream("q"):
             pass
         body = p._client.stream.call_args.kwargs["json"]
@@ -37,7 +37,7 @@ class TestStreamPreparationSurvivors:
         p = _make_provider()
         p._async_prepare = AsyncMock()
         p._client = AsyncMock()
-        p._client.stream = MagicMock(return_value=_MockStreamResponse(lines=["data: [DONE]"]))
+        p._client.stream = MagicMock(return_value=_MockStreamResponse(lines=[_content_line("ok"), "data: [DONE]"]))
         async for _ in p.generate_stream("q"):
             pass
         p._async_prepare.assert_awaited_once()
@@ -47,7 +47,7 @@ class TestStreamPreparationSurvivors:
 
         p = _make_provider()
         p._client = AsyncMock()
-        p._client.stream = MagicMock(return_value=_MockStreamResponse(lines=["data: [DONE]"]))
+        p._client.stream = MagicMock(return_value=_MockStreamResponse(lines=[_content_line("ok"), "data: [DONE]"]))
 
         async def _go():
             # PerCallAttr state is context-local: the flag is set and read inside the same coroutine.
@@ -68,7 +68,8 @@ class TestStreamRetryAndBodyArgumentsSurvivors:
         spy = MagicMock(return_value={"model": "m", "messages": []})
         p._build_stream_body = spy
         p._client = AsyncMock()
-        p._client.stream = MagicMock(return_value=_MockStreamResponse(lines=["data: [DONE]"]))
+        answer = f"data: {jsonlib.dumps({'choices': [{'delta': {'content': 'ok'}, 'finish_reason': 'stop'}]})}"
+        p._client.stream = MagicMock(return_value=_MockStreamResponse(lines=[answer, "data: [DONE]"]))
         async for _ in p.generate_stream("q", "sys", 0.2, 50, True, False, {"name": "s"}, ["img"]):
             pass
         args = spy.call_args.args
@@ -76,10 +77,8 @@ class TestStreamRetryAndBodyArgumentsSurvivors:
 
     @pytest.mark.asyncio
     async def test_a_stream_that_never_opens_is_retried_exactly_the_configured_number_of_times(self, monkeypatch):
-        import pyutilz.llm.openai_compat as openai_compat_mod
-
-        monkeypatch.setattr(openai_compat_mod, "MAX_RETRY_ATTEMPTS", 3)
-        monkeypatch.setattr(openai_compat_mod.asyncio, "sleep", AsyncMock())
+        monkeypatch.setattr("pyutilz.llm._retry.MAX_RETRY_ATTEMPTS", 3)
+        monkeypatch.setattr("asyncio.sleep", AsyncMock())
         p = _make_provider()
         p._client = AsyncMock()
         p._client.stream = MagicMock(side_effect=lambda *a, **k: _MockStreamResponse(status_code=429))
@@ -90,10 +89,8 @@ class TestStreamRetryAndBodyArgumentsSurvivors:
 
     @pytest.mark.asyncio
     async def test_a_stream_that_opens_on_a_later_attempt_still_answers(self, monkeypatch):
-        import pyutilz.llm.openai_compat as openai_compat_mod
-
-        monkeypatch.setattr(openai_compat_mod, "MAX_RETRY_ATTEMPTS", 3)
-        monkeypatch.setattr(openai_compat_mod.asyncio, "sleep", AsyncMock())
+        monkeypatch.setattr("pyutilz.llm._retry.MAX_RETRY_ATTEMPTS", 3)
+        monkeypatch.setattr("asyncio.sleep", AsyncMock())
         answer = f"data: {jsonlib.dumps({'choices': [{'delta': {'content': 'ok'}, 'finish_reason': 'stop'}]})}"
         p = _make_provider()
         p._client = AsyncMock()
@@ -166,10 +163,8 @@ class TestStreamRepairConditionsSurvivors:
     async def test_a_retried_open_is_logged_with_its_attempt_number(self, monkeypatch, caplog):
         import logging
 
-        import pyutilz.llm.openai_compat as openai_compat_mod
-
-        monkeypatch.setattr(openai_compat_mod, "MAX_RETRY_ATTEMPTS", 3)
-        monkeypatch.setattr(openai_compat_mod.asyncio, "sleep", AsyncMock())
+        monkeypatch.setattr("pyutilz.llm._retry.MAX_RETRY_ATTEMPTS", 3)
+        monkeypatch.setattr("asyncio.sleep", AsyncMock())
         answer = f"data: {jsonlib.dumps({'choices': [{'delta': {'content': 'ok'}, 'finish_reason': 'stop'}]})}"
         p = _make_provider()
         p._client = AsyncMock()
@@ -186,11 +181,9 @@ class TestStreamWaitAndFinishSurvivors:
     async def test_a_retried_open_waits_the_backoff_then_reopens_and_logs_it(self, monkeypatch, caplog):
         import logging
 
-        import pyutilz.llm.openai_compat as openai_compat_mod
-
-        monkeypatch.setattr(openai_compat_mod, "MAX_RETRY_ATTEMPTS", 3)
+        monkeypatch.setattr("pyutilz.llm._retry.MAX_RETRY_ATTEMPTS", 3)
         sleep = AsyncMock()
-        monkeypatch.setattr(openai_compat_mod.asyncio, "sleep", sleep)
+        monkeypatch.setattr("asyncio.sleep", sleep)
         p = _make_provider()
         monkeypatch.setattr(p, "_stream_retry_backoff", lambda exc, attempt: 7.0)
         answer = f"data: {jsonlib.dumps({'choices': [{'delta': {'content': 'ok'}, 'finish_reason': 'stop'}]})}"
@@ -479,8 +472,9 @@ class TestStreamMetadataHookSurvivors:
         p._track_provider_specific_response = MagicMock()
         p._client = AsyncMock()
         p._client.stream = MagicMock(return_value=_MockStreamResponse(lines=["data: [DONE]"]))
-        async for _ in p.generate_stream("q"):
-            pass
+        with pytest.raises(LLMProviderError, match="returned an empty completion"):
+            async for _ in p.generate_stream("q"):
+                pass
         p._track_provider_specific_response.assert_not_called()
 
 class TestPerLoopClientCloseSurvivors:
@@ -534,10 +528,8 @@ class TestLoggedDetailLengthSurvivors:
     async def test_the_retry_log_keeps_exactly_200_characters_of_the_error(self, monkeypatch, caplog):
         import logging
 
-        import pyutilz.llm.openai_compat as openai_compat_mod
-
-        monkeypatch.setattr(openai_compat_mod, "MAX_RETRY_ATTEMPTS", 3)
-        monkeypatch.setattr(openai_compat_mod.asyncio, "sleep", AsyncMock())
+        monkeypatch.setattr("pyutilz.llm._retry.MAX_RETRY_ATTEMPTS", 3)
+        monkeypatch.setattr("asyncio.sleep", AsyncMock())
         answer = f"data: {jsonlib.dumps({'choices': [{'delta': {'content': 'ok'}, 'finish_reason': 'stop'}]})}"
         long_text = "x" * 300
         p = _make_provider()
@@ -592,11 +584,10 @@ class TestStreamRetryGuardSurvivors:
 
     @pytest.mark.asyncio
     async def test_a_truncated_stream_is_raised_and_never_reopened(self, monkeypatch):
-        import pyutilz.llm.openai_compat as openai_compat_mod
         from pyutilz.llm.exceptions import LLMTruncationError
 
-        monkeypatch.setattr(openai_compat_mod, "MAX_RETRY_ATTEMPTS", 3)
-        monkeypatch.setattr(openai_compat_mod.asyncio, "sleep", AsyncMock())
+        monkeypatch.setattr("pyutilz.llm._retry.MAX_RETRY_ATTEMPTS", 3)
+        monkeypatch.setattr("asyncio.sleep", AsyncMock())
         partial = f"data: {jsonlib.dumps({'choices': [{'delta': {'content': 'cut'}}]})}"
         cut = f"data: {jsonlib.dumps({'choices': [{'delta': {}, 'finish_reason': 'length'}]})}"
         p = _make_provider()
@@ -643,10 +634,8 @@ class TestProgressAndReasoningOrderSurvivors:
     reasoning from successive messages is kept in arrival order (openai_compat.py 568, 831)."""
 
     def test_the_progress_counter_gets_the_reasoning_piece_then_the_content(self, monkeypatch):
-        import pyutilz.llm.openai_compat as openai_compat_mod
-
         spy = MagicMock()
-        monkeypatch.setattr(openai_compat_mod, "note_stream_progress", spy)
+        monkeypatch.setattr("pyutilz.llm._openai_compat_stream.note_stream_progress", spy)
         p = _make_provider()
         p._apply_stream_chunk({"choices": [{"delta": {"reasoning": "think", "content": "hi"}}]}, {})
         spy.assert_called_once()
@@ -689,15 +678,13 @@ class TestStreamBackoffSurvivors:
 
     @staticmethod
     def _wait(monkeypatch, attempt, jitter=0.0, exc=None):
-        import pyutilz.llm.openai_compat as openai_compat_mod
-
         seen = []
 
         def _uniform(a, b):
             seen.append((a, b))
             return jitter
 
-        monkeypatch.setattr(openai_compat_mod.random, "uniform", _uniform)
+        monkeypatch.setattr("random.uniform", _uniform)
         wait = OpenAICompatibleProvider._stream_retry_backoff(exc if exc is not None else RuntimeError("x"), attempt)
         return wait, seen
 

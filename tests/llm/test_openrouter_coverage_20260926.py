@@ -86,9 +86,9 @@ class _Stream:
     def raise_for_status(self) -> None:
         return None
 
-    async def aiter_lines(self) -> Any:
+    async def aiter_text(self) -> Any:
         for line in self._lines:
-            yield line
+            yield line + "\n"
 
     async def __aenter__(self) -> "_Stream":
         return self
@@ -461,14 +461,14 @@ def _state(exc: BaseException) -> Any:
     return MagicMock(outcome=outcome)
 
 
-def test_or16_buffered_wait_takes_the_longer_retry_after_on_429_only() -> None:
+def test_or16_buffered_wait_takes_the_longer_retry_after() -> None:
     req = httpx.Request("POST", "https://x")
     wait = wait_honoring_retry_after(lambda _s: 5.0)
     r429 = httpx.HTTPStatusError("rl", request=req, response=httpx.Response(429, headers={"retry-after": "42"}, request=req))
     r503 = httpx.HTTPStatusError("x", request=req, response=httpx.Response(503, headers={"retry-after": "42"}, request=req))
     short = httpx.HTTPStatusError("rl", request=req, response=httpx.Response(429, headers={"retry-after": "1"}, request=req))
     assert wait(_state(r429)) == 42.0
-    assert wait(_state(r503)) == 5.0
+    assert wait(_state(r503)) == 42.0  # RFC 9110 defines the header for a 503 first
     assert wait(_state(short)) == 5.0
 
 

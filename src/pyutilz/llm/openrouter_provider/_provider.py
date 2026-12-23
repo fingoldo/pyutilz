@@ -44,7 +44,8 @@ except ImportError:  # optional extra 'llm': absent in a core-only install
 
 from pyutilz.llm.exceptions import LLMProviderError
 from pyutilz.llm.base import PerCallAttr
-from pyutilz.llm.openai_compat import OpenAICompatibleProvider, Pricing
+from pyutilz.llm.config import resolve_api_key
+from pyutilz.llm.openai_compat import OpenAICompatibleProvider, Pricing, first_choice
 from pyutilz.llm.openrouter_provider._accounting import OpenRouterAccountingMixin
 from pyutilz.llm.openrouter_provider._endpoints import OpenRouterEndpointsMixin
 from pyutilz.llm.openrouter_provider._route import _ROUTE_FINGERPRINT_ATTRS, OpenRouterRouteMixin
@@ -192,10 +193,7 @@ class OpenRouterProvider(OpenRouterAccountingMixin, OpenRouterEndpointsMixin, Op
     ):
         # Captured first, before any other local exists: the inputs route_fingerprint() digests (see _route.py).
         self._route_kwargs = {name: value for name, value in locals().items() if name in _ROUTE_FINGERPRINT_ATTRS}
-        settings = _pkg().get_llm_settings()
-        resolved_key = api_key or (settings.openrouter_api_key.get_secret_value() if settings.openrouter_api_key else None)  # audit-exempt: default_via_or -- empty api_key means unset; the settings secret is the intended fallback
-        if not resolved_key:
-            raise ValueError("OpenRouter API key not provided. " "Set OPENROUTER_API_KEY in .env or pass api_key=")
+        resolved_key = resolve_api_key("OpenRouter", "OPENROUTER_API_KEY", api_key, _pkg().get_llm_settings().openrouter_api_key)
         super().__init__(api_key=resolved_key, model=model, max_concurrent=max_concurrent)
 
         if app_name:
@@ -266,7 +264,7 @@ class OpenRouterProvider(OpenRouterAccountingMixin, OpenRouterEndpointsMixin, Op
         self.total_cache_discount_usd = 0.0
 
         # Bench-only opt-in: bounded retry on routing 404/405. Disabled by
-        # default because the parent's _NON_RETRYABLE_STATUSES rule (instant
+        # default because the parent's status_is_transient rule (instant
         # fail on 404) protects production from spinning 30+ min on a model
         # that's permanently gone. But OR routing 404s are also commonly
         # transient (provider redeploy, cold start, regional failover) -
@@ -295,7 +293,7 @@ class OpenRouterProvider(OpenRouterAccountingMixin, OpenRouterEndpointsMixin, Op
 
         Default ``retry_routing_404=False`` keeps production behaviour:
         instant fail on 404, no retries (the original design intent of
-        ``_NON_RETRYABLE_STATUSES`` - protects concurrency pool from
+        ``status_is_transient`` - protects concurrency pool from
         spinning on permanently-gone models).
         """
         if not self._retry_routing_404:
@@ -686,13 +684,13 @@ class OpenRouterProvider(OpenRouterAccountingMixin, OpenRouterEndpointsMixin, Op
         if isinstance(resolved, str):
             self.last_upstream_model = resolved
 
-        choices = data.get("choices") or []
-        if choices:
-            native = choices[0].get("native_finish_reason")
+        choice = first_choice(data.get("choices"))
+        if choice is not None:
+            native = choice.get("native_finish_reason")
             if isinstance(native, str):
                 self.last_native_finish_reason = native
             # OR's web-search plugin attaches citations on the message.
-            msg = choices[0].get("message") or {}
+            msg = choice.get("message") or {}
             citations = url_citations(msg.get("annotations"))
             if citations:
                 self.last_web_search_citations = citations

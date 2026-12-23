@@ -117,11 +117,11 @@ class TestStreamingUsageTracking:
                 return self
             async def __aexit__(self, *a):
                 return None
-            async def aiter_lines(self):
+            async def aiter_text(self):
                 # Final chunk carries usage.
-                yield 'data: {"choices":[{"delta":{"content":"hi"}}]}'
-                yield 'data: {"choices":[],"usage":{"prompt_tokens":12,"completion_tokens":4}}'
-                yield 'data: [DONE]'
+                yield 'data: {"choices":[{"delta":{"content":"hi"}}]}' + "\n"
+                yield 'data: {"choices":[],"usage":{"prompt_tokens":12,"completion_tokens":4}}' + "\n"
+                yield 'data: [DONE]' + "\n"
             def raise_for_status(self):
                 pass
 

@@ -3,15 +3,29 @@
 from __future__ import annotations
 
 import logging
+import re
+from collections.abc import AsyncGenerator
 from typing import Any
 
 
-from pyutilz.llm._openai_compat_http import http_retry_policy, parse_response_envelope
+from pyutilz.llm._openai_compat_http import (
+    error_message,
+    error_object,
+    error_status,
+    http_retry_policy,
+    merge_extra_body,
+    parse_response_envelope,
+    raise_for_status_with_reason,
+    refused_request_error,
+    reason_excerpt,
+    status_is_transient,
+)
+from pyutilz.llm._progress import note_stream_progress
 from pyutilz.llm._retry import lazy_retry
 from pyutilz.llm.base import longest_prefix_lookup, normalize_thinking
-from pyutilz.llm.config import get_llm_settings
+from pyutilz.llm.config import get_llm_settings, resolve_api_key
 from pyutilz.dev.logginglib import ONCE, log_throttle
-from pyutilz.llm.exceptions import LLMProviderError, LLMTruncationError
+from pyutilz.llm.exceptions import LLMProviderError, LLMSafetyBlockError, LLMStreamInterruptedError, LLMTruncationError
 from pyutilz.llm._pricing import LongContextTier
 from pyutilz.llm.openai_compat import OpenAICompatibleProvider, Pricing
 
@@ -129,6 +143,9 @@ _TOOL_PRICES_USD: dict[str, float] = {
     "x_users_fetched": 0.010,
 }
 
+#: What xAI says when a team has no credit left, with a 403 or with a 429 that looks like a rate limit. Only a payment changes that.
+_NO_CREDIT_LEFT = re.compile(r"used all available credits|monthly spending limit", re.IGNORECASE)
+
 # ``usage.cost_in_usd_ticks``: the amount xAI billed for the request, in units of 1e-10 USD (a live grok-4.3 call of
 # 91 uncached + 128 cached prompt and 213 output tokens reported 6,718,500 ticks = $0.00067185, its list price).
 _USD_PER_TICK = 1e-10
@@ -143,7 +160,7 @@ class XAIProvider(OpenAICompatibleProvider):
     2026-01-12 and now answers ``410 Gone``, which failed every call made with the option on. The model decides
     when to search, so ``"on"`` can no longer force a search. ``live_search_max_sources`` has no counterpart in
     the tools API and is ignored with a warning. Citations land in ``last_citations`` unless ``return_citations=False``,
-    which leaves it empty.
+    which leaves it empty. ``generate_stream`` searches too: it yields the finished answer in one piece.
 
     Args:
         api_key: API key; falls back to ``XAI_API_KEY`` from settings when empty.
@@ -183,10 +200,7 @@ class XAIProvider(OpenAICompatibleProvider):
         live_search_max_sources: int | None = None,
         return_citations: bool = True,
     ):
-        settings = get_llm_settings()
-        resolved_key = api_key or (settings.xai_api_key.get_secret_value() if settings.xai_api_key else None)  # audit-exempt: default_via_or -- empty api_key means unset; the settings secret is the intended fallback
-        if not resolved_key:
-            raise ValueError("xAI API key not provided. " "Set XAI_API_KEY in .env or pass api_key=")
+        resolved_key = resolve_api_key("xAI", "XAI_API_KEY", api_key, get_llm_settings().xai_api_key)
         super().__init__(api_key=resolved_key, model=model, max_concurrent=max_concurrent)
         self._live_search = live_search not in (False, None, "", "off")
         if self._live_search and live_search_max_sources is not None:
@@ -279,7 +293,15 @@ class XAIProvider(OpenAICompatibleProvider):
         cost["reported_cost_usd"] = getattr(self, "_reported_cost_usd", 0.0)
         return cost
 
-    async def generate(  # type: ignore[override]  # same parameters as the base; overridden to route live search
+    def _handle_special_status(self, resp: Any) -> None:
+        """Fail at once when the team has no credit left: the shared policy takes the 429 that xAI answers then for a rate limit and repeats it for hours."""
+        if resp.status_code not in (403, 429):
+            return
+        reason = reason_excerpt(resp)
+        if _NO_CREDIT_LEFT.search(reason):
+            raise LLMProviderError(f"xAI account has no credit left (HTTP {resp.status_code}): {reason}", details={"status_code": resp.status_code})
+
+    async def generate(
         self,
         prompt: str,
         system: str | None = None,
@@ -289,18 +311,58 @@ class XAIProvider(OpenAICompatibleProvider):
         thinking: bool | str | None = None,
         json_schema: dict[str, Any] | None = None,
         images: list[str] | None = None,
+        tools: list[dict[str, Any]] | None = None,
+        tool_choice: Any = None,
+        extra_body: dict[str, Any] | None = None,
     ) -> str:
-        """Chat completions, or with live search on, the Responses API with the ``web_search`` + ``x_search`` tools."""
+        """Chat completions, or with live search on, the Responses API with the ``web_search`` + ``x_search`` tools.
+
+        With live search ``extra_body`` is merged into the body of the Responses request. ``json_mode``, ``json_schema``, ``images``, ``tools`` and
+        ``tool_choice`` are not sent then, with a warning.
+        """
         if not self._live_search:
-            text: str = await super().generate(prompt, system, temperature, max_tokens, json_mode, thinking, json_schema, images)
+            text: str = await super().generate(
+                prompt, system, temperature, max_tokens, json_mode, thinking, json_schema, images, tools=tools, tool_choice=tool_choice, extra_body=extra_body
+            )
             return text
-        if json_mode or json_schema is not None or images:
-            logger.warning("xAI live search goes through the Responses API; json_mode / json_schema / images are not sent with it")
-        answer: str = await self._generate_with_search(prompt, system, temperature, max_tokens, thinking)
+        given = {"json_mode": json_mode, "json_schema": json_schema, "images": images, "tools": tools, "tool_choice": tool_choice}
+        unsent = [name for name, value in given.items() if value]
+        if unsent:
+            logger.warning("xAI live search goes through the Responses API; not sent with it: %s", ", ".join(unsent))
+        answer: str = await self._generate_with_search(prompt, system, temperature, max_tokens, thinking, extra_body)
         return answer
 
+    async def generate_stream(
+        self,
+        prompt: str,
+        system: str | None = None,
+        temperature: float | None = 0.7,
+        max_tokens: int = 0,
+        json_mode: bool = False,
+        thinking: bool | str | None = None,
+        json_schema: dict[str, Any] | None = None,
+        images: list[str] | None = None,
+        tools: list[dict[str, Any]] | None = None,
+        tool_choice: Any = None,
+        extra_body: dict[str, Any] | None = None,
+    ) -> AsyncGenerator[str, None]:
+        """The shared stream; with live search on, the answer of :meth:`generate` in one piece, because only the Responses API can search."""
+        if self._live_search:
+            answer = await self.generate(prompt, system, temperature, max_tokens, json_mode, thinking, json_schema, images, tools, tool_choice, extra_body)
+            note_stream_progress(None, answer)
+            yield answer
+            return
+        stream = super().generate_stream(prompt, system, temperature, max_tokens, json_mode, thinking, json_schema, images, tools, tool_choice, extra_body)
+        try:
+            async for piece in stream:
+                yield piece
+        finally:
+            await stream.aclose()
+
     @lazy_retry(http_retry_policy)
-    async def _generate_with_search(self, prompt: str, system: str | None, temperature: float | None, max_tokens: int, thinking: bool | str | None) -> str:
+    async def _generate_with_search(
+        self, prompt: str, system: str | None, temperature: float | None, max_tokens: int, thinking: bool | str | None, extra_body: dict[str, Any] | None = None
+    ) -> str:
         """One ``POST /responses`` with the search tools (https://docs.x.ai/docs/guides/tools/search-tools)."""
         self._reset_per_call_state()
         await self._async_prepare()
@@ -319,12 +381,15 @@ class XAIProvider(OpenAICompatibleProvider):
         effort = self._thinking_request_field(thinking) if thinking is not None else None
         if effort is not None:
             body["reasoning"] = {"effort": effort["reasoning_effort"]}
+        if extra_body:
+            body = merge_extra_body(body, extra_body)
         async with self.semaphore:
             resp = await self._client.post("/responses", json=body, timeout=self._timeout_for({"max_tokens": budget, "model": self.model_name}))
             self._capture_rate_limit_headers(resp.headers)
-            if 400 <= resp.status_code < 500 and resp.status_code != 429:
-                raise LLMProviderError(f"xAI API error {resp.status_code}: {resp.text[:500]}")
-            resp.raise_for_status()
+            self._handle_special_status(resp)
+            if resp.status_code >= 300 and not status_is_transient(resp.status_code):
+                raise refused_request_error(resp, self._provider_name)
+            raise_for_status_with_reason(resp, self._provider_name)
             data = parse_response_envelope(resp, self._provider_name)
         return self._unwrap_responses_output(data)
 
@@ -335,33 +400,11 @@ class XAIProvider(OpenAICompatibleProvider):
         return citations if isinstance(citations, list) else annotations
 
     def _unwrap_responses_output(self, data: dict[str, Any]) -> str:
-        """Answer text, usage and citations out of a Responses API body."""
+        """Answer text, usage and citations out of a Responses API body; anything but a whole answer is raised."""
         self._track_provider_specific_response(data)
-        usage = data.get("usage") or {}
-        if usage:
-            # The Responses usage names mapped onto the chat-completions ones `_record_usage` reads. Unlike chat
-            # completions, Responses ``output_tokens`` INCLUDES the reasoning tokens (live 2026-10-03: input 38,134 +
-            # output 1,051 = total 39,185, of which 814 reasoning), so the reasoning count is taken out of the
-            # completion count here; passing both through billed those 814 tokens twice.
-            output = int(usage.get("output_tokens") or 0)
-            reasoning = min(output, int((usage.get("output_tokens_details") or {}).get("reasoning_tokens") or 0))
-            mapped: dict[str, Any] = {
-                "prompt_tokens": usage.get("input_tokens") or 0,
-                "completion_tokens": output - reasoning,
-                "prompt_tokens_details": {"cached_tokens": (usage.get("input_tokens_details") or {}).get("cached_tokens") or 0},
-                "completion_tokens_details": {"reasoning_tokens": reasoning},
-            }
-            if "cost_in_usd_ticks" in usage:
-                mapped["cost_in_usd_ticks"] = usage["cost_in_usd_ticks"]
-            self._record_usage(mapped)
-            # Server-side tool calls are billed on top of tokens: that same call cost $0.0250 more than its tokens,
-            # which is its 5 web_search calls at $5 / 1k.
-            tools = usage.get("server_side_tool_usage_details")
-            if isinstance(tools, dict):
-                self._tool_cost_usd = getattr(self, "_tool_cost_usd", 0.0) + sum(
-                    float(tools.get(field) or 0) * price for field, price in _TOOL_PRICES_USD.items()
-                )
+        self._record_responses_usage(data)
         texts: list[str] = []
+        refusals: list[str] = []
         annotations: list[Any] = []
         for item in data.get("output") or []:
             if not isinstance(item, dict) or item.get("type") != "message":
@@ -370,15 +413,67 @@ class XAIProvider(OpenAICompatibleProvider):
                 if isinstance(part, dict) and part.get("type") == "output_text" and isinstance(part.get("text"), str):
                     texts.append(part["text"])
                     annotations.extend(part.get("annotations") or [])
+                elif isinstance(part, dict) and part.get("type") == "refusal":
+                    refusals.append(str(part.get("refusal")))
         self.last_citations = self._citations_for(data.get("citations"), annotations)
         self._last_finish_reason = data.get("status")
         text = "".join(texts)
-        if data.get("status") == "incomplete":
-            reason = (data.get("incomplete_details") or {}).get("reason")
-            raise LLMTruncationError(f"xAI response incomplete ({reason})", finish_reason=str(reason), partial_text=text)
+        self._raise_for_refusal("".join(refusals), text)
+        self._raise_for_unfinished_response(data, text)
         if not text:
             raise LLMProviderError(f"xAI/{self.model_name} returned no output text (status={data.get('status')!r})")
         return text
+
+    def _record_responses_usage(self, data: dict[str, Any]) -> None:
+        """Add the token counts and the searches of a Responses API body to the totals."""
+        usage = data.get("usage")
+        if not usage or not isinstance(usage, dict):
+            if data.get("output"):
+                self._note_call_without_usage()
+            return
+        # The Responses usage names mapped onto the chat-completions ones `_record_usage` reads. Unlike chat
+        # completions, Responses ``output_tokens`` INCLUDES the reasoning tokens (live 2026-10-03: input 38,134 +
+        # output 1,051 = total 39,185, of which 814 reasoning), so the reasoning count is taken out of the
+        # completion count here; passing both through billed those 814 tokens twice.
+        output = int(usage.get("output_tokens") or 0)
+        reasoning = min(output, int((usage.get("output_tokens_details") or {}).get("reasoning_tokens") or 0))
+        mapped: dict[str, Any] = {
+            "prompt_tokens": usage.get("input_tokens") or 0,
+            "completion_tokens": output - reasoning,
+            "prompt_tokens_details": {"cached_tokens": (usage.get("input_tokens_details") or {}).get("cached_tokens") or 0},
+            "completion_tokens_details": {"reasoning_tokens": reasoning},
+        }
+        if "cost_in_usd_ticks" in usage:
+            mapped["cost_in_usd_ticks"] = usage["cost_in_usd_ticks"]
+        self._record_usage(mapped)
+        # Server-side tool calls are billed on top of tokens: that same call cost $0.0250 more than its tokens,
+        # which is its 5 web_search calls at $5 / 1k.
+        tools = usage.get("server_side_tool_usage_details")
+        if isinstance(tools, dict):
+            self._tool_cost_usd = getattr(self, "_tool_cost_usd", 0.0) + sum(float(tools.get(field) or 0) * price for field, price in _TOOL_PRICES_USD.items())
+
+    def _raise_for_unfinished_response(self, data: dict[str, Any], text: str) -> None:
+        """Raise when the ``status`` of a Responses API body, or an error in it, says that ``text`` is not the whole answer.
+
+        The same outcomes as on the chat path: a truncation at the token limit, a block by the content filter, and for a failed or cancelled response, whose
+        text is a fragment, ``LLMStreamInterruptedError`` with the reason that xAI gives.
+        """
+        status = data.get("status")
+        if status == "incomplete":
+            reason = (data.get("incomplete_details") or {}).get("reason")
+            if reason == "content_filter":
+                raise LLMSafetyBlockError("xAI response cut by the content filter", raw_text=text, details={"finish_reason": reason})
+            raise LLMTruncationError(f"xAI response incomplete ({reason})", finish_reason=str(reason), partial_text=text)
+        error = error_object(data)
+        if status in (None, "completed") and (text or error is None):
+            return
+        code = 0 if error is None else error_status(error)
+        raise LLMStreamInterruptedError(
+            f"xAI response ended with status={status!r}: {'no reason given' if error is None else error_message(error)}",
+            code=None if error is None else error.get("code"),
+            partial_text=text,
+            retryable=code == 0 or status_is_transient(code),
+        )
 
     async def get_account_credits(self) -> dict:
         """Not supported for xAI: always raises NotImplementedError since credit balance is only available via the console.x.ai dashboard, not a public API."""

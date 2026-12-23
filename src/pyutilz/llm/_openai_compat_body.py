@@ -64,7 +64,8 @@ class RequestBodyMixin:
         A caller passing ``json_schema`` to a model without strict-schema support degrades to plain JSON
         mode rather than failing the call — a mixed-model sweep stays runnable — but the degradation is
         logged and exposed via ``last_json_schema_applied`` so the caller can tell a guaranteed-shape
-        response from a merely-hopeful one instead of assuming the guarantee held.
+        response from a merely-hopeful one instead of assuming the guarantee held. A model that has no JSON
+        mode either gets no ``response_format``, unless ``json_mode`` asks for one, and the warning says so.
         """
         self._last_json_schema_applied = False
         if json_schema is not None:
@@ -74,10 +75,13 @@ class RequestBodyMixin:
                 schema = {**json_schema, "strict": json_schema.get("strict", True)}
                 self._last_json_schema_applied = schema["strict"] is True
                 return {"type": "json_schema", "json_schema": schema}
+            if not json_mode:
+                json_mode = self.supports_json_mode()
             logger.warning(
-                "%s/%s does not support strict json_schema; falling back to json_object (enums NOT enforced)",
+                "%s/%s does not support strict json_schema; %s",
                 self._provider_name,
                 self.model_name,
+                "falling back to json_object (enums NOT enforced)" if json_mode else "it has no JSON mode either, so the answer may be plain text",
             )
         if json_mode:
             return {"type": "json_object"}
@@ -210,7 +214,8 @@ class RequestBodyMixin:
         is raised as `httpx.HTTPStatusError` with that status, so the shared policy retries 429/5xx and refuses 400/404 at
         once; anything else is an `LLMProviderError` naming the message. A chunk carrying choices AND an error is the
         documented mid-stream failure and raises `LLMStreamInterruptedError` with the text so far (``partial``); it used
-        to be skipped, so a failed stream returned its fragment as a success. See `raise_for_error_in_body`.
+        to be skipped, so a failed stream returned its fragment as a success. So was an ``error`` that is a plain text, the
+        form of many gateways. See `raise_for_error_in_body`.
         """
-        if isinstance(payload.get("error"), dict):
+        if payload.get("error"):
             raise_for_error_in_body(payload, request, self._provider_name, "".join(partial) if partial else "")

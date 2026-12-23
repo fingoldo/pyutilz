@@ -11,7 +11,7 @@ import logging
 from collections.abc import Mapping
 from typing import Any, Optional, Tuple
 
-from pyutilz.llm._openai_compat_http import merge_extra_body
+from pyutilz.llm._openai_compat_http import first_choice, merge_extra_body
 
 logger = logging.getLogger("pyutilz.llm.openrouter_provider")
 
@@ -271,9 +271,8 @@ class OpenRouterRequestMixin:
     def _apply_stream_chunk(self, chunk: dict[str, Any], tool_call_fragments: dict) -> Optional[str]:
         """The base fold, plus web-search citations, which arrive on ``delta.annotations`` when streaming."""
         content = super()._apply_stream_chunk(chunk, tool_call_fragments)  # type: ignore[misc]
-        choices = chunk.get("choices") or []
-        if choices and isinstance(choices[0], dict):
-            found = url_citations((choices[0].get("delta") or {}).get("annotations"))
-            if found:
-                self.last_web_search_citations = [*(self.last_web_search_citations or []), *found]
+        choice = first_choice(chunk.get("choices"))
+        found = url_citations((choice.get("delta") or {}).get("annotations")) if choice is not None else []
+        if found:
+            self.last_web_search_citations = [*(self.last_web_search_citations or []), *found]
         return content  # type: ignore[no-any-return]

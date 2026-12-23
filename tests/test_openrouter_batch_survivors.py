@@ -281,6 +281,11 @@ class TestParseResultItem:
         res = parse_result_item(_item(response={"status_code": 200, "body": {"choices": [{"message": {}, "finish_reason": "stop"}]}}))
         assert res.error == "empty content (finish_reason=stop)"
 
+    def test_a_refusal_keeps_the_words_of_the_model(self):
+        message = {"content": None, "refusal": "I cannot help with that."}
+        res = parse_result_item(_item(response={"status_code": 200, "body": {"choices": [{"message": message, "finish_reason": "stop"}]}}))
+        assert res.error == "refused: I cannot help with that."
+
     def test_a_length_finish_is_a_truncated_partial_answer(self):
         res = parse_result_item(_item(response={"status_code": 200, "body": {"choices": [{"message": {"content": "part"}, "finish_reason": "length"}]}}))
         assert res.truncated is True

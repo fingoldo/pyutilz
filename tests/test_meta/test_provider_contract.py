@@ -136,3 +136,47 @@ def test_every_provider_method_signature_is_compatible():
                 failures.append(f"{name}.{method_name}: missing required base param(s) " f"{sorted(missing)}")
     if failures:
         pytest.fail(f"{len(failures)} provider method(s) drop required base " f"parameter(s):\n  " + "\n  ".join(failures))
+
+
+def _parameters(method: object) -> tuple[set[str], bool]:
+    """The names of the parameters of ``method`` without a leading underscore, which marks an unused one, and whether it takes any other name too."""
+    function = method.__func__ if isinstance(method, (staticmethod, classmethod)) else method
+    parameters = inspect.signature(function).parameters.values()  # type: ignore[arg-type]
+    return {p.name.lstrip("_") for p in parameters}, any(p.kind is inspect.Parameter.VAR_KEYWORD for p in parameters)
+
+
+def _dropped_parameters(cls: type) -> list[str]:
+    """What the methods written in ``cls`` no longer accept, compared with the nearest class further up that has the same method."""
+    dropped = []
+    for name, method in vars(cls).items():
+        if name.startswith("__") or not (callable(method) or isinstance(method, (staticmethod, classmethod))):
+            continue
+        parent = next((base for base in cls.__mro__[1:] if name in vars(base)), None)
+        if parent is None or not (callable(vars(parent)[name]) or isinstance(vars(parent)[name], (staticmethod, classmethod))):
+            continue
+        own, takes_any = _parameters(method)
+        missing = _parameters(vars(parent)[name])[0] - own - {"args", "kwargs"}
+        if missing and not takes_any:
+            dropped.append(f"{cls.__name__}.{name} lacks {sorted(missing)} of {parent.__name__}.{name}")
+    return dropped
+
+
+def test_no_override_drops_a_parameter_of_the_method_that_it_replaces():
+    """An optional parameter counts too: code that passes ``tools=`` to every provider of a family gets a TypeError from the one that lacks it."""
+    ours = {cls for _name, provider in _provider_classes() for cls in provider.__mro__ if cls.__module__.startswith("pyutilz.")}
+    assert LLMProvider in ours
+    assert [line for cls in sorted(ours, key=lambda c: c.__name__) for line in _dropped_parameters(cls)] == []
+
+
+def test_the_comparison_sees_a_dropped_optional_parameter():
+    class Parent:
+        def call(self, prompt: str, tools: object = None, retries: int = 0) -> None: ...
+
+    class Child(Parent):
+        def call(self, prompt: str, _retries: int = 0) -> None: ...
+
+    class Forwards(Parent):
+        def call(self, prompt: str, **options: object) -> None: ...
+
+    assert _dropped_parameters(Child) == ["Child.call lacks ['tools'] of Parent.call"]
+    assert _dropped_parameters(Forwards) == []

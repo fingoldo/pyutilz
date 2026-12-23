@@ -75,7 +75,7 @@ _EXTRA_NAME_RES = tuple(
 )
 
 # The project's own functions that read an environment variable, and the variables of others that the package looks at.
-_ENV_READERS = ("env_flag", "_env_number")
+_ENV_READERS = ("env_flag", "env_number", "env_int")
 _VARIABLES_OF_OTHERS = frozenset({"PATH", "APPDATA", "USERNAME", "CUDA_VISIBLE_DEVICES", "CUDA_HOME", "CUDA_PATH", "POLARS_MAX_THREADS"})
 
 

@@ -31,7 +31,6 @@ from __future__ import annotations
 # ``get_llm_settings``).
 import asyncio  # re-exported facade name (`pyutilz.llm.openrouter_provider.asyncio`), part of the historic flat-module public surface
 import logging
-import os
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -43,6 +42,7 @@ try:
 except ImportError:  # optional extra 'llm': absent in a core-only install
     httpx = None
 
+from pyutilz.core.env_number import env_number
 from pyutilz.llm.config import get_llm_settings
 from pyutilz.llm.exceptions import LLMProviderError
 from pyutilz.llm.openai_compat import OpenAICompatibleProvider
@@ -61,7 +61,7 @@ _MODELS_URL = "https://openrouter.ai/api/v1/models"
 # without going through ``_fetch_models_catalogue()`` is treated as fresh; only a REAL fetch
 # stamps a finite monotonic time, after which the TTL below actually applies.
 _MODELS_CATALOGUE_FETCHED_AT: float = float("inf")
-_MODELS_CATALOGUE_TTL_SECONDS = float(os.environ.get("PYUTILZ_OR_CATALOGUE_TTL_SECONDS", "300"))
+_MODELS_CATALOGUE_TTL_SECONDS = env_number("PYUTILZ_OR_CATALOGUE_TTL_SECONDS", 300.0)
 
 # Health side.
 _HEALTH_CACHE_MAX_SIZE = 1024

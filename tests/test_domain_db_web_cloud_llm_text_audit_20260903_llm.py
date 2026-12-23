@@ -78,31 +78,18 @@ class _StubStream:
 
     def raise_for_status(self) -> None:
         if self.status_code >= 400:
-            response = httpx.Response(self.status_code, headers=self.headers, request=self.request)
-            response.read = lambda: self._body  # type: ignore[method-assign]
-            raise httpx.HTTPStatusError(f"status {self.status_code}", request=self.request, response=_ReadableResponse(self.status_code, self._body, self.request))
+            response = httpx.Response(self.status_code, headers=self.headers, content=self._body, request=self.request)
+            raise httpx.HTTPStatusError(f"status {self.status_code}", request=self.request, response=response)
 
-    async def aiter_lines(self):
+    async def aiter_text(self):
         for line in self._lines:
-            yield line
+            yield line + "\n"
 
     async def __aenter__(self):
         return self
 
     async def __aexit__(self, *exc_info):
         return False
-
-
-class _ReadableResponse:
-    """Minimal error-response stub whose body can be awaited via ``aread()``, as httpx's can."""
-
-    def __init__(self, status_code: int, body: bytes, request: httpx.Request):
-        self.status_code = status_code
-        self._body = body
-        self.request = request
-
-    async def aread(self) -> bytes:
-        return self._body
 
 
 def _sse(payload: dict) -> str:
@@ -482,8 +469,8 @@ class TestF36StreamingFirstChunkMetadata:
         44,598 characters and both rows carried no generation id."""
 
         class _DiesMidStream(_StubStream):
-            async def aiter_lines(self):
-                yield _sse({"id": "gen-cut", "provider": "Phala", "choices": [{"delta": {"content": "partial"}}]})
+            async def aiter_text(self):
+                yield _sse({"id": "gen-cut", "provider": "Phala", "choices": [{"delta": {"content": "partial"}}]}) + "\n"
                 raise httpx.ReadTimeout("stalled", request=self.request)
 
         provider = _make_stub()
@@ -572,9 +559,7 @@ class TestF14StreamingBodyRepair:
 
     @pytest.mark.asyncio
     async def test_unrepairable_rejection_still_raises(self, monkeypatch):
-        import pyutilz.llm.openai_compat as openai_compat_mod
-
-        monkeypatch.setattr(openai_compat_mod, "MAX_RETRY_ATTEMPTS", 1)
+        monkeypatch.setattr("pyutilz.llm._retry.MAX_RETRY_ATTEMPTS", 1)
         provider = _make_stub()
         provider._client = AsyncMock()
         provider._client.stream = MagicMock(return_value=_StubStream(status_code=404, body=b'{"error": "no endpoints"}'))

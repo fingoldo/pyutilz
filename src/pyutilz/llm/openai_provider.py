@@ -13,7 +13,8 @@ except ImportError:  # optional extra 'llm': absent in a core-only install
     httpx = None
 
 from pyutilz.llm.base import longest_prefix_lookup, normalize_thinking
-from pyutilz.llm.config import get_llm_settings
+from pyutilz.llm._openai_compat_http import error_message, error_object
+from pyutilz.llm.config import get_llm_settings, resolve_api_key
 from pyutilz.dev.logginglib import ONCE, log_throttle
 from pyutilz.llm.exceptions import LLMProviderError
 from pyutilz.llm._pricing import LongContextTier
@@ -253,8 +254,7 @@ def _error_object(resp: httpx.Response) -> dict[str, Any]:
     except (ValueError, httpx.ResponseNotRead) as exc:
         logger.debug("_error_object: error response body is not JSON: %s: %s", type(exc).__name__, exc)
         return {}
-    error = body.get("error") if isinstance(body, dict) else None
-    return error if isinstance(error, dict) else {}
+    return (error_object(body) if isinstance(body, dict) else None) or {}
 
 
 def is_reasoning_model(model: str) -> bool:
@@ -284,10 +284,7 @@ class OpenAIProvider(OpenAICompatibleProvider):
         model: str = "gpt-5-mini",
         max_concurrent: int = 10,
     ):
-        settings = get_llm_settings()
-        resolved_key = api_key or (settings.openai_api_key.get_secret_value() if settings.openai_api_key else None)  # audit-exempt: default_via_or -- empty api_key means unset; the settings secret is the intended fallback
-        if not resolved_key:
-            raise ValueError("OpenAI API key not provided. " "Set OPENAI_API_KEY in .env or pass api_key=")
+        resolved_key = resolve_api_key("OpenAI", "OPENAI_API_KEY", api_key, get_llm_settings().openai_api_key)
         super().__init__(api_key=resolved_key, model=model, max_concurrent=max_concurrent)
 
     def _get_timeout(self, model: str) -> float:
@@ -312,7 +309,7 @@ class OpenAIProvider(OpenAICompatibleProvider):
         if error.get("type") == "insufficient_quota" or error.get("code") in _QUOTA_EXHAUSTED_CODES:
             reason = error["code"] if error.get("code") else error.get("type")
             raise LLMProviderError(
-                f"OpenAI account has no credit left (HTTP 429 {reason}): {error.get('message', '')}",
+                f"OpenAI account has no credit left (HTTP 429 {reason}): {error_message(error)}",
                 details={"status_code": 429, "type": error.get("type"), "code": error.get("code")},
             )
         logger.warning("OpenAI rate limit hit (HTTP 429). Retrying via tenacity loop.")

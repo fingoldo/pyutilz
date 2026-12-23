@@ -7,9 +7,7 @@ Subclasses override a small set of hooks for provider-specific behaviour.
 
 from __future__ import annotations
 
-import asyncio
 import logging
-import random
 from abc import abstractmethod
 from typing import Any
 
@@ -19,37 +17,44 @@ try:
 except ImportError:  # optional extra 'llm': absent in a core-only install
     httpx = None
 
+from pyutilz.dev.logginglib import ONCE, log_throttle
 from pyutilz.llm._openai_compat_body import RequestBodyMixin
-from pyutilz.llm.exceptions import LLMProviderError, LLMTruncationError
-from pyutilz.llm._retry import MAX_RETRY_ATTEMPTS, lazy_retry
+from pyutilz.llm._openai_compat_stream import StreamingMixin
+from pyutilz.llm.exceptions import LLMProviderError, LLMRefusalError, LLMTruncationError
+from pyutilz.llm._retry import lazy_retry
 from pyutilz.llm._thinking import ThinkingControlMixin
 from pyutilz.llm._timeouts import DerivedTimeoutMixin
-from pyutilz.llm._stream_attempts import StreamAttemptsMixin
 from pyutilz.llm import _reasoning
-from pyutilz.llm._progress import note_stream_progress
 from pyutilz.llm.base import LLMProvider, PerCallAttr
 from pyutilz.llm._openai_compat_http import (  # noqa: F401 -- re-exported: this module stays the public facade for these helpers
-    _NON_RETRYABLE_STATUSES,
     _JSONDecodeError,
     LLMStreamInterruptedError,
     _accumulate_stream_tool_calls,
     _is_retryable_http_error,
     _json_loads,
+    content_text,
+    first_choice,
     http_retry_policy,
     merge_extra_body,
     parse_response_envelope,
     parse_retry_after,
     raise_for_error_in_body,
+    raise_for_finish_reason,
+    raise_for_status_with_reason,
+    reason_in_body,
+    refused_request_error,
+    status_is_transient,
     wait_honoring_retry_after,
 )
 
 # Also the public home the providers import `Pricing` from; it lives in `_pricing.py` for the line budget.
 from pyutilz.llm._pricing import LongContextTier, Pricing, long_context_surcharge, price_call
+from pyutilz.text.secrets_scrub import log_excerpt
 
 logger = logging.getLogger(__name__)
 
 
-class OpenAICompatibleProvider(RequestBodyMixin, _reasoning.ReasoningCaptureMixin, StreamAttemptsMixin, DerivedTimeoutMixin, ThinkingControlMixin, LLMProvider):
+class OpenAICompatibleProvider(RequestBodyMixin, _reasoning.ReasoningCaptureMixin, StreamingMixin, DerivedTimeoutMixin, ThinkingControlMixin, LLMProvider):
     """Base for providers exposing an OpenAI-compatible chat/completions API.
 
     Subclasses MUST define:
@@ -108,7 +113,10 @@ class OpenAICompatibleProvider(RequestBodyMixin, _reasoning.ReasoningCaptureMixi
         model: str,
         max_concurrent: int = 10,
     ):
-        self.api_key = api_key
+        if httpx is None:
+            raise ImportError(f'{self._provider_name} needs httpx: pip install "pyutilz[llm]"', name="httpx")
+        # A key read from a file or a console often ends in a line break. No HTTP header can hold one: every request would fail, and be repeated.
+        self.api_key = api_key.strip()
         self.model_name = model
         self._max_concurrent = max_concurrent
 
@@ -130,6 +138,8 @@ class OpenAICompatibleProvider(RequestBodyMixin, _reasoning.ReasoningCaptureMixi
         # Prompt-cache WRITE tokens (part of prompt_tokens), from the usage block when the provider reports them.
         self.total_cache_write_tokens = 0
         self._call_count = 0
+        # Calls of that number whose reply named no token counts, see `_note_call_without_usage`.
+        self._calls_without_usage = 0
         # What the long-context tier added, summed per call (a session total cannot tell which calls crossed it).
         self._long_context_surcharge_usd = 0.0
         self._long_context_calls = 0
@@ -334,240 +344,6 @@ class OpenAICompatibleProvider(RequestBodyMixin, _reasoning.ReasoningCaptureMixi
             except Exception as exc:
                 logger.debug("Closing a per-loop HTTP client failed: %s", exc)
 
-    async def _stream_attempt(self, body: dict[str, Any], attempt_state: dict[str, Any], box: dict[str, Any]):
-        """Open one streaming request and yield its content deltas; usage and streamed text are left in ``box``."""
-        async with self.semaphore:
-            # The derived timeout, as on the buffered path: without it the stream inherits the
-            # client's 240 s and dies mid-thought (glm-5.3-flash thinks 393 s before its first
-            # content byte, 2026-09-13). See `_timeout_for` -- written for this same model.
-            async with self._client.stream(
-                "POST", "/chat/completions", json=body, timeout=self._timeout_for(body),
-            ) as resp:
-                self._capture_rate_limit_headers(resp.headers)
-                aread = getattr(resp, "aread", None)
-                if resp.status_code >= 400 and aread is not None:
-                    # An error body is small; reading it lets `_handle_special_status` classify the error by
-                    # its body (OpenAI's exhausted-credit 429) exactly as on the buffered path.
-                    await aread()
-                self._handle_special_status(resp)
-                resp.raise_for_status()
-                attempt_state["response_started"] = True
-                first_chunk: dict[str, Any] | None = None
-                last_chunk: dict[str, Any] | None = None
-                # Truncation / tool-call / citation state, previously never written on the
-                # streaming path at all: _reset_per_call_state() zeroed them at the top and
-                # nothing here filled them in, so a stream cut off by max_tokens returned
-                # normally with _last_finish_reason None and the documented "double
-                # max_tokens and re-issue" contract never engaged, while a tool-call-only
-                # reply reported last_tool_calls == [] as fact (2026-09-03 audit F11).
-                streamed_text: list[str] = box["streamed_text"]
-                tool_call_fragments: dict[int, dict[str, Any]] = {}
-                async for line in resp.aiter_lines():
-                    if not line or not line.startswith("data:"):
-                        continue
-                    data_part = line[5:].strip()
-                    if data_part == "[DONE]":
-                        break
-                    try:
-                        chunk = _json_loads(data_part)
-                    except _JSONDecodeError:
-                        continue
-                    if first_chunk is None:
-                        first_chunk = chunk
-                        # Now, not only after the loop: a stream dying mid-answer never gets there, and without its id its cost reads 0.
-                        self._track_provider_specific_response(chunk)
-                    # `_apply_stream_chunk` returns None for a chunk without choices, so an error chunk used to be
-                    # skipped: the stream ended empty or cut short with no exception.
-                    self._raise_for_error_in_body(chunk, resp.request, streamed_text)
-                    last_chunk = chunk
-                    self._note_stream_chunk(attempt_state, chunk, first=chunk is first_chunk)
-                    # Usage block tends to arrive on a chunk with empty
-                    # choices AFTER the last content delta; track it
-                    # whenever it's seen.
-                    usage = chunk.get("usage")
-                    if usage:
-                        box["latest_usage"] = usage
-                    content = self._apply_stream_chunk(chunk, tool_call_fragments)
-                    if content:
-                        streamed_text.append(content)
-                        yield content
-                # Response-level metadata (id, model, provider) usually rides on the FIRST
-                # chunk; some upstreams send it on the last. BOTH are consulted now --
-                # passing only the last chunk (typically the usage-only trailer, whose
-                # choices are empty) left last_generation_id None after every streamed
-                # call, so the fetch_generation_stats() reconciliation OpenRouter's own
-                # docstring recommends for streams raised ValueError (audit F36).
-                self._finish_stream_metadata(first_chunk, last_chunk, tool_call_fragments)
-
-    def _finish_stream_metadata(self, first_chunk: dict[str, Any] | None, last_chunk: dict[str, Any] | None, tool_call_fragments: dict[int, dict[str, Any]]) -> None:
-        """Record response metadata from the first and last chunks, and the assembled tool calls, once a stream ends."""
-        for meta_chunk in (first_chunk, last_chunk):
-            if meta_chunk is not None:
-                self._track_provider_specific_response(meta_chunk)
-        if tool_call_fragments:
-            self.last_tool_calls = [tool_call_fragments[i] for i in sorted(tool_call_fragments)]
-
-    @staticmethod
-    def _stream_retry_backoff(exc: BaseException, attempt: int) -> float:
-        """Seconds to wait before re-opening a failed stream: exponential backoff with jitter, floored by any Retry-After."""
-        # Mirror _retry.RETRY_WAIT: exponential 5->10->20->...->300s
-        # (multiplier=2, min=5, max=300) plus random jitter [0,5).
-        backoff = min(300.0, max(5.0, 2.0 * (2 ** (attempt - 1)))) + random.uniform(0, 5)  # nosec B311 - retry-jitter timing only, not security/cryptographic use
-        # Honour a server-supplied Retry-After when present on a 429,
-        # taking the larger of (server hint, exponential floor) so we
-        # never retry sooner than the server asked and re-trigger the
-        # rate limit. This is the one live caller of parse_retry_after.
-        resp_obj = getattr(exc, "response", None)
-        server_hint = parse_retry_after(resp_obj)
-        return float(max(backoff, server_hint) if server_hint is not None else backoff)
-
-    async def generate_stream(
-        self,
-        prompt: str,
-        system: str | None = None,
-        temperature: float | None = 0.7,
-        max_tokens: int = 0,
-        json_mode: bool = False,
-        thinking: bool | str | None = None,
-        json_schema: dict[str, Any] | None = None,
-        images: list[str] | None = None,
-        tools: list[dict[str, Any]] | None = None,
-        tool_choice: Any = None,
-        extra_body: dict[str, Any] | None = None,
-    ):
-        """Stream the model's response token-by-token via SSE.
-
-        ``tools`` / ``tool_choice`` / ``extra_body``: as on :meth:`generate`.
-
-        Yields each content delta as a string; the caller concatenates.
-        Token-usage accounting is updated only after the stream completes
-        (the final ``[DONE]`` chunk carries it for OpenAI-compat APIs).
-
-        Retry semantics: a tenacity ``@retry`` decorator is a NO-OP on an
-        async-generator function (tenacity dispatches on
-        ``iscoroutinefunction``, which is False for async generators), so
-        retry is implemented manually below. We retry the stream-open phase
-        on transient HTTP errors (``_is_retryable_http_error``) using the
-        shared exponential+jitter wait. Once the FIRST chunk carrying a choice
-        (a reasoning delta included: generating is billed) has arrived we stop
-        retrying and let mid-stream failures propagate
-        — restarting a partially consumed stream would duplicate already-
-        emitted tokens.
-        """
-        self._reset_per_call_state()
-
-        # Awaited unconditionally: BOTH the auto-budget (``max_output_tokens``) and the context clamp
-        # (``context_window``) are sync properties that may hit the network on a catalogue miss.
-        await self._async_prepare()
-        body = self._build_stream_body(
-            prompt, system, temperature, max_tokens, json_mode, thinking, json_schema, images, tools=tools, tool_choice=tool_choice, extra_body=extra_body
-        )
-
-        attempt = 0
-        # One repair re-issue, mirroring _post_and_unwrap's: an endpoint that refuses
-        # ``reasoning: {enabled: false}`` used to fail 100% of STREAMING calls made with
-        # thinking=False (a 400/404 is non-retryable) while the identical non-streaming call
-        # succeeded after one repaired re-issue (2026-09-03 audit F14).
-        body_repaired = False
-        # Usage is RECORDED ONCE, after the stream closes, from the last usage block seen.
-        # Recording per chunk double-counted spend and call count on upstreams that emit
-        # cumulative usage on more than the final chunk, and again whenever a stream that had
-        # already carried a usage block was retried by the loop below.
-        usage_recorded = False
-        while True:
-            attempt += 1
-            # Any chunk of this attempt that carried a choice (a reasoning delta included) means the upstream was generating,
-            # and generating is billed: such a stream is never re-opened. A stream dropped mid-reasoning used to be retried up
-            # to MAX_RETRY_ATTEMPTS times, each attempt paid for and none recorded (glossum refsuite audit O-P0-4).
-            attempt_state: dict[str, Any] = {"generation_id": None, "response_started": False, "generated_chunks": 0}
-            box: dict[str, Any] = {"latest_usage": None, "streamed_text": []}
-            try:
-                stream = self._stream_attempt(body, attempt_state, box)
-                try:
-                    async for content in stream:
-                        yield content
-                finally:
-                    await stream.aclose()
-                latest_usage = box["latest_usage"]
-                if latest_usage is not None and not usage_recorded:
-                    usage_recorded = True
-                    self._track_streaming_usage(latest_usage)
-                self._raise_for_stream_finish("".join(box["streamed_text"]))
-                return
-            # Exception, plus the two non-Exception ways an attempt ends early: a cancellation (the caller's timeout or watchdog) and the
-            # generator being closed by a consumer that stops reading. KeyboardInterrupt and SystemExit are deliberately not caught.
-            except (Exception, asyncio.CancelledError, GeneratorExit) as exc:
-                # Only the stream-open / pre-first-token phase is safely
-                # retryable. After we've yielded content, re-raise so the
-                # caller doesn't receive duplicated tokens. A cancellation (the caller's own timeout or stall
-                # watchdog) abandons the attempt, which may have been billed, so it is recorded and never retried.
-                self._note_aborted_stream_attempt(attempt, attempt_state, exc)
-                if isinstance(exc, LLMTruncationError) or not isinstance(exc, Exception):
-                    raise
-                # A content delta is a chunk with a choice, so "generated" covers "already yielded tokens" too.
-                generated = attempt_state["generated_chunks"] > 0
-                if not generated and not body_repaired:
-                    repaired = await self._repaired_stream_body(exc, body)
-                    if repaired is not None:
-                        body_repaired = True
-                        body = repaired
-                        logger.warning(
-                            "%s/%s rejected a streaming request parameter - re-opening the stream once with it adjusted.",
-                            self._provider_name, self.model_name,
-                        )
-                        continue
-                if generated or not _is_retryable_http_error(exc):
-                    raise
-                if MAX_RETRY_ATTEMPTS != 0 and attempt >= MAX_RETRY_ATTEMPTS:
-                    raise
-                wait_s = self._stream_retry_backoff(exc, attempt)
-                logger.warning(
-                    "Streaming attempt %d failed (%s: %s), retrying in %.0fs...",
-                    attempt, type(exc).__name__, str(exc)[:200], wait_s,
-                )
-                await asyncio.sleep(wait_s)
-
-    def _raise_for_stream_finish(self, text: str) -> None:
-        """Raise when a stream that closed normally did not end in an answer: ``finish_reason`` "error" or "length"."""
-        if self._last_finish_reason == "error":
-            # The documented mid-stream failure can also arrive as a bare `finish_reason: "error"`; the text so far is a
-            # fragment, never an answer (it used to be returned as one).
-            raise LLMStreamInterruptedError(f"{self._provider_name} stream ended with finish_reason='error'", partial_text=text)
-        if self._last_finish_reason == "length":
-            raise LLMTruncationError(
-                f"{self._provider_name} streamed response truncated by max_tokens (finish_reason='length')",
-                finish_reason="length",
-                partial_text=text,
-            )
-
-    def _apply_stream_chunk(self, chunk: dict[str, Any], tool_call_fragments: dict[int, dict[str, Any]]) -> str | None:
-        """Fold one SSE chunk's choice into per-call metadata, returning its content delta if any.
-
-        Finish reason, citations and tool-call fragments are recorded here; the caller keeps the
-        usage block and the first/last-chunk bookkeeping, which are read off the envelope rather
-        than the choice.
-        """
-        choices = chunk.get("choices") or []
-        if not choices:
-            return None
-        choice = choices[0]
-        finish_reason = choice.get("finish_reason")
-        if finish_reason:
-            self._last_finish_reason = finish_reason
-        chunk_citations = chunk.get("citations")
-        if chunk_citations:
-            self.last_citations = list(chunk_citations)
-        delta = choice.get("delta") or {}
-        _accumulate_stream_tool_calls(tool_call_fragments, delta.get("tool_calls"))
-        # Not yielded: `generate_stream` streams the ANSWER; this is read from `last_reasoning_text`.
-        reasoning_piece = _reasoning.from_payload(delta)
-        self._reasoning_fragments = _reasoning.collect(self._reasoning_fragments, reasoning_piece)
-        content = delta.get("content")
-        content = content if isinstance(content, str) else None
-        # The fragments above are invisible to a watchdog task (see `_progress`); this counter is not.
-        note_stream_progress(reasoning_piece, content)
-        return content
-
     def _record_usage(self, usage: dict[str, Any]) -> None:
         """Shared token-usage accounting for both ``generate()`` and
         ``generate_stream()``.
@@ -638,15 +414,20 @@ class OpenAICompatibleProvider(RequestBodyMixin, _reasoning.ReasoningCaptureMixi
             self.total_completion_tokens,
         )
 
-    def _track_streaming_usage(self, usage: dict[str, Any]) -> None:
-        """Mirror of the non-streaming usage path, for streaming responses.
+    def _note_call_without_usage(self, *, answered: bool = True) -> None:
+        """Count a paid call whose reply named no token counts, so that the session totals show what they lack.
 
-        Called when an SSE chunk's ``usage`` field is non-empty (OpenAI-
-        compat upstreams send it on the final chunk when
-        ``stream_options.include_usage=true``). Delegates to
-        ``_record_usage`` so both paths stay in sync.
+        The tokens are unknown, and a guess among measured numbers would look measured: ``get_session_cost()`` has the call in ``calls`` and in
+        ``calls_without_usage``. The warning comes once per provider and model. A stream that broke off (``answered=False``) never gets as far as its
+        usage, so nothing is said about the provider then.
         """
-        self._record_usage(usage)
+        self._call_count = getattr(self, "_call_count", 0) + 1
+        self._calls_without_usage = getattr(self, "_calls_without_usage", 0) + 1
+        if answered and log_throttle(f"llm.no_usage:{self._provider_name}:{self.model_name}", ONCE):
+            logger.warning(
+                "%s/%s answered without token counts: such calls are missing in the token and cost totals, see calls_without_usage in get_session_cost().",
+                self._provider_name, self.model_name,
+            )
 
     @lazy_retry(http_retry_policy)
     async def generate(
@@ -673,7 +454,13 @@ class OpenAICompatibleProvider(RequestBodyMixin, _reasoning.ReasoningCaptureMixi
         ``json_schema``: a strict OpenAI-style schema dict (``{"name":..., "strict": True, "schema":
         {...}}``). When the model supports it, generation is CONSTRAINED to that schema, so closed enums
         cannot be violated; otherwise the call degrades to plain JSON mode with a warning and
-        ``last_json_schema_applied`` stays False.
+        ``last_json_schema_applied`` stays False. It is False too after an empty answer that was asked for
+        again without ``response_format``.
+
+        A request that fails for good, and an answer that is not whole, raise an ``LLMProviderError``:
+        ``LLMTruncationError`` at ``max_tokens``, ``LLMSafetyBlockError`` when the content filter cut the
+        answer, ``LLMRefusalError`` when the model declined, and after all repeats the last error of the
+        HTTP client, which is still an ``httpx`` error too.
 
         ``thinking``: provider-specific chain-of-thought toggle. Accepts
         bool OR effort string for finer control (provider-normalised).
@@ -720,11 +507,11 @@ class OpenAICompatibleProvider(RequestBodyMixin, _reasoning.ReasoningCaptureMixi
                 # the whole budget on a response_format it cannot honour and returned nothing.
                 # Raising truncation first made that branch unreachable, so a caller whose
                 # truncation handler only doubles max_tokens re-issued the identical broken shape
-                # and paid twice (2026-09-03 audit F38). A truncation carrying partial text is a
-                # genuine budget cutoff and still propagates untouched.
-                if rf is None or truncation.partial_text:
+                # and paid twice (2026-09-03 audit F38). A truncation carrying partial text or a
+                # tool call is a genuine budget cutoff and still propagates untouched.
+                if rf is None or truncation.partial_text or self.last_tool_calls:
                     raise
-                self.last_json_mode_fallback = True
+                self._note_dropped_response_format()
                 logger.warning(
                     "%s/%s returned an EMPTY completion cut off by max_tokens under response_format "
                     "- re-issuing once without it before reporting truncation",
@@ -740,7 +527,7 @@ class OpenAICompatibleProvider(RequestBodyMixin, _reasoning.ReasoningCaptureMixi
                 # ``response_format`` answers in a fenced JSON block. 58 of 60 benchmark questions were lost to
                 # this before it was caught, each reported by the caller as "unparsable JSON" rather than as an
                 # empty completion. The catalogue check cannot see it, so the fallback keys on the response.
-                self.last_json_mode_fallback = True
+                self._note_dropped_response_format()
                 logger.warning(
                     "%s/%s returned an empty completion under response_format - re-issuing once without it",
                     self._provider_name, self.model_name,
@@ -755,6 +542,11 @@ class OpenAICompatibleProvider(RequestBodyMixin, _reasoning.ReasoningCaptureMixi
                     f"(finish_reason={self._last_finish_reason!r}, reasoning_tokens={reasoning}, response_format={sent})"
                 )
             return content
+
+    def _note_dropped_response_format(self) -> None:
+        """Record that the call goes out again without ``response_format``: whatever comes back is held to no schema."""
+        self.last_json_mode_fallback = True
+        self._last_json_schema_applied = False
 
     def _body_after_rejected_request(self, _body: dict[str, Any], _status: int, _detail: str) -> dict[str, Any] | None:
         """A replacement body for a request this upstream refused over a PARAMETER, or ``None`` to raise.
@@ -782,9 +574,9 @@ class OpenAICompatibleProvider(RequestBodyMixin, _reasoning.ReasoningCaptureMixi
         # Provider-specific status handling (e.g. DeepSeek 402)
         self._handle_special_status(resp)
 
-        if resp.status_code in _NON_RETRYABLE_STATUSES:
+        if resp.status_code >= 300 and not status_is_transient(resp.status_code):
             return await self._post_and_unwrap(self._repaired_body_or_raise(resp, body, repairing), repairing=True)
-        resp.raise_for_status()
+        raise_for_status_with_reason(resp, self._provider_name)
         data = parse_response_envelope(resp, self._provider_name)
 
         # Response metadata FIRST: the usage hook prices a call by the model that served it (OpenRouter's `models`
@@ -792,27 +584,25 @@ class OpenAICompatibleProvider(RequestBodyMixin, _reasoning.ReasoningCaptureMixi
         self._track_provider_specific_response(data)
 
         # Token usage tracking
-        usage = data.get("usage", {})
-        if usage:
+        usage = data.get("usage")
+        if usage and isinstance(usage, dict):
             self._record_usage(usage)
+        elif data.get("choices"):
+            self._note_call_without_usage()
 
         return self._unwrap_completion(data, resp)
 
     def _repaired_body_or_raise(self, resp: httpx.Response, body: dict[str, Any], repairing: bool) -> dict[str, Any]:
         """Return the adjusted body for a parameter-rejection (once), or raise the API error for a non-retryable status."""
-        try:
-            err_body = resp.json()
-            detail = err_body.get("error", {}).get("message", resp.text) if isinstance(err_body, dict) else str(err_body)
-        except (ValueError, _JSONDecodeError):
-            detail = resp.text
+        detail = reason_in_body(resp)
         repaired = self._body_after_rejected_request(body, resp.status_code, detail)
         if repaired is not None and not repairing:
             logger.warning(
                 "%s/%s rejected a request parameter (HTTP %s) - re-issuing once with it adjusted: %s",
-                self._provider_name, self.model_name, resp.status_code, detail[:160],
+                self._provider_name, self.model_name, resp.status_code, log_excerpt(detail, 160),
             )
             return repaired
-        raise LLMProviderError(f"{self._provider_name} API error {resp.status_code}: {detail}")
+        raise refused_request_error(resp, self._provider_name)
 
     def _capture_message_extras(self, message: dict[str, Any]) -> None:
         """Store tool calls, citations and reasoning fragments read off a completion message."""
@@ -831,53 +621,44 @@ class OpenAICompatibleProvider(RequestBodyMixin, _reasoning.ReasoningCaptureMixi
         self._reasoning_fragments = _reasoning.collect(self._reasoning_fragments, _reasoning.from_message(message))
 
     def _unwrap_completion(self, data: dict[str, Any], resp: httpx.Response) -> str | None:
-        """Turn a parsed completion envelope into its text (``""`` for tool-call-only, ``None`` for empty)."""
-        choices = data.get("choices", [])
-        message = (choices[0].get("message") or {}) if choices else {}
-        content_so_far = message.get("content")
+        """Turn a parsed completion envelope into its text (``""`` for tool-call-only, ``None`` for empty).
+
+        An answer that is not whole, or none, is raised: see ``raise_for_finish_reason``, and ``LLMRefusalError`` for a refusal in its own field.
+        """
+        choice = first_choice(data.get("choices"))
+        message = (choice or {}).get("message") or {}
+        text = content_text(message.get("content"))
         # A response double without ``.request`` must still reach the error check; the request only labels a raised error.
         request = getattr(resp, "request", None)
         if not isinstance(request, httpx.Request):
             request = httpx.Request("POST", "/chat/completions")
-        self._raise_for_error_in_body(data, request, [content_so_far] if isinstance(content_so_far, str) else None)
-        if not choices:
+        self._raise_for_error_in_body(data, request, [text])
+        if choice is None:
             raise LLMProviderError(f"{self._provider_name} returned no choices")
 
-        self._last_finish_reason = choices[0].get("finish_reason", "unknown")
-        if self._last_finish_reason == "error":
-            # Billed and failed: a fragment with `finish_reason: "error"` is not an answer. Retryable, since a fresh
-            # POST duplicates nothing the caller has seen.
-            raise LLMStreamInterruptedError(
-                f"{self._provider_name} response ended with finish_reason='error'", partial_text=content_so_far if isinstance(content_so_far, str) else ""
-            )
+        self._last_finish_reason = choice.get("finish_reason", "unknown")
         # Capture function-calling output before unwrapping content -- these
         # silently disappeared previously; pyutilz returned only the bare
         # text (often empty when the model chose tool_calls path).
         self._capture_message_extras(message)
-        content = message.get("content")
-        if content is None and self.last_tool_calls:
-            # Tool-call-only response (no assistant text). Return empty
-            # string but keep tool_calls accessible via the attribute.
-            return ""
+        self._raise_for_refusal(message.get("refusal"), text)
         # ORDER MATTERS: a length-capped answer with NO text is still a truncation, and reporting it as an
         # empty completion sent the caller looking for a broken model rather than a spent budget. Measured
         # 2026-09-02: z-ai/glm-4.7-flash spent all 15,775 output tokens on reasoning and returned nothing.
-        if self._last_finish_reason == "length":
-            # Regression fix (2026-07-21 audit): LLMTruncationError was fully specified
-            # (finish_reason field, "caller should double max_tokens and re-issue" contract)
-            # but never actually raised anywhere -- callers catching it to auto-retry with a
-            # bigger budget never saw it fire, even on a genuine max_tokens cutoff.
-            raise LLMTruncationError(
-                f"{self._provider_name} response truncated by max_tokens (finish_reason='length')",
-                finish_reason=self._last_finish_reason,
-                # The partial content, which used to be dropped here. A caller that catches this to
-                # re-issue with a bigger budget is one caller; a caller that catches it to keep what was
-                # already paid for is another, and it had nothing to keep.
-                partial_text=content or "",
-            )
-        if not content:
-            return None
-        return content  # type: ignore[no-any-return]  # openai-compatible JSON payload: the message content is read out of an untyped dict
+        # So is one that was cut inside the arguments of a tool call: nobody may run that call.
+        raise_for_finish_reason(self._provider_name, self._last_finish_reason, text)
+        if text:
+            return text
+        # Tool-call-only response (no assistant text). Return empty string but keep tool_calls accessible via the attribute.
+        return "" if self.last_tool_calls else None
+
+    def _raise_for_refusal(self, refusal: Any, text: str) -> None:
+        """Raise ``LLMRefusalError`` when the model declined in the field that OpenAI has for it, next to an empty ``content`` (``text``).
+
+        Without this the refusal looked like an empty answer, and the request was paid for again without its schema.
+        """
+        if refusal and not text and isinstance(refusal, str):
+            raise LLMRefusalError(f"{self._provider_name}/{self.model_name} declined to answer: {log_excerpt(refusal)}", raw_text=refusal)
 
     async def generate_json(
         self,
@@ -935,7 +716,10 @@ class OpenAICompatibleProvider(RequestBodyMixin, _reasoning.ReasoningCaptureMixi
         return input_cost + output_cost
 
     def get_session_cost(self) -> dict[str, Any]:
-        """Return cumulative token usage and cost breakdown for this session."""
+        """Return cumulative token usage and cost breakdown for this session.
+
+        ``calls_without_usage`` counts the calls whose reply named no token counts: their tokens and cost are in none of the other numbers.
+        """
         # Cache writes are part of the prompt count but billed at their own rate (1.25x input on Anthropic-family
         # routes); a provider that tracks them sets total_cache_write_tokens, the others bill none.
         cache_write = int(getattr(self, "total_cache_write_tokens", 0) or 0)
@@ -951,6 +735,7 @@ class OpenAICompatibleProvider(RequestBodyMixin, _reasoning.ReasoningCaptureMixi
         surcharge = float(getattr(self, "_long_context_surcharge_usd", 0.0) or 0.0)
         return {
             "calls": self._call_count,
+            "calls_without_usage": int(getattr(self, "_calls_without_usage", 0) or 0),
             "prompt_tokens": self.total_prompt_tokens,
             "cache_hit_tokens": self.total_cache_hit_tokens,
             "cache_miss_tokens": cache_miss,

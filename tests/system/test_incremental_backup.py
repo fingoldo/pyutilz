@@ -377,4 +377,5 @@ def test_require_env_names_the_missing_variable_and_not_a_value(monkeypatch: pyt
     with pytest.raises(ib.CredentialError) as info:
         ib.require_env(["IB_PRESENT", "IB_ABSENT"])
     assert "IB_ABSENT" in str(info.value) and "secret-value" not in str(info.value)
+    assert "no .env file is read" in str(info.value)
     assert ib.summary([ib.Candidate("a", Path("a"), "h", 2_000_000_000)]) == "1 file(s), 2000000000 bytes (2.000 GB)"

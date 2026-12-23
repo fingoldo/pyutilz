@@ -76,20 +76,13 @@ def test_retry_property_exposes_the_tenacity_retrying_object():
     assert Client().method.retry.stop.max_attempt_number == 7
 
 
-def test_cached_attempt_cap_picks_up_a_changed_setting_after_cache_clear(monkeypatch):
-    from tenacity import stop_never
-
+@pytest.mark.parametrize("cap, given_up", [(4, [False, False, False, True, True]), (0, [False] * 5)])
+def test_a_changed_attempt_cap_holds_for_the_next_failure(monkeypatch, cap, given_up):
     from pyutilz.llm import _retry
 
-    try:
-        _retry.retry_wait.cache_clear()
-        monkeypatch.setattr(_retry, "MAX_RETRY_ATTEMPTS", 4)
-        _retry._attempt_cap.cache_clear()
-        assert _retry._attempt_cap().max_attempt_number == 4
-
-        monkeypatch.setattr(_retry, "MAX_RETRY_ATTEMPTS", 0)
-        _retry._attempt_cap.cache_clear()
-        assert _retry._attempt_cap() is stop_never
-    finally:
-        _retry.retry_wait.cache_clear()
-        _retry._attempt_cap.cache_clear()
+    monkeypatch.setattr(_retry, "MAX_RETRY_ATTEMPTS", cap)
+    attempts = _retry.ManualAttempts()
+    answers = []
+    for attempts.attempt_number in range(1, 6):
+        answers.append(attempts.give_up_after(ValueError("server error"), 0.0))
+    assert answers == given_up

@@ -65,9 +65,9 @@ class _MockStreamResponse:
                 response=httpx.Response(self.status_code, headers=self.headers, request=self.request),
             )
 
-    async def aiter_lines(self):
+    async def aiter_text(self):
         for line in self._lines:
-            yield line
+            yield line + "\n"
 
     async def __aenter__(self):
         return self
@@ -134,9 +134,9 @@ class _FakeStreamResponse:
         if self.status_code >= 400:
             raise RuntimeError(f"HTTP {self.status_code}")
 
-    async def aiter_lines(self):
+    async def aiter_text(self):
         for line in self._lines:
-            yield line
+            yield line + "\n"
 
 
 class _FakeStreamContext:
@@ -291,9 +291,9 @@ class _BareCloseClient:
 class _DyingStreamResponse(_FakeStreamResponse):
     """Yields its lines, then the connection drops before the stream finishes."""
 
-    async def aiter_lines(self):
+    async def aiter_text(self):
         for line in self._lines:
-            yield line
+            yield line + "\n"
         raise RuntimeError("connection dropped mid-answer")
 
 
@@ -321,9 +321,9 @@ class _ExitRecordingClient(_SequenceStreamClient):
 
 
 class _MidStreamFailure(_FakeStreamResponse):
-    async def aiter_lines(self):
+    async def aiter_text(self):
         for line in self._lines:
-            yield line
+            yield line + "\n"
         raise httpx.HTTPStatusError(
             "upstream fell over",
             request=httpx.Request("POST", "https://test.example.com/chat/completions"),

@@ -13,32 +13,22 @@ consecutive read timeouts (``PYUTILZ_LLM_MAX_CONSECUTIVE_TIMEOUTS``, default 3, 
 from __future__ import annotations  # PEP 604 in a runtime-evaluated annotation below; the floor is 3.8
 
 import functools
+import inspect
 import logging
-import os
+import time
 import types
 from typing import Any, Callable, TypeVar, cast
 
+from pyutilz.core.env_number import env_int, env_number
+from pyutilz.core.retry_after import retry_after_seconds
+from pyutilz.llm._client_errors import raise_provider_error
+
 logger = logging.getLogger(__name__)
 
-# Configurable via environment variable; 0 means infinite.
+#: How often one call is tried; 0 means without a limit. A negative number is refused: as a cap it would end the call after its FIRST attempt, the exact
+#: opposite of the "0 = infinite" scale.
 _DEFAULT_MAX_RETRY_ATTEMPTS = 50
-try:
-    MAX_RETRY_ATTEMPTS: int = int(os.environ.get("PYUTILZ_LLM_MAX_RETRIES", str(_DEFAULT_MAX_RETRY_ATTEMPTS)))
-except ValueError:
-    logger.warning(
-        "PYUTILZ_LLM_MAX_RETRIES=%r is not an integer; falling back to %d.",
-        os.environ.get("PYUTILZ_LLM_MAX_RETRIES"), _DEFAULT_MAX_RETRY_ATTEMPTS,
-    )
-    MAX_RETRY_ATTEMPTS = _DEFAULT_MAX_RETRY_ATTEMPTS
-if MAX_RETRY_ATTEMPTS < 0:
-    # A negative value produced stop_after_attempt(-1), which stops after the FIRST attempt --
-    # i.e. it silently disabled retries entirely, the exact opposite of the "0 = infinite" scale
-    # this module documents (2026-09-03 audit F40). Refuse it loudly instead.
-    logger.warning(
-        "PYUTILZ_LLM_MAX_RETRIES=%d is negative, which would silently disable retries; falling back to %d. Use 0 for infinite retries.",
-        MAX_RETRY_ATTEMPTS, _DEFAULT_MAX_RETRY_ATTEMPTS,
-    )
-    MAX_RETRY_ATTEMPTS = _DEFAULT_MAX_RETRY_ATTEMPTS
+MAX_RETRY_ATTEMPTS: int = env_int("PYUTILZ_LLM_MAX_RETRIES", _DEFAULT_MAX_RETRY_ATTEMPTS)
 
 
 def log_retry(retry_state: Any) -> None:
@@ -69,13 +59,6 @@ def retry_wait() -> Any:
     return wait_exponential(multiplier=2, min=5, max=300) + wait_random(0, 5)
 
 
-@functools.lru_cache(maxsize=1)
-def _attempt_cap() -> Any:
-    """The shared attempt cap (``MAX_RETRY_ATTEMPTS``; 0 = never stop), built on first use."""
-    from tenacity import stop_after_attempt, stop_never
-
-    return stop_never if MAX_RETRY_ATTEMPTS == 0 else stop_after_attempt(MAX_RETRY_ATTEMPTS)
-
 # ── Billing pauses get a grace window, not the full schedule ────────────────────────────────────
 #
 # HTTP 402 is retryable on purpose: a balance that runs out mid-batch is often topped up within
@@ -90,17 +73,7 @@ def _attempt_cap() -> Any:
 # A window in ELAPSED TIME rather than an attempt count, because "wait five minutes for a top-up" is
 # the actual intent: it stays true if anyone retunes the backoff curve, while an attempt count
 # silently changes meaning the moment the waits change.
-try:
-    BILLING_GRACE_SECONDS: float = float(os.environ.get("PYUTILZ_LLM_BILLING_GRACE_SECONDS", "300"))
-except ValueError:
-    logger.warning(
-        "PYUTILZ_LLM_BILLING_GRACE_SECONDS=%r is not a number; falling back to 300.",
-        os.environ.get("PYUTILZ_LLM_BILLING_GRACE_SECONDS"),
-    )
-    BILLING_GRACE_SECONDS = 300.0
-if BILLING_GRACE_SECONDS < 0:
-    logger.warning("PYUTILZ_LLM_BILLING_GRACE_SECONDS=%s is negative; falling back to 300.", BILLING_GRACE_SECONDS)
-    BILLING_GRACE_SECONDS = 300.0
+BILLING_GRACE_SECONDS: float = env_number("PYUTILZ_LLM_BILLING_GRACE_SECONDS", 300.0)
 
 
 # ── A total deadline per call, and a cap on back-to-back read timeouts ─────────────────────────────
@@ -114,28 +87,11 @@ if BILLING_GRACE_SECONDS < 0:
 _DEFAULT_MAX_CALL_SECONDS = 7200.0
 _DEFAULT_MAX_CONSECUTIVE_TIMEOUTS = 3
 
-
-def _env_number(name: str, default: float) -> float:
-    """A non-negative float from the environment, warning and falling back to ``default`` on junk."""
-    raw = os.environ.get(name)
-    if raw is None:
-        return default
-    try:
-        value = float(raw)
-    except ValueError:
-        logger.warning("%s=%r is not a number; falling back to %s.", name, raw, default)
-        return default
-    if value < 0:
-        logger.warning("%s=%s is negative; falling back to %s. Use 0 to disable.", name, value, default)
-        return default
-    return value
-
-
 #: Seconds after the first attempt started past which no further attempt is started. 0 disables the deadline.
-MAX_CALL_SECONDS: float = _env_number("PYUTILZ_LLM_MAX_CALL_SECONDS", _DEFAULT_MAX_CALL_SECONDS)
+MAX_CALL_SECONDS: float = env_number("PYUTILZ_LLM_MAX_CALL_SECONDS", _DEFAULT_MAX_CALL_SECONDS)
 #: Consecutive read timeouts after which a call gives up. A silent route that times out at the derived ceiling
 #: will do it again, and each such attempt may be billed upstream while it generated. 0 disables the cap.
-MAX_CONSECUTIVE_TIMEOUTS: int = int(_env_number("PYUTILZ_LLM_MAX_CONSECUTIVE_TIMEOUTS", _DEFAULT_MAX_CONSECUTIVE_TIMEOUTS))
+MAX_CONSECUTIVE_TIMEOUTS: int = env_int("PYUTILZ_LLM_MAX_CONSECUTIVE_TIMEOUTS", _DEFAULT_MAX_CONSECUTIVE_TIMEOUTS)
 
 #: Exception class names that mean "the attempt waited for the model and gave up", across httpx and the SDKs.
 _READ_TIMEOUT_NAMES = frozenset({"ReadTimeout", "APITimeoutError", "DeadlineExceeded", "TimeoutError"})
@@ -163,16 +119,90 @@ def _is_billing_pause(exc: BaseException | None) -> bool:
     return getattr(response, "status_code", None) == 402
 
 
+def parse_retry_after(resp: Any) -> float | None:
+    """Seconds that a reply asks to wait, from ``retry-after-ms`` or else ``Retry-After``; None when it names no usable number.
+
+    Providers (Anthropic, OpenAI, Gemini) send it with a 429, and waiting that long is cheaper than running into the limit again. The form with a date
+    counts as none, and the usual backoff applies: a wait until a date is wrong by as much as the two clocks differ.
+    """
+    headers = getattr(resp, "headers", None)
+    if not headers:
+        return None
+    for keys, per_second in ((("retry-after-ms", "x-retry-after-ms"), 1000.0), (("retry-after", "x-retry-after"), 1.0)):
+        for key in keys:
+            value = retry_after_seconds(headers.get(key))
+            if value is not None:
+                return value / per_second
+    return None
+
+
+def requested_pause(exc: BaseException | None) -> float | None:
+    """The pause that the reply behind ``exc`` asks for, see :func:`parse_retry_after`."""
+    return parse_retry_after(getattr(exc, "response", None))
+
+
+def wait_honoring_retry_after(base_wait: Any) -> Any:
+    """A tenacity wait: ``base_wait``'s delay, or the server's ``Retry-After`` when that is longer. It only ever lengthens the backoff.
+
+    A pause that would last beyond the deadline of the call is never slept: ``_stop_policy`` ends the call before that.
+    """
+
+    def _wait(retry_state: Any) -> float:
+        """The base backoff, raised to the server's Retry-After when it asked for longer."""
+        delay = float(base_wait(retry_state))
+        outcome = getattr(retry_state, "outcome", None)
+        hint = requested_pause(outcome.exception()) if outcome is not None and outcome.failed else None
+        return delay if hint is None else max(delay, hint)
+
+    return _wait
+
+
+def _waits_for_top_up(exc: BaseException | None) -> bool:
+    """True when the caller has asked to wait for a top-up however long it takes; ``DeepSeekProvider`` marks the reply for that."""
+    return getattr(getattr(exc, "response", None), "wait_for_top_up", False) is True
+
+
 def _stop_policy(retry_state: Any) -> bool:
     """The shared attempt cap, plus a total deadline, a consecutive-timeout cap and a billing-pause cut-off."""
     exc = retry_state.outcome.exception() if retry_state.outcome else None
+    if _waits_for_top_up(exc):
+        return False
+    if _over_the_deadline(retry_state, exc):
+        return True
+    return _over_a_cap(retry_state, exc)
+
+
+def _next_pause(retry_state: Any, exc: BaseException | None) -> float:
+    """Seconds until the next attempt: the planned pause, or the one that the server asks for (tenacity before 8.3 does not tell what it has planned)."""
+    planned = getattr(retry_state, "upcoming_sleep", None)
+    requested = requested_pause(exc)
+    return max(planned if isinstance(planned, (int, float)) else 0.0, 0.0 if requested is None else requested)
+
+
+def _over_the_deadline(retry_state: Any, exc: BaseException | None) -> bool:
+    """Whether the next attempt would start after the deadline of the call, or the grace for an empty account has passed."""
     elapsed = retry_state.seconds_since_start or 0.0
-    if MAX_CALL_SECONDS and elapsed >= MAX_CALL_SECONDS:
+    pause = _next_pause(retry_state, exc)
+    if MAX_CALL_SECONDS and elapsed + pause >= MAX_CALL_SECONDS:
         logger.error(
-            "Giving up after %.0fs across %d attempt(s): the call deadline is %.0fs (PYUTILZ_LLM_MAX_CALL_SECONDS, 0 = none).",
-            elapsed, retry_state.attempt_number, MAX_CALL_SECONDS,
+            "Giving up after %.0fs across %d attempt(s): the call deadline is %.0fs (PYUTILZ_LLM_MAX_CALL_SECONDS, 0 = none), "
+            "and the next attempt would start in %.0fs.",
+            elapsed, retry_state.attempt_number, MAX_CALL_SECONDS, pause,
         )
         return True
+    if _is_billing_pause(exc) and elapsed >= BILLING_GRACE_SECONDS:
+        logger.error(
+            "Giving up after %.0fs of HTTP 402 (account out of credits). "
+            "Retrying further cannot help: top up the balance and re-run. "
+            "Set PYUTILZ_LLM_BILLING_GRACE_SECONDS to change the wait.",
+            elapsed,
+        )
+        return True
+    return False
+
+
+def _over_a_cap(retry_state: Any, exc: BaseException | None) -> bool:
+    """Whether the call has had its read timeouts in a row, or all its attempts. The settings are read here, so a changed one holds at once."""
     # The streak lives on the RetryCallState, which tenacity creates per call, so it never leaks between calls.
     streak = getattr(retry_state, "_pyutilz_timeout_streak", 0)
     streak = streak + 1 if _is_read_timeout(exc) else 0
@@ -184,30 +214,62 @@ def _stop_policy(retry_state: Any) -> bool:
             streak,
         )
         return True
-    if _is_billing_pause(exc):
-        if elapsed >= BILLING_GRACE_SECONDS:
-            logger.error(
-                "Giving up after %.0fs of HTTP 402 (account out of credits). "
-                "Retrying further cannot help: top up the balance and re-run. "
-                "Set PYUTILZ_LLM_BILLING_GRACE_SECONDS to change the wait.",
-                elapsed,
-            )
-            return True
-    return bool(_attempt_cap()(retry_state))
+    return MAX_RETRY_ATTEMPTS != 0 and int(retry_state.attempt_number) >= MAX_RETRY_ATTEMPTS
 
 
 _STOP = _stop_policy
 
+
+class _Failed:
+    """How an attempt ended, in the form in which tenacity keeps it."""
+
+    failed = True
+
+    def __init__(self, error: BaseException) -> None:
+        self._error = error
+
+    def exception(self) -> BaseException:
+        """The error that ended the attempt."""
+        return self._error
+
+
+class ManualAttempts:
+    """The attempts of one call in a loop that tenacity cannot wrap, an async generator for one.
+
+    It has the fields of tenacity's ``RetryCallState`` that the policy above reads, so a stream gives up under the same rules as any other call.
+    """
+
+    def __init__(self) -> None:
+        self.attempt_number = 0
+        self.outcome: _Failed | None = None
+        self.upcoming_sleep = 0.0
+        self._started = time.monotonic()
+
+    @property
+    def seconds_since_start(self) -> float:
+        """Seconds since this call began."""
+        return time.monotonic() - self._started
+
+    def give_up_after(self, error: BaseException, pause: float) -> bool:
+        """Whether the policy ends the call, now that the present attempt has failed with ``error`` and the next one would start after ``pause`` seconds."""
+        self.outcome = _Failed(error)
+        self.upcoming_sleep = pause
+        return _STOP(self)
+
+
 def infinite_retry_kwargs() -> dict[str, Any]:
     """Common tenacity kwargs for retry on transient errors. Each provider supplies its own ``retry=`` predicate."""
-    return dict(wait=retry_wait(), stop=_STOP, before_sleep=log_retry, reraise=True)
+    return dict(wait=wait_honoring_retry_after(retry_wait()), stop=_STOP, before_sleep=log_retry, reraise=True)
 
 
 _F = TypeVar("_F", bound=Callable[..., Any])
 
 
 class _LazyRetry:
-    """A method whose tenacity policy is built on first use, keeping tenacity's ``.retry`` / ``__wrapped__`` surface."""
+    """A method whose tenacity policy is built on first use, keeping tenacity's ``.retry`` / ``__wrapped__`` surface.
+
+    An error of the HTTP client or of a vendor's SDK that ends the call leaves it as an ``LLMProviderError`` as well, see ``_client_errors``.
+    """
 
     def __init__(self, fn: Callable[..., Any], factory: Callable[[], dict[str, Any]]) -> None:
         self.__wrapped__ = fn
@@ -230,7 +292,19 @@ class _LazyRetry:
         return self._policy().retry
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
-        return self._policy()(*args, **kwargs)
+        if inspect.iscoroutinefunction(self.__wrapped__):
+            return self._awaited(*args, **kwargs)
+        try:
+            return self._policy()(*args, **kwargs)
+        except Exception as exc:
+            raise_provider_error(exc)
+
+    async def _awaited(self, *args: Any, **kwargs: Any) -> Any:
+        """The call of an asynchronous method."""
+        try:
+            return await self._policy()(*args, **kwargs)
+        except Exception as exc:
+            raise_provider_error(exc)
 
     def __get__(self, obj: Any, objtype: Any = None) -> Any:
         """Return the descriptor on class access and a bound method on instance access."""

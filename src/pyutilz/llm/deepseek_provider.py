@@ -12,7 +12,7 @@ try:
 except ImportError:  # optional extra 'llm': absent in a core-only install
     httpx = None
 
-from pyutilz.llm.config import get_llm_settings
+from pyutilz.llm.config import get_llm_settings, resolve_api_key
 from pyutilz.dev.logginglib import ONCE, log_throttle
 from pyutilz.llm.exceptions import LLMProviderError
 from pyutilz.llm.openai_compat import OpenAICompatibleProvider, Pricing
@@ -111,10 +111,7 @@ class DeepSeekProvider(OpenAICompatibleProvider):
         max_concurrent: int = 10,
         wait_on_insufficient_balance: bool = False,
     ):
-        settings = get_llm_settings()
-        resolved_key = api_key or (settings.deepseek_api_key.get_secret_value() if settings.deepseek_api_key else None)  # audit-exempt: default_via_or -- empty api_key means unset; the settings secret is the intended fallback
-        if not resolved_key:
-            raise ValueError("DeepSeek API key not provided. " "Set DEEPSEEK_API_KEY in .env or pass api_key=")
+        resolved_key = resolve_api_key("DeepSeek", "DEEPSEEK_API_KEY", api_key, get_llm_settings().deepseek_api_key)
         super().__init__(api_key=resolved_key, model=model, max_concurrent=max_concurrent)
         self.wait_on_insufficient_balance = wait_on_insufficient_balance
         # USD by which the off-peak discount lowered this session's spend below the peak-rate figure the base
@@ -133,7 +130,8 @@ class DeepSeekProvider(OpenAICompatibleProvider):
 
         The shared predicate retries 402 forever, which is right for a supervised process and wrong for a batch job
         nobody is watching: it hung silently until someone topped the account up. Raising ``LLMProviderError`` here
-        (not an ``httpx`` error, so no retry predicate matches it) ends the call with the reason.
+        (not an ``httpx`` error, so no retry predicate matches it) ends the call with the reason. The shared policy
+        gives up on a 402 after a few minutes; ``wait_for_top_up`` on the reply tells it that this caller wants to wait.
         """
         if resp.status_code != 402:
             return
@@ -143,6 +141,7 @@ class DeepSeekProvider(OpenAICompatibleProvider):
                 "or construct DeepSeekProvider(wait_on_insufficient_balance=True) to wait for the top-up instead.",
                 details={"status_code": 402},
             )
+        resp.wait_for_top_up = True
         logger.warning(
             "DeepSeek account has insufficient balance (HTTP 402). "
             "Top up at https://platform.deepseek.com/top_up -- "

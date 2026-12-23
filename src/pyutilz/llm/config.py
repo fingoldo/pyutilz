@@ -13,6 +13,7 @@ import threading
 import time
 from typing import TYPE_CHECKING, Any, Optional, Union
 
+from pyutilz.core.env_number import env_number
 from pyutilz.llm._unset import UNSET_ENV_FILE, _Unset
 
 if TYPE_CHECKING:
@@ -36,7 +37,7 @@ def _llm_settings_class() -> type:
         # Callers who want one pass it explicitly, or set PYUTILZ_LLM_ENV_FILE.
         model_config = SettingsConfigDict(
             env_file=None,
-            env_file_encoding="utf-8",
+            env_file_encoding="utf-8-sig",  # reads plain UTF-8 too; with "utf-8" the mark that Windows editors put first hid the key in the first line
             extra="ignore",
         )
 
@@ -63,18 +64,7 @@ def __getattr__(name: str) -> Any:
 # A short TTL removes the "stuck forever" failure mode while still avoiding a
 # ``LLMSettings()``/``.env`` re-read on every single call (this is looked up once per
 # ``get_llm_provider()`` call, including cache HITS -- see factory.py).
-_DEFAULT_SETTINGS_TTL_SECONDS = 60.0
-try:
-    _SETTINGS_TTL_SECONDS = float(os.environ.get("PYUTILZ_LLM_SETTINGS_TTL_SECONDS", str(_DEFAULT_SETTINGS_TTL_SECONDS)))
-except ValueError:
-    # A typo in this env var used to abort ``import pyutilz.llm.config`` outright, with a
-    # traceback pointing at a module-level float() rather than at the operator's environment
-    # (2026-09-03 audit F40). Warn and use the documented default, as _retry.py already did.
-    logger.warning(
-        "PYUTILZ_LLM_SETTINGS_TTL_SECONDS=%r is not a number; falling back to %.0fs.",
-        os.environ.get("PYUTILZ_LLM_SETTINGS_TTL_SECONDS"), _DEFAULT_SETTINGS_TTL_SECONDS,
-    )
-    _SETTINGS_TTL_SECONDS = _DEFAULT_SETTINGS_TTL_SECONDS
+_SETTINGS_TTL_SECONDS = env_number("PYUTILZ_LLM_SETTINGS_TTL_SECONDS", 60.0)
 _settings_lock = threading.Lock()
 _cached_settings: Optional["LLMSettings"] = None
 _cached_settings_at: float = float("-inf")
@@ -128,6 +118,34 @@ def get_llm_settings(env_file: Union[str, _Unset, None] = _UNSET_ENV_FILE) -> "L
         _cached_settings = _llm_settings_class()(_env_file=env_file)  # type: ignore[call-arg]
         _cached_settings_at = now
         return _cached_settings
+
+
+def resolve_api_key(provider: str, variable: str, api_key: Optional[str], stored: Any) -> str:
+    """The key for ``provider``: ``api_key`` when the caller gave one, else ``stored``, the ``SecretStr`` that the settings hold, or None.
+
+    White space around the key is removed. A key read from a file or a console often ends in a line break, which no HTTP header can hold: every request
+    would fail like a broken connection, and be repeated for hours.
+
+    Raises:
+        ValueError: there is no key. The text says where one is looked for.
+    """
+    key = "" if api_key is None else api_key.strip()
+    if not key and stored is not None:
+        key = str(stored.get_secret_value()).strip()
+    if not key:
+        raise ValueError(
+            f"{provider} API key not provided: pass api_key=, set {variable} in the environment, "
+            f"or name a .env file that holds it in PYUTILZ_LLM_ENV_FILE{_about_env_file(variable)}."
+        )
+    return key
+
+
+def _about_env_file(variable: str) -> str:
+    """Why the file in ``PYUTILZ_LLM_ENV_FILE`` gave no key, for the end of a sentence; "" when the variable is not set."""
+    named = os.environ.get("PYUTILZ_LLM_ENV_FILE", "").strip()
+    if not named:
+        return ""
+    return f" (it names {named}, which {f'holds no {variable}' if os.path.isfile(named) else 'does not exist'})"
 
 
 def clear_llm_settings_cache() -> None:

@@ -17,6 +17,8 @@ import os
 from abc import ABC, abstractmethod
 from typing import Optional
 
+from pyutilz.core.env_number import env_number
+
 logger = logging.getLogger(__name__)
 
 __all__ = ["RemoteBackend", "S3Backend", "get_remote_backend"]
@@ -65,10 +67,8 @@ class S3Backend(RemoteBackend):
                 try:
                     from botocore.config import Config
 
-                    connect_raw = os.environ.get("PYUTILZ_KERNEL_REMOTE_CONNECT_TIMEOUT", "").strip()
-                    read_raw = os.environ.get("PYUTILZ_KERNEL_REMOTE_READ_TIMEOUT", "").strip()
-                    connect_t = float(connect_raw) if connect_raw else 3.0  # an empty value means unset: float("") would raise
-                    read_t = float(read_raw) if read_raw else 5.0
+                    connect_t = env_number("PYUTILZ_KERNEL_REMOTE_CONNECT_TIMEOUT", 3.0, minimum=0.1)
+                    read_t = env_number("PYUTILZ_KERNEL_REMOTE_READ_TIMEOUT", 5.0, minimum=0.1)
                     cfg = Config(connect_timeout=connect_t, read_timeout=read_t, retries={"max_attempts": 1})
                     self._client = boto3.client("s3", config=cfg)
                 except Exception:
