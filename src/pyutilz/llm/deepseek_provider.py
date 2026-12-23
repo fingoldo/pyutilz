@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Mapping
 from datetime import datetime, timezone
 from typing import Any
 
@@ -12,6 +13,7 @@ try:
 except ImportError:  # optional extra 'llm': absent in a core-only install
     httpx = None
 
+from pyutilz.llm._thinking import thinking_level
 from pyutilz.llm.config import get_llm_settings, resolve_api_key
 from pyutilz.dev.logginglib import ONCE, log_throttle
 from pyutilz.llm.exceptions import LLMProviderError
@@ -68,6 +70,7 @@ _DEEPSEEK_EFFORTS: dict[str, str] = {
     "xhigh": "max",
     "max": "max",
 }
+_DEEPSEEK_LEVELS = ("low", "high", "max")
 
 # "Peak hours are 01:00 - 04:00 and 06:00 - 10:00 UTC, Monday through Friday, excluding Chinese public holidays."
 # Holidays are not modelled: a call on one is costed at the peak rate, an overestimate, never an underestimate.
@@ -103,6 +106,11 @@ class DeepSeekProvider(OpenAICompatibleProvider):
     _default_max_tokens = _V4_MAX_OUTPUT
     _context_window_map = _CONTEXT_WINDOW
     _default_context_window = _V4_CONTEXT
+
+    _ROUTE_EXCLUDED: Mapping[str, str] = {
+        **OpenAICompatibleProvider._ROUTE_EXCLUDED,
+        "wait_on_insufficient_balance": "client-side waiting only",
+    }
 
     def __init__(
         self,
@@ -157,7 +165,7 @@ class DeepSeekProvider(OpenAICompatibleProvider):
     # structured JSON output) should pass ``thinking=False`` to ``generate()``.
     # See DeepSeek docs: https://api-docs.deepseek.com/guides/thinking_mode
 
-    def _thinking_request_field(self, thinking: bool | str) -> dict | None:
+    def _thinking_request_field(self, thinking: bool | str | int) -> dict | None:
         """Build the request-body ``thinking`` toggle, plus ``reasoning_effort`` when an effort level was asked for.
 
         Every model takes the toggle, the legacy ``deepseek-chat`` / ``deepseek-reasoner`` aliases included: live on
@@ -165,7 +173,7 @@ class DeepSeekProvider(OpenAICompatibleProvider):
         to apply to them ignored a working setting. An effort string used to be collapsed to "enabled", which runs at
         DeepSeek's default ``high``: ``thinking="low"`` asked for less reasoning and was billed for more.
         """
-        enabled, effort = self._normalize_thinking(thinking)
+        enabled, effort = thinking_level(thinking, self.model_name, _DEEPSEEK_LEVELS)
         field: dict[str, Any] = {"thinking": {"type": "enabled" if enabled else "disabled"}}
         if enabled and effort is not None:
             level = _DEEPSEEK_EFFORTS.get(effort)

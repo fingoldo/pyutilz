@@ -56,6 +56,17 @@ class TestCallDeadline:
         assert _is_read_timeout(ConnectTimeout()) is False
         assert _is_read_timeout(None) is False
 
+    def test_a_tenacity_that_plans_the_pause_later_is_asked_for_it(self, monkeypatch):
+        """Before 8.3 the state of a call did not tell the next pause, and the last attempt began one whole pause after the deadline."""
+        from pyutilz.llm import _retry
+
+        monkeypatch.setattr(_retry, "MAX_CALL_SECONDS", 10.0)
+        state = _state(ValueError("x"), 9.0, 4)
+        state.retry_object = SimpleNamespace(wait=lambda retry_state: 0.5 if retry_state.attempt_number == 4 else 60.0)
+        assert _retry._stop_policy(state) is False
+        state.attempt_number = 5
+        assert _retry._stop_policy(state) is True
+
     def test_tenacity_starts_no_attempt_after_the_deadline(self, monkeypatch):
         """The pause counts: at 9 s of a 10 s call, an attempt that would start at 12 s is not waited for."""
         tenacity = pytest.importorskip("tenacity")

@@ -11,7 +11,7 @@ from pyutilz.llm import openai_tokens
 
 
 class _FakeEncoding:
-    def encode(self, text: str) -> list[str]:
+    def encode_ordinary(self, text: str) -> list[str]:
         return text.split()
 
 class _FakeTiktoken:

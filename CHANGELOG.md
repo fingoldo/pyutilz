@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Behaviour change
 
+- LLM providers take `thinking=<int>` as a number of tokens, or as the nearest level where the API has only levels; most ignored the number.
+- `count_tokens` of `AnthropicProvider` and `GeminiProvider` raises when the API refuses for good, for example a wrong key; it returned an estimate.
+- `route_fingerprint()` of `XAIProvider` with live search and of `GeminiProvider` with cached content or several candidates changes; it equalled that of the plain provider.
 - `OpenRouterProvider.last_call_summary()` read outside the task that awaited the call returns None values and warns; it returned zeros, as if the call were free.
 - An LLM call that fails for good raises an `LLMProviderError` that is also the `httpx` or SDK error, so `except` for either class catches it.
 - OpenAI-compatible LLM providers raise for an answer that broke off, was filtered or refused, instead of returning the fragment or an empty text.
@@ -70,6 +73,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `pyutilz.llm.__all__` lists the speech client and `fetch_generation_metadata`, so `from pyutilz.llm import *` binds them.
 - Errors and retry warnings of OpenAI-compatible LLM providers name the reason that the server gave, with secrets masked.
 - `get_session_cost()["calls_without_usage"]` of OpenAI-compatible LLM providers: answers without token counts, which the totals do not include.
 - `core.env_number` with `env_number`, `env_int` and `finite_float`: numbers from text, with a warning and a default for anything else.
@@ -134,6 +138,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `thinking=` values that a Gemini model does not take (`max` on 2.5 Flash, `medium` on 3 Pro) become the nearest one it takes; the API refused them.
+- LLM token counts take `<|endoftext|>` and other special tokens in a text as plain text; the call failed with `ValueError`.
+- Counting the tokens of 100,000 equal characters no longer blocks an LLM call for seconds, nor does a million crash it.
+- `count_tokens` tries again to load an encoding after five minutes; one failed download left the whole process with estimates.
+- `repetition_loop` finds loops of newlines, of spaces and of padded table rows.
+- Images of type `image/jpg` and data URIs with parameters or percent encoding reach Anthropic and Gemini; unsupported types are left out with a warning.
+- OpenRouter lookups of credits, speech prices and generation data return None with unusable proxy or certificate settings, as documented; they raised.
+- `OpenRouterProvider` copies the lists and dicts it is given, so changing them later affects neither its requests nor its `route_fingerprint()`.
+- `OpenAIProvider` prices `gpt-4o-2024-05-13` at its own 5 and 15 dollars per million tokens; it used the lower rates of `gpt-4o`.
 - LLM requests after the first `asyncio.run` go through the proxy from `HTTP_PROXY`/`HTTPS_PROXY`; they went out directly.
 - `GeminiProvider`, `AnthropicProvider` and `OpenRouterDecisionsClient` work in every further `asyncio.run`; requests failed with "Event loop is closed".
 - LLM providers close their connections when an event loop ends; every `asyncio.run` used to leave one open until the program ended.

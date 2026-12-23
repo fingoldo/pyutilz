@@ -5,6 +5,7 @@ from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
+from pyutilz.dev.logginglib import reset_log_throttles
 from pyutilz.llm import anthropic_provider as ap
 from pyutilz.llm.anthropic_provider import AnthropicProvider, anthropic_thinking_request
 
@@ -143,7 +144,7 @@ class TestProv8CountTokens:
     @pytest.mark.asyncio
     async def test_transient_failure_falls_back_with_a_warning(self, caplog: pytest.LogCaptureFixture) -> None:
         p = AnthropicProvider(api_key="sk-fake")
-        AnthropicProvider._count_tokens_fallback_warned = False
+        reset_log_throttles()
         err = Exception("overloaded")
         err.status_code = 529  # type: ignore[attr-defined]
         p.client = MagicMock()

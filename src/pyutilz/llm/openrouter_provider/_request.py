@@ -8,7 +8,7 @@ and .../best-practices/prompt-caching; the field names are the wire names, verif
 from __future__ import annotations
 
 import logging
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Any, Optional, Tuple
 
 from pyutilz.llm._openai_compat_http import first_choice, merge_extra_body
@@ -223,9 +223,9 @@ class OpenRouterRequestMixin:
     model_name: str
     last_web_search_citations: Any
     _provider_field: dict
-    _models_fallback: Optional[Tuple[str, ...]]
+    _models_fallback: Optional[Sequence[str]]
     _plugins: list
-    _transforms: Optional[Tuple[str, ...]]
+    _transforms: Optional[Sequence[str]]
     _anthropic_top_level_cache: bool
     _system_cache_control: bool
     _provider_require_parameters: Optional[bool]

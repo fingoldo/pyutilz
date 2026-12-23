@@ -1,220 +1,260 @@
-import os
-import subprocess
+"""``pyutilz.llm.token_counter``: which encoding counts, what happens while one cannot be loaded, and that no text can break the count.
+
+tiktoken fetches the published encodings over the network. Most tests here therefore use a stand-in for the package, or an encoder of single bytes that is
+built on the spot from the real class.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import logging
+import re
 import sys
-import textwrap
-from typing import Optional
-from unittest.mock import MagicMock
+from collections import OrderedDict
+from types import ModuleType
+
 import pytest
 
-
-def _import_fresh():
-    """Import count_tokens after patching module globals."""
-    from pyutilz.llm.token_counter import count_tokens
-    return count_tokens
+from pyutilz.dev.logginglib import reset_log_throttles
+from pyutilz.llm import token_counter as tc
+from tests.token_encoding_support import SPECIAL_TOKENS, byte_encoding
 
 
-class TestCountTokensFallback:
-    """Test the len//4 fallback path by forcing _HAS_TIKTOKEN=False."""
+class _Encoding:
+    """Counts one token for every ``size`` characters, and keeps the texts it was given."""
 
-    def _call_fallback(self, text):
-        import pyutilz.llm.token_counter as mod
-        orig = mod._HAS_TIKTOKEN
-        try:
-            mod._HAS_TIKTOKEN = False
-            return mod.count_tokens(text)
-        finally:
-            mod._HAS_TIKTOKEN = orig
+    def __init__(self, name: str, size: int) -> None:
+        self.name = name
+        self.size = size
+        self.texts: list[str] = []
 
-    def test_empty_string(self):
-        assert self._call_fallback("") == 0
-
-    def test_normal_text(self):
-        text = "hello world test"
-        assert self._call_fallback(text) == len(text) // 4
-
-    def test_returns_int(self):
-        assert isinstance(self._call_fallback("some text here"), int)
-
-    def test_fallback_approximation_reasonable(self):
-        text = "The quick brown fox jumps over the lazy dog"
-        result = self._call_fallback(text)
-        word_count = len(text.split())
-        assert result == len(text) // 4
-        assert 0.5 * word_count <= result <= 3 * word_count
+    def encode_ordinary(self, text: str) -> list[int]:
+        self.texts.append(text)
+        return [0] * (len(text) // self.size)
 
 
-class TestCountTokensTiktoken:
-    def test_tiktoken_path(self):
-        fake_encoding = MagicMock()
-        fake_encoding.encode.return_value = [1, 2, 3, 4, 5]
+class _Tiktoken:
+    """tiktoken with two encodings. ``down`` holds the names whose files cannot be fetched at the moment, ``asked`` every lookup."""
 
-        import pyutilz.llm.token_counter as mod
-        orig_has, orig_enc = mod._HAS_TIKTOKEN, mod._DEFAULT_ENCODING
-        try:
-            mod._HAS_TIKTOKEN = True
-            mod._DEFAULT_ENCODING = fake_encoding
-            assert mod.count_tokens("hello world") == 5
-            fake_encoding.encode.assert_called_once_with("hello world")
-        finally:
-            mod._HAS_TIKTOKEN = orig_has
-            mod._DEFAULT_ENCODING = orig_enc
+    def __init__(self) -> None:
+        self.encodings = {"cl100k_base": _Encoding("cl100k_base", 2), "o200k_base": _Encoding("o200k_base", 5)}
+        self.down: set[str] = set()
+        self.asked: list[str] = []
 
-    def test_tiktoken_empty_string(self):
-        fake_encoding = MagicMock()
-        fake_encoding.encode.return_value = []
+    def get_encoding(self, name: str) -> _Encoding:
+        self.asked.append(name)
+        if name in self.down:
+            raise OSError(f"no route to the file of {name}")
+        return self.encodings[name]
 
-        import pyutilz.llm.token_counter as mod
-        orig_has, orig_enc = mod._HAS_TIKTOKEN, mod._DEFAULT_ENCODING
-        try:
-            mod._HAS_TIKTOKEN = True
-            mod._DEFAULT_ENCODING = fake_encoding
-            assert mod.count_tokens("") == 0
-        finally:
-            mod._HAS_TIKTOKEN = orig_has
-            mod._DEFAULT_ENCODING = orig_enc
+    def encoding_for_model(self, model: str) -> _Encoding:
+        self.asked.append(model)
+        if model.startswith("gpt-4o"):
+            if "o200k_base" in self.down:
+                raise OSError("no route to the file of o200k_base")
+            return self.encodings["o200k_base"]
+        if model.startswith("gpt-"):
+            return self.encodings["cl100k_base"]
+        raise KeyError(f"Could not automatically map {model} to a tokeniser.")
 
 
-def test_module_import_degrades_to_fallback_on_non_import_error():
-    """Regression sensor: a non-ImportError failure from tiktoken.get_encoding() (network/proxy/
-    interpreter-SSL issues -- e.g. the Python 3.8 stdlib SSLContext.verify_mode recursion bug hit
-    via urllib3 while tiktoken fetches its BPE file over the network) must degrade the module to
-    the len//4 fallback, not crash the import. Pre-fix, ``except ImportError`` only caught "tiktoken
-    not installed"; any other exception from the network-dependent get_encoding() call propagated
-    and crashed `import pyutilz.llm.token_counter` entirely -- breaking every test in this file,
-    including the ones that only exercise the no-tiktoken fallback path (observed in CI as
-    RecursionError on Python 3.8, 2026-07-09).
-
-    Run in a subprocess so patching tiktoken.get_encoding to raise happens before the module (whose
-    encoding-load side effect only runs on first import) is ever imported in this process.
-    """
-    script = textwrap.dedent("""
-        import sys
-        from unittest.mock import patch
-
-        import tiktoken
-
-        with patch.object(tiktoken, "get_encoding", side_effect=RecursionError("simulated 3.8 ssl bug")):
-            import pyutilz.llm.token_counter as mod
-
-        assert mod._HAS_TIKTOKEN is False, "should degrade to fallback, not propagate the exception"
-        assert mod._DEFAULT_ENCODING is None
-        assert mod.count_tokens("hello world test") == len("hello world test") // 4
-        print("OK")
-        """)
-    result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=30)
-    assert result.returncode == 0, f"stdout={result.stdout}\nstderr={result.stderr}"
-    assert "OK" in result.stdout
+@pytest.fixture(autouse=True)
+def _forget_encodings_and_warnings(monkeypatch):
+    """Every test starts without a remembered encoding and leaves none behind."""
+    monkeypatch.setattr(tc, "_encoding_cache", OrderedDict())
+    reset_log_throttles()
+    yield
+    reset_log_throttles()
 
 
-class TestEncodingCacheBounded:
-    """Regression (meta-test-driven finding, proactive-cache-audit pass): ``_encoding_cache`` used
-    to be a plain unbounded dict -- one entry per distinct model-name string ever resolved, kept
-    forever with no eviction. A long-running process resolving many distinct models over its
-    lifetime (e.g. iterating an OpenRouter catalogue with 200+ entries) would grow this cache
-    without bound. Fixed with the same OrderedDict + LRU-eviction pattern used elsewhere this
-    round (llm.factory._provider_cache)."""
-
-    def _reset(self, mod):
-        mod._encoding_cache.clear()
-
-    def test_cache_evicts_least_recently_used_beyond_max_size(self):
-        import pyutilz.llm.token_counter as mod
-
-        pytest.importorskip("tiktoken")
-        self._reset(mod)
-        orig_max = mod._ENCODING_CACHE_MAX_SIZE
-        try:
-            mod._ENCODING_CACHE_MAX_SIZE = 2
-            mod._encoding_for_model("gpt-4o")
-            mod._encoding_for_model("gpt-4o-mini")
-            assert list(mod._encoding_cache.keys()) == ["gpt-4o", "gpt-4o-mini"]
-
-            # A third distinct model pushes the cache over its bound -- the LEAST recently
-            # used entry ("gpt-4o", not touched since insertion) must be evicted, not the
-            # most-recently-inserted one.
-            mod._encoding_for_model("gpt-3.5-turbo")
-            assert len(mod._encoding_cache) == 2
-            assert "gpt-4o" not in mod._encoding_cache, "least-recently-used entry should have been evicted"
-            assert "gpt-3.5-turbo" in mod._encoding_cache
-        finally:
-            mod._ENCODING_CACHE_MAX_SIZE = orig_max
-            self._reset(mod)
-
-    def test_repeated_lookup_moves_entry_to_most_recently_used(self):
-        import pyutilz.llm.token_counter as mod
-
-        pytest.importorskip("tiktoken")
-        self._reset(mod)
-        orig_max = mod._ENCODING_CACHE_MAX_SIZE
-        try:
-            mod._ENCODING_CACHE_MAX_SIZE = 2
-            mod._encoding_for_model("gpt-4o")
-            mod._encoding_for_model("gpt-4o-mini")
-            # Re-touch "gpt-4o" so it becomes the most-recently-used entry instead.
-            mod._encoding_for_model("gpt-4o")
-            mod._encoding_for_model("gpt-3.5-turbo")
-
-            assert "gpt-4o" in mod._encoding_cache, "recently re-touched entry should survive eviction"
-            assert "gpt-4o-mini" not in mod._encoding_cache, "the now-least-recently-used entry should be evicted instead"
-        finally:
-            mod._ENCODING_CACHE_MAX_SIZE = orig_max
-            self._reset(mod)
+@pytest.fixture
+def tiktoken(monkeypatch) -> _Tiktoken:
+    stand_in = _Tiktoken()
+    monkeypatch.setattr(tc, "tiktoken", stand_in)
+    return stand_in
 
 
-def _run_module_script(body: str, env_extra: Optional[dict] = None) -> subprocess.CompletedProcess:
-    env = dict(os.environ)
-    env.pop("PYUTILZ_TOKEN_ENCODING_CACHE_MAX_SIZE", None)
-    if env_extra:
-        env.update(env_extra)
-    return subprocess.run([sys.executable, "-c", textwrap.dedent(body)], capture_output=True, text=True, timeout=60, env=env)
+@pytest.fixture
+def clock(monkeypatch) -> list[float]:
+    """The time that the module sees, in its only element."""
+    now = [5_000.0]
+    monkeypatch.setattr("time.monotonic", lambda: now[0])
+    return now
 
 
-def test_the_default_encoding_is_cl100k_base_and_it_is_loaded_at_import():
-    """Run in a subprocess: the encoding is loaded at import, so the name is observed before the module is cached (openai_provider-style pin, token_counter 29)."""
-    result = _run_module_script(
-        """
-        import tiktoken
-        from unittest.mock import patch
+def _private_copy() -> ModuleType:
+    """The module, run once more under another name. What is imported under its real name stays as it is."""
+    spec = importlib.util.spec_from_file_location("token_counter_private_copy", tc.__file__)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
-        seen = []
 
-        def fake(name):
-            seen.append(name)
-            return object()
+class TestWithoutTiktoken:
+    @pytest.fixture(autouse=True)
+    def _no_tiktoken(self, monkeypatch):
+        monkeypatch.setattr(tc, "tiktoken", None)
 
-        with patch.object(tiktoken, "get_encoding", side_effect=fake):
-            import pyutilz.llm.token_counter as mod
+    @pytest.mark.parametrize(("text", "tokens"), [("", 0), ("abc", 0), ("hello world test", 4), ("The quick brown fox jumps over the lazy dog", 10)])
+    def test_a_quarter_of_the_length_is_the_count(self, text, tokens):
+        assert tc.count_tokens(text) == tokens
+        assert tc.count_tokens(text, model="gpt-4o") == tokens
 
-        assert seen == ["cl100k_base"], seen
-        assert mod._HAS_TIKTOKEN is True
-        print("OK")
-        """
+
+class TestImport:
+    def test_a_package_that_is_missing_costs_the_exact_counts_only(self, monkeypatch, caplog):
+        monkeypatch.setitem(sys.modules, "tiktoken", None)
+        module = _private_copy()
+        assert module.count_tokens("abcdefgh") == 2
+        assert "tiktoken cannot be imported (ModuleNotFoundError" in caplog.text
+
+    def test_so_does_one_whose_import_fails_in_another_way(self, monkeypatch, caplog):
+        class _Broken:
+            """A finder that stands for a tiktoken whose extension module cannot be loaded."""
+
+            @staticmethod
+            def find_spec(name, path=None, target=None):
+                if name == "tiktoken":
+                    raise OSError("the library does not load")
+                return None
+
+        monkeypatch.delitem(sys.modules, "tiktoken", raising=False)
+        monkeypatch.setattr(sys, "meta_path", [_Broken, *sys.meta_path])
+        assert _private_copy().count_tokens("abcdefgh") == 2
+        assert "tiktoken cannot be imported (OSError: the library does not load)" in caplog.text
+
+    def test_it_loads_no_encoding(self, monkeypatch):
+        """The files of an encoding may come over the network, which is no business of an import."""
+        stand_in = _Tiktoken()
+        monkeypatch.setitem(sys.modules, "tiktoken", stand_in)
+        module = _private_copy()
+        assert stand_in.asked == []
+        assert module.count_tokens("abcdefgh") == 4
+        assert stand_in.asked == ["cl100k_base"]
+
+    def test_the_size_of_the_cache_comes_from_its_variable(self, monkeypatch):
+        monkeypatch.setenv("PYUTILZ_TOKEN_ENCODING_CACHE_MAX_SIZE", "3")
+        assert _private_copy()._ENCODING_CACHE_MAX_SIZE == 3
+
+
+class TestWhichEncodingCounts:
+    def test_a_text_without_a_model_is_counted_with_cl100k_base(self, tiktoken):
+        assert tc.count_tokens("a" * 20) == 10
+        assert tc.count_tokens("") == 0
+        assert tiktoken.asked == ["cl100k_base"], "the encoding is kept"
+
+    def test_a_model_is_counted_with_its_own(self, tiktoken):
+        assert tc.count_tokens("a" * 20, model="gpt-4o") == 4
+        assert tc.count_tokens("a" * 20, model="gpt-3.5-turbo") == 10
+
+    def test_a_name_that_tiktoken_does_not_know_is_asked_once(self, tiktoken, clock, caplog):
+        for _ in range(3):
+            assert tc.count_tokens("a" * 20, model="vendor/other") == 10
+            clock[0] += 10_000
+        assert tiktoken.asked == ["vendor/other", "cl100k_base"]
+        assert caplog.text == ""
+
+    def test_the_published_encoding_gives_its_own_count(self):
+        real = pytest.importorskip("tiktoken")
+        text = "The quick brown fox jumps over the lazy dog, 12345."
+        assert tc.count_tokens(text) == len(real.get_encoding("cl100k_base").encode(text))
+
+
+class TestAnEncodingThatCannotBeLoaded:
+    def test_it_is_asked_for_again_and_then_used(self, tiktoken, clock, caplog):
+        """The fallback used to stay with the model for the life of the process."""
+        text = "a" * 20
+        tiktoken.down = {"o200k_base"}
+        assert tc.count_tokens(text, model="gpt-4o") == 10, "counted with cl100k_base meanwhile"
+        tiktoken.down = set()
+        clock[0] += tc._RETRY_AFTER_S - 1
+        assert tc.count_tokens(text, model="gpt-4o") == 10
+        assert tiktoken.asked == ["gpt-4o", "cl100k_base"], "a dead network is not asked on every count"
+        clock[0] += 1
+        assert tc.count_tokens(text, model="gpt-4o") == 4
+        clock[0] += 10 * tc._RETRY_AFTER_S
+        assert tc.count_tokens(text, model="gpt-4o") == 4
+        assert tiktoken.asked == ["gpt-4o", "cl100k_base", "gpt-4o"], "a loaded one is kept"
+        assert re.findall("tiktoken cannot load.*", caplog.text) == [
+            (
+                "tiktoken cannot load the encoding for gpt-4o (OSError: no route to the file of o200k_base). Tokens are counted with cl100k_base until it can; "
+                "the next attempt comes in 300 s."
+            )
+        ]
+
+    @pytest.mark.parametrize("model", [None, "vendor/other", "gpt-4o"])
+    def test_without_any_encoding_the_length_decides_until_one_loads(self, tiktoken, clock, caplog, model):
+        text = "a" * 20
+        tiktoken.down = {"cl100k_base", "o200k_base"}
+        with caplog.at_level(logging.WARNING):
+            for _ in range(3):
+                assert tc.count_tokens(text, model=model) == 5
+                clock[0] += 2 * tc._RETRY_AFTER_S
+        warnings = [record.getMessage() for record in caplog.records]
+        assert len(warnings) == len(set(warnings)), "each failure is reported once"
+        assert all("estimated as len(text) // 4" in message for message in warnings) and warnings
+        tiktoken.down = set()
+        assert tc.count_tokens(text, model=model) == (4 if model == "gpt-4o" else 10)
+
+
+class TestCacheOfEncodings:
+    """One entry for every model name ever asked for would grow without end, in a process that goes through a catalogue of hundreds for example."""
+
+    @pytest.fixture(autouse=True)
+    def _room_for_two(self, monkeypatch, tiktoken):
+        monkeypatch.setattr(tc, "_ENCODING_CACHE_MAX_SIZE", 2)
+
+    def test_the_least_recently_used_model_makes_room(self):
+        for model in ("gpt-4o", "gpt-4o-mini", "gpt-3.5-turbo"):
+            tc.count_tokens("text", model=model)
+        assert list(tc._encoding_cache) == ["gpt-4o-mini", "gpt-3.5-turbo"]
+
+    def test_a_use_counts_as_recent(self):
+        for model in ("gpt-4o", "gpt-4o-mini", "gpt-4o", "gpt-3.5-turbo"):
+            tc.count_tokens("text", model=model)
+        assert list(tc._encoding_cache) == ["gpt-4o", "gpt-3.5-turbo"]
+
+    def test_so_does_a_new_attempt(self, tiktoken, clock):
+        tiktoken.down = {"o200k_base"}
+        tc.count_tokens("text", model="gpt-4o")
+        tc.count_tokens("text")
+        clock[0] += tc._RETRY_AFTER_S
+        tc.count_tokens("text", model="gpt-4o")
+        assert list(tc._encoding_cache) == [None, "gpt-4o"]
+
+
+class TestAnyTextCanBeCounted:
+    @pytest.mark.parametrize("token", SPECIAL_TOKENS)
+    def test_a_special_token_counts_as_the_text_it_is(self, token):
+        """A page about language models quotes them; the encoder refuses such a text unless it is told that it is ordinary."""
+        encoding = byte_encoding()
+        text = f"explain {token} please"
+        with pytest.raises(ValueError, match="disallowed special token"):
+            encoding.encode(text)
+        assert tc.count_with(encoding, text) == len(text)
+
+    @pytest.mark.parametrize("character", ["a", " ", "\n", "="], ids=["letters", "spaces", "newlines", "signs"])
+    def test_a_million_equal_characters(self, character):
+        """tiktoken panics on such a run, with an exception that ``except Exception`` lets through."""
+        text = f"start {character * 1_000_000} end"
+        assert tc.count_with(byte_encoding(), text) == len(text)
+
+    @pytest.mark.parametrize(
+        "run",
+        [" " * 50_000, "x" * 50_000, "\n" * 7_001, ("x" * 1_999 + " ") * 10, "word " * 5_000],
+        ids=["spaces", "letters", "newlines", "just_short_enough", "words"],
     )
-    assert result.returncode == 0, f"stdout={result.stdout}\nstderr={result.stderr}"
+    def test_the_encoder_gets_the_whole_text_without_a_long_run(self, run):
+        """The time for one run grows with the square of its length."""
+        encoding = _Encoding("recorder", 1)
+        text = f"before{run}after"
+        assert tc.count_with(encoding, text) == len(text)
+        assert "".join(encoding.texts) == text
+        assert max(len(found) for part in encoding.texts for found in re.findall(r"\s+|\S+", part)) < 4_000
 
-
-def test_a_missing_encoding_logs_the_exact_fallback_warning_on_stderr():
-    result = _run_module_script(
-        """
-        import tiktoken
-        from unittest.mock import patch
-
-        with patch.object(tiktoken, "get_encoding", side_effect=RuntimeError("boom")):
-            import pyutilz.llm.token_counter as mod
-
-        assert mod._HAS_TIKTOKEN is False
-        print("OK")
-        """
-    )
-    assert result.returncode == 0, f"stdout={result.stdout}\nstderr={result.stderr}"
-    assert "tiktoken unavailable (RuntimeError: boom) -- using len//4 fallback for token counting" in result.stderr
-
-
-def test_the_encoding_cache_size_defaults_to_256_and_reads_its_environment_variable():
-    default = _run_module_script("import pyutilz.llm.token_counter as mod\nprint(mod._ENCODING_CACHE_MAX_SIZE)\n")
-    assert default.returncode == 0 and default.stdout.strip() == "256"
-    sized = _run_module_script(
-        "import pyutilz.llm.token_counter as mod\nprint(mod._ENCODING_CACHE_MAX_SIZE)\n",
-        env_extra={"PYUTILZ_TOKEN_ENCODING_CACHE_MAX_SIZE": "7"},
-    )
-    assert sized.returncode == 0 and sized.stdout.strip() == "7"
+    def test_a_text_without_a_long_run_is_not_cut(self):
+        encoding = _Encoding("recorder", 1)
+        text = "An ordinary line, as long as you like. " * 5_000
+        tc.count_with(encoding, text)
+        assert encoding.texts == [text]

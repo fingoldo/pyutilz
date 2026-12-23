@@ -7,11 +7,13 @@ import hashlib
 import logging
 import re
 from abc import ABC, abstractmethod
+from collections.abc import Mapping
 from typing import Any, AsyncIterator
 
 from pyutilz.core import jsonlib
 from pyutilz.llm import _progress
 from pyutilz.dev.logginglib import ONCE, log_throttle
+from pyutilz.llm._client_errors import raise_provider_error, status_of
 from pyutilz.llm.exceptions import (
     JSONParsingError,
     LLMRefusalError,
@@ -154,7 +156,8 @@ def normalize_thinking(thinking: bool | str | int | None) -> tuple[bool, str | N
 
     - ``False`` / empty string / ``"off"`` / ``"none"`` / ``"disabled"`` -> ``(False, None)``
     - ``True`` -> ``(True, None)`` (on, provider picks its default effort)
-    - any other non-empty str -> ``(True, str.lower())`` (on with an explicit effort)
+    - any other non-empty str -> ``(True, <the word in lower case, without spaces around it>)`` (on with an explicit effort)
+    - a positive int, a number of tokens -> ``(True, None)``; ``_thinking.thinking_tokens`` and ``thinking_level`` say what it stands for
 
     2026-09-06: the words meaning "off" used to fall through to the effort branch, so
     ``thinking="off"`` produced ``(True, "off")`` -- reasoning ENABLED, at an effort level no
@@ -175,7 +178,7 @@ def normalize_thinking(thinking: bool | str | int | None) -> tuple[bool, str | N
     if thinking is True:
         return (True, None)
     if isinstance(thinking, str):
-        return (True, thinking.lower())
+        return (True, thinking.strip().lower())
     # The annotation admits int precisely because callers do pass one (0 -> (False, None));
     # a narrower `bool | str` made this line read as dead code when it is reached and covered.
     return (bool(thinking), None)
@@ -561,9 +564,27 @@ class LLMProvider(ABC):
             provider_label=self.__class__.__name__,
         )
 
+    #: Constructor keywords besides the model that change what answers or what it is asked, each with its default. The value is kept in ``_<keyword>``.
+    _ROUTE_KEYWORDS: Mapping[str, Any] = {}
+    #: All others, each with the reason why it is not in the key. Every keyword of every provider has to be in one of the two (a test compares them).
+    _ROUTE_EXCLUDED: Mapping[str, str] = {
+        "api_key": "credentials, not routing; must never enter a cache key",  # pragma: allowlist secret -- a reason, not a key
+        "max_concurrent": "client-side concurrency only",
+        "timeout": "client-side limit only",
+        "thinking_display": "how much of the thinking is shown; the answer is the same",
+    }
+
     def _route_payload(self) -> dict[str, Any]:
-        """What decides which upstream answers and how: here the provider class and model; routers extend it."""
-        return {"provider": type(self).__name__, "model": self._pricing_model_id()}
+        """What decides which upstream answers and how: the provider class, the model, and the ``_ROUTE_KEYWORDS`` that are not at their default.
+
+        Leaving out the defaults keeps the key of a plain provider when it gets a new keyword. A router lists all of its options instead.
+        """
+        payload: dict[str, Any] = {"provider": type(self).__name__, "model": self._pricing_model_id()}
+        for name, default in self._ROUTE_KEYWORDS.items():
+            value = getattr(self, f"_{name}", default)
+            if value != default:
+                payload[name] = value
+        return payload
 
     def route_fingerprint(self) -> str:
         """SHA-256 hex digest of ``_route_payload()`` as sorted, compact JSON.
@@ -871,6 +892,23 @@ class LLMProvider(ABC):
             NotImplementedError: provider doesn't expose this via API.
         """
         raise NotImplementedError(f"{self.__class__.__name__} does not expose account limits via API. " "Check the provider's web console.")
+
+    def _estimate_after_failed_count(self, text: str, exc: Exception) -> int:
+        """The count of tiktoken for ``text``, whose count by the vendor failed with ``exc``. A refusal that would come again is raised instead.
+
+        An outage must not block the caller, so it costs only accuracy, with one warning. A revoked key or an unknown model is no outage: swallowed, it reads
+        as a plausible count on every call.
+        """
+        from pyutilz.llm._openai_compat_http import status_is_transient
+        from pyutilz.llm.token_counter import count_tokens
+
+        status = status_of(exc)
+        if status is not None and status >= 400 and not status_is_transient(status):
+            raise_provider_error(exc)
+        name = self._provider_display_name
+        if log_throttle(f"llm.count_tokens:{name}", ONCE):
+            logger.warning("%s count_tokens API failed (%s); falling back to the tiktoken approximation.", name, exc)
+        return count_tokens(text)
 
     @abstractmethod
     async def count_tokens(self, text: str) -> int:

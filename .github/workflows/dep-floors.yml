@@ -8,8 +8,8 @@ name: dependency floors
 # Weekly rather than per-push: floors move only when someone edits pyproject.toml, and a full lowest resolution can drag in old wheels that
 # need building from source.
 #
-# A test that fails on the floor versions gives a warning only, for now: the job exists first to measure how many floors are optimistic. Everything else
-# fails it. With `continue-on-error` on the whole job it was green for as long as the tests could not even start.
+# In the job for Python 3.8 a test that fails on the floor versions gives a warning only, for now: the job exists first to measure how many floors are
+# optimistic. Everything else fails it. With `continue-on-error` on the whole job it was green for as long as the tests could not even start.
 
 on:
   schedule:
@@ -127,3 +127,45 @@ jobs:
             exit 0
           fi
           exit "$status"
+
+  # The extra `llm` has a floor that Python 3.8 cannot check: the Gemini SDK needs 3.10. Its floor was one release too low, one with which the SDK raises
+  # TypeError for every list and dictionary on 3.10. All of these tests pass with the lowest versions, so here a failing test fails the job.
+  lowest-direct-llm:
+    name: LLM providers at declared floors
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7.0.0
+        with:
+          python-version: "3.10"
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884  # v10.3.0
+        with:
+          enable-cache: true
+          cache-dependency-glob: pyproject.toml
+
+      - name: Resolve every direct dependency to its floor
+        # Wheels only: the lowest releases of orjson and numpy are older than Python 3.10 and do not build there, so the first one with a wheel stands for
+        # them. tests/conftest.py imports py_ci_shared, whose pin is in requirements-dev.txt.
+        run: |
+          uv pip install --system --resolution=lowest-direct --only-binary :all: -e ".[llm]"
+          uv pip install --system "pytest>=8" pytest-asyncio pytest-cov pytest-timeout pytest-xdist
+          uv pip install --system -r requirements-dev.txt
+          uv pip list --system
+
+      - name: Tests of the LLM package
+        env:
+          PYTHONUNBUFFERED: "1"
+        run: |
+          pytest tests/llm tests/test_llm*.py tests/test_openai*.py tests/test_gemini*.py tests/test_openrouter*.py tests/test_token_counter.py \
+            -n auto \
+            --no-cov \
+            -p no:randomly \
+            --timeout=900 \
+            --timeout-method=signal \
+            --durations=200

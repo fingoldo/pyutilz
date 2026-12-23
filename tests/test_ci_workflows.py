@@ -57,6 +57,10 @@ def _extras_of(command: str) -> List[str]:
     return found.group(1).split(",")
 
 
+def _version(text: str) -> List[int]:
+    return [int(part) for part in text.split(".")]
+
+
 class TestTheRequiredCheck:
     """``ci-required`` is the one check that a pull request has to pass."""
 
@@ -168,12 +172,22 @@ def test_a_push_does_not_wait_in_the_group_of_the_weekly_run():
 
 
 class TestTheFloors:
-    def test_the_test_tools_are_not_held_to_their_lowest_versions(self):
+    @pytest.mark.parametrize("job", ["lowest-direct", "lowest-direct-llm"])
+    def test_the_test_tools_are_not_held_to_their_lowest_versions(self, job):
         """The lowest pytest is one from 2010, which cannot be installed."""
-        commands = _commands(_jobs()["dep-floors.yml::lowest-direct"])
+        commands = _commands(_jobs()[f"dep-floors.yml::{job}"])
         lowest = [line for line in commands.splitlines() if "--resolution=lowest-direct" in line]
         assert len(lowest) == 1 and "dev" not in _extras_of(lowest[0])
         assert not re.search(r"pytest|requirements-dev", lowest[0])
+
+    def test_the_floors_of_the_llm_packages_are_installed_on_a_python_that_has_them_all(self):
+        """The floor of google-genai has the marker ``python_version >= '3.10'`` and was wrong: no job installed it, and the one on 3.8 could not."""
+        job = _jobs()["dep-floors.yml::lowest-direct-llm"]
+        (python,) = [step["with"]["python-version"] for step in job["steps"] if "actions/setup-python" in step.get("uses", "")]
+        needed = [entry.split("'")[-2] for entry in _pyproject()["project"]["optional-dependencies"]["llm"] if "python_version >=" in entry]
+        assert needed and all(_version(python) >= _version(lowest) for lowest in needed)
+        (line,) = [line for line in _commands(job).splitlines() if "--resolution=lowest-direct" in line]
+        assert "llm" in _extras_of(line)
 
     def test_a_job_that_did_not_do_its_work_is_not_green(self):
         """The audit and the floor tests failed at their first step each week, and ``continue-on-error`` showed both as passed."""

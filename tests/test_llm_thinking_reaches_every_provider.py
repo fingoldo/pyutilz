@@ -129,9 +129,10 @@ class TestGemini:
         response.usage_metadata = types.SimpleNamespace(
             prompt_token_count=3, candidates_token_count=2, thoughts_token_count=1, cached_content_token_count=0, total_token_count=6
         )
-        provider.client.aio.models.generate_content = AsyncMock(return_value=response)
+        generate_content = AsyncMock(return_value=response)
+        provider.client.aio.models.generate_content = generate_content
 
         assert asyncio.run(provider.generate("p", thinking="high")) == "ok"
 
-        config = provider.client.aio.models.generate_content.call_args.kwargs["config"]
+        config = generate_content.call_args.kwargs["config"]
         assert config.thinking_config.thinking_budget == THINKING_BUDGETS["high"]

@@ -136,22 +136,21 @@ class TestGenerateBatchCancelsOrphanedTasks:
 
 class TestTokenCounterModelAwareEncoding:
     def test_model_specific_encoding_used_when_available(self):
-        from pyutilz.llm.token_counter import count_tokens, _encoding_for_model, _HAS_TIKTOKEN
+        tiktoken = pytest.importorskip("tiktoken")
+        from pyutilz.llm.token_counter import count_tokens, _encoding_for_model
 
-        if not _HAS_TIKTOKEN:
-            pytest.skip("tiktoken not installed")
+        if "o200k_base" not in tiktoken.list_encoding_names():
+            pytest.skip("this tiktoken is older than gpt-4o and counts it with cl100k_base")
         enc_gpt4o = _encoding_for_model("gpt-4o")
         assert enc_gpt4o.name == "o200k_base"
         n = count_tokens("hello world", model="gpt-4o")
         assert n > 0
 
     def test_unknown_model_falls_back_to_default(self):
-        from pyutilz.llm.token_counter import count_tokens, _HAS_TIKTOKEN
+        pytest.importorskip("tiktoken")
+        from pyutilz.llm.token_counter import count_tokens
 
-        if not _HAS_TIKTOKEN:
-            pytest.skip("tiktoken not installed")
-        n = count_tokens("hello world", model="totally-unknown-model-xyz")
-        assert n > 0
+        assert count_tokens("hello world", model="totally-unknown-model-xyz") == count_tokens("hello world") == 2
 
 
 class TestLLMTruncationErrorWiring:

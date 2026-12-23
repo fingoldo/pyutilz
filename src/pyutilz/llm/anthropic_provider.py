@@ -5,6 +5,7 @@ from __future__ import annotations
 import threading
 import asyncio
 import logging
+from collections.abc import Mapping
 from typing import Any, ClassVar
 
 from pyutilz.llm.config import get_llm_settings, resolve_api_key
@@ -14,7 +15,7 @@ from pyutilz.llm._pricing import CACHE_WRITE_1H_MULT, CACHE_WRITE_5M_MULT, Prici
 from pyutilz.llm._tls import tls_context
 from pyutilz.llm.base import LLMProvider, PerCallAttr, PerLoopHTTPClient, normalize_thinking
 from pyutilz.llm._thinking import MIN_THINKING_BUDGET, THINKING_BUDGETS  # re-exported: callers import them from here
-from pyutilz.llm._thinking import CLAUDE_EFFORTS, claude_effort
+from pyutilz.llm._thinking import CLAUDE_EFFORT_ORDER, CLAUDE_EFFORTS, claude_effort, thinking_budget, thinking_level
 from pyutilz.llm._claude_models import CLAUDE_MODELS, UNKNOWN_CLAUDE_MODEL, ClaudeModelSpec, claude_model_spec
 from pyutilz.llm.exceptions import LLMProviderError, LLMRefusalError, LLMTruncationError
 
@@ -79,7 +80,7 @@ def uses_adaptive_thinking(model: str) -> bool:
     return claude_model_spec(model, provider_label="Anthropic").adaptive_thinking
 
 
-def anthropic_thinking_field(thinking: bool | str | None, max_tokens: int, *, model: str = "") -> dict[str, Any] | None:
+def anthropic_thinking_field(thinking: bool | str | int | None, max_tokens: int, *, model: str = "") -> dict[str, Any] | None:
     """The ``thinking`` fragment for a Messages request, or None when reasoning is off or cannot fit.
 
     Free-standing because the rule is the same whoever asks: ``AnthropicProvider._thinking_request_field`` delegates
@@ -95,7 +96,7 @@ def anthropic_thinking_field(thinking: bool | str | None, max_tokens: int, *, mo
     different budget than the caller asked for is worse than leaving reasoning off, because the cost shows up on the
     bill either way while the caller believes their setting took effect. The budget is carved OUT of ``max_tokens``,
     so one at or above it would leave no room for the answer and the API would reject the request; ``model`` only
-    names the request in the warnings and picks the shape.
+    names the request in the warnings and picks the shape. A number of tokens is the budget itself, within the same limits.
     """
     enabled, effort = normalize_thinking(thinking)
     if not enabled:
@@ -105,7 +106,7 @@ def anthropic_thinking_field(thinking: bool | str | None, max_tokens: int, *, mo
             claude_effort(effort, model=model)  # warns
             return None
         return {"type": "adaptive"}
-    budget = THINKING_BUDGETS.get("medium" if not effort else effort)
+    budget = thinking_budget(thinking)
     if budget is None:
         logger.warning(
             "Unknown thinking effort %r for %s; leaving extended thinking off. Known: %s",
@@ -122,25 +123,34 @@ def anthropic_thinking_field(thinking: bool | str | None, max_tokens: int, *, mo
             MIN_THINKING_BUDGET,
         )
         return None
-    return {"type": "enabled", "budget_tokens": min(budget, headroom)}
+    fitted = min(max(budget, MIN_THINKING_BUDGET), headroom)
+    if fitted != budget:
+        logger.info(
+            "%s: sending a thinking budget of %d instead of %d (at least %d, and max_tokens=%d has to leave as much for the answer)",
+            model if model else "the request",
+            fitted,
+            budget,
+            MIN_THINKING_BUDGET,
+            max_tokens,
+        )
+    return {"type": "enabled", "budget_tokens": fitted}
 
 
-def anthropic_thinking_request(thinking: bool | str | None, max_tokens: int, *, model: str) -> dict[str, Any]:
+def anthropic_thinking_request(thinking: bool | str | int | None, max_tokens: int, *, model: str) -> dict[str, Any]:
     """Every top-level request field a ``thinking=`` value maps to: ``thinking`` and, where the model takes it,
-    ``output_config.effort``. Empty when reasoning is off or cannot be sent."""
+    ``output_config.effort``. Empty when reasoning is off or cannot be sent. A model that thinks adaptively takes no
+    budget, so a number of tokens becomes the nearest effort there."""
     field = anthropic_thinking_field(thinking, max_tokens, model=model)
     if field is None:
         return {}
     out: dict[str, Any] = {"thinking": field}
-    _enabled, effort = normalize_thinking(thinking)
-    level = claude_effort(effort, model=model)
     spec = claude_model_spec(model, provider_label="Anthropic")
+    levels = spec.effort_levels if spec.effort_levels else CLAUDE_EFFORT_ORDER
+    _enabled, effort = thinking_level(thinking, model, levels) if field["type"] == "adaptive" else normalize_thinking(thinking)
+    level = claude_effort(effort, model=model)
     if level is not None and spec.supports_effort:
         out["output_config"] = {"effort": _supported_effort(level, spec.effort_levels, model)}
     return out
-
-
-_EFFORT_ORDER = ("low", "medium", "high", "xhigh", "max")
 
 
 def _supported_effort(level: str, supported: tuple[str, ...], model: str) -> str:
@@ -150,8 +160,8 @@ def _supported_effort(level: str, supported: tuple[str, ...], model: str) -> str
     """
     if level in supported or not supported:
         return level
-    rank = _EFFORT_ORDER.index(level) if level in _EFFORT_ORDER else len(_EFFORT_ORDER)
-    below = [lvl for lvl in _EFFORT_ORDER[:rank] if lvl in supported]
+    rank = CLAUDE_EFFORT_ORDER.index(level) if level in CLAUDE_EFFORT_ORDER else len(CLAUDE_EFFORT_ORDER)
+    below = [lvl for lvl in CLAUDE_EFFORT_ORDER[:rank] if lvl in supported]
     clamped = below[-1] if below else supported[0]
     logger.info("%s does not take effort %r; sending %r", model, level, clamped)
     return clamped
@@ -253,6 +263,11 @@ class AnthropicProvider(LLMProvider):
     last_rate_limits: PerCallAttr = PerCallAttr(dict)
     last_organization_id: PerCallAttr = PerCallAttr(lambda: None)
 
+    _ROUTE_EXCLUDED: Mapping[str, str] = {
+        **LLMProvider._ROUTE_EXCLUDED,
+        "cache_ttl": "how long the API keeps the prompt; it changes the bill, not the answer",
+    }
+
     def __init__(
         self,
         api_key: str | None = None,
@@ -309,7 +324,7 @@ class AnthropicProvider(LLMProvider):
         """This model's row in the shared Claude table (an unknown model gets the documented fallback and a warning)."""
         return claude_model_spec(getattr(self, "model", "") or "", provider_label="Anthropic")
 
-    def _thinking_request_field(self, thinking: bool | str | None, max_tokens: int) -> dict[str, Any] | None:
+    def _thinking_request_field(self, thinking: bool | str | int | None, max_tokens: int) -> dict[str, Any] | None:
         """The ``thinking`` request fragment for this provider's model, or None when reasoning is off or cannot fit."""
         return anthropic_thinking_field(thinking, max_tokens, model=self.model)
 
@@ -350,7 +365,7 @@ class AnthropicProvider(LLMProvider):
         system: str | None = None,
         temperature: float | None = 0.7,
         max_tokens: int = 0,
-        thinking: bool | str | None = False,
+        thinking: bool | str | int | None = False,
         images: list[str] | None = None,
         json_schema: dict[str, Any] | None = None,
     ) -> str:
@@ -413,7 +428,7 @@ class AnthropicProvider(LLMProvider):
         system: str | None,
         temperature: float | None,
         max_tokens: int,
-        thinking: bool | str | None,
+        thinking: bool | str | int | None,
         images: list[str] | None,
         json_schema: dict[str, Any] | None,
     ) -> dict[str, Any]:
@@ -476,7 +491,7 @@ class AnthropicProvider(LLMProvider):
         """The model's own output ceiling from the Claude table: Anthropic requires ``max_tokens``, and this is the documented value."""
         return self.max_output_tokens
 
-    async def _create_with_learned_repairs(self, kwargs: dict[str, Any], thinking: bool | str | None = False) -> Any:
+    async def _create_with_learned_repairs(self, kwargs: dict[str, Any], thinking: bool | str | int | None = False) -> Any:
         """Send the request, repairing (once each) a rejected ``temperature`` and a rejected thinking mode.
 
         The thinking repair is the table's safety net: a model the table has in the wrong mode, or a new one it does
@@ -635,8 +650,6 @@ class AnthropicProvider(LLMProvider):
         org = lower.get("anthropic-organization-id")
         self.last_organization_id = org if isinstance(org, str) else None
 
-    _count_tokens_fallback_warned = False
-
     async def count_tokens(
         self,
         text: str,
@@ -650,7 +663,7 @@ class AnthropicProvider(LLMProvider):
         and prompt-fits-in-context calculations need the real number.
 
         Falls back to tiktoken on a transient failure (connection, timeout, 429, 5xx) so an outage does not block
-        calling code, with a WARNING the first time. A permanent 4xx (bad key, unknown model, malformed request) is
+        calling code, with a WARNING the first time. A permanent refusal (bad key, unknown model, malformed request) is
         RAISED: it used to be swallowed at DEBUG, so a wrong model ID or a revoked key read as a plausible count.
         """
         try:
@@ -661,14 +674,7 @@ class AnthropicProvider(LLMProvider):
             result = await self.client.messages.count_tokens(**kwargs)
             return int(result.input_tokens)
         except Exception as exc:
-            status = getattr(exc, "status_code", None)
-            if isinstance(status, int) and 400 <= status < 500 and status not in (408, 409, 429):
-                raise
-            if not type(self)._count_tokens_fallback_warned:
-                type(self)._count_tokens_fallback_warned = True
-                logger.warning("Anthropic count_tokens API failed (%s); falling back to the tiktoken approximation.", exc)
-            from pyutilz.llm.token_counter import count_tokens
-            return count_tokens(text)
+            return self._estimate_after_failed_count(text, exc)
 
     async def get_account_credits(self) -> dict:
         """Always raise ``NotImplementedError``: Anthropic exposes no public API for remaining balance on regular API keys."""

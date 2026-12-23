@@ -154,7 +154,7 @@ class StreamingMixin(StreamAttemptsMixin):
         temperature: float | None = 0.7,
         max_tokens: int = 0,
         json_mode: bool = False,
-        thinking: bool | str | None = None,
+        thinking: bool | str | int | None = None,
         json_schema: dict[str, Any] | None = None,
         images: list[str] | None = None,
         tools: list[dict[str, Any]] | None = None,

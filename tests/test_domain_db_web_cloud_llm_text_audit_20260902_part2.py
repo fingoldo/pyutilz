@@ -322,8 +322,7 @@ def test_f58_encoding_cache_survives_concurrent_mutation():
     as a spurious failure inside a token-budget computation."""
     from pyutilz.llm import token_counter as tc
 
-    if not tc._HAS_TIKTOKEN:
-        pytest.skip("tiktoken not installed")
+    pytest.importorskip("tiktoken")
     errors = []
 
     def worker(n):

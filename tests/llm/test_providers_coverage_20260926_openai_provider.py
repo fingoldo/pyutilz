@@ -55,3 +55,16 @@ class TestProv13Prov14OpenAIAccounting:
         with caplog.at_level(logging.WARNING):
             p._input_cost_per_1m("zzz-unknown")
         assert any("unknown" in r.getMessage() for r in caplog.records)
+
+
+def test_the_first_snapshot_of_gpt_4o_has_its_own_row() -> None:
+    """It cost twice as much for input and half as much again for output, and wrote a quarter as much. The later snapshots are gpt-4o itself."""
+    from pyutilz.llm.openai_provider import OpenAIProvider
+
+    def facts(model: str) -> tuple[float, float, float, int | None]:
+        provider = OpenAIProvider(api_key="k", model=model)
+        price = provider._resolve_pricing(model)
+        return price.input, price.output, provider._cache_hit_cost_per_1m(model), provider.max_output_tokens
+
+    assert facts("gpt-4o-2024-05-13") == (5.0, 15.0, 5.0, 4_096)
+    assert facts("gpt-4o-2024-08-06") == facts("gpt-4o-2024-11-20") == facts("gpt-4o") == (2.5, 10.0, 1.25, 16_384)

@@ -13,7 +13,7 @@ from typing import Any, NoReturn
 
 from pyutilz.llm.exceptions import LLMProviderError
 
-__all__ = ["as_provider_error", "raise_provider_error"]
+__all__ = ["as_provider_error", "raise_provider_error", "status_of"]
 
 #: Top-level packages whose exceptions tell about a request to a provider.
 _CLIENT_PACKAGES = frozenset({"httpx", "httpcore", "anthropic", "google", "openai", "aiohttp"})
@@ -30,7 +30,7 @@ def as_provider_error(exc: Exception) -> Exception:
     if isinstance(exc, LLMProviderError) or not _is_client_error(cls):
         return exc
     error = _restored(_joint_class(cls), exc.args, exc.__dict__)
-    status = _status_of(exc)
+    status = status_of(exc)
     error.__dict__["original"] = exc
     error.__dict__.setdefault("message", str(exc))
     error.__dict__.setdefault("details", {} if status is None else {"status_code": status})
@@ -52,7 +52,7 @@ def _is_client_error(cls: type) -> bool:
     return issubclass(cls, _CONNECTION_ERRORS) or any(base.__module__.partition(".")[0] in _CLIENT_PACKAGES for base in cls.__mro__)
 
 
-def _status_of(exc: Exception) -> int | None:
+def status_of(exc: Exception) -> int | None:
     """The HTTP status of the reply behind ``exc``: httpx keeps it on the response, the SDK of Anthropic on the error, that of Google as ``code``."""
     candidates = (getattr(getattr(exc, "response", None), "status_code", None), getattr(exc, "status_code", None), getattr(exc, "code", None))
     return next((value for value in candidates if isinstance(value, int) and not isinstance(value, bool)), None)

@@ -13,6 +13,7 @@ from __future__ import annotations
 import logging
 from typing import Any, Dict, List, Mapping, Optional, Sequence
 
+from ._tls import lookup_client
 from .openrouter_speech import BASE_URL, _GENERATION_ID_RE
 
 httpx: Any
@@ -79,9 +80,9 @@ def fetch_generation_metadata(generation_id: str, api_key: str, client: Any = No
     if client is None and httpx is None:
         logger.warning("generation metadata skipped: httpx is not installed")
         return None
-    http = client if client is not None else httpx.Client(timeout=_TIMEOUT_S)
     try:
-        resp = http.get(f"{BASE_URL}/generation", params={"id": generation_id}, headers={"Authorization": f"Bearer {api_key}"})
+        with lookup_client(client, timeout=_TIMEOUT_S) as http:
+            resp = http.get(f"{BASE_URL}/generation", params={"id": generation_id}, headers={"Authorization": f"Bearer {api_key}"})
         resp.raise_for_status()
         body = resp.json()
         data = body.get("data") if isinstance(body, dict) else None
@@ -94,6 +95,3 @@ def fetch_generation_metadata(generation_id: str, api_key: str, client: Any = No
     except Exception as exc:  # best-effort: a failed lookup is logged and never stops a run
         logger.warning("generation metadata lookup failed for %s (%s: %s)", generation_id, type(exc).__name__, exc)
         return None
-    finally:
-        if client is None:
-            http.close()

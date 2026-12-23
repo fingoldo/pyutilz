@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import re
+from collections.abc import Mapping
 from typing import Any
 
 from pyutilz.llm.config import get_llm_settings, resolve_api_key
@@ -177,6 +178,9 @@ class GeminiProvider(LLMProvider):
     last_function_calls: PerCallAttr = PerCallAttr(list)
     last_all_candidates: PerCallAttr = PerCallAttr(list)
     last_cached_content_tokens: PerCallAttr = PerCallAttr(lambda: 0)
+
+    # A stored document stands in front of the prompt, and more candidates are a bigger request with a bigger bill.
+    _ROUTE_KEYWORDS: Mapping[str, Any] = {"cached_content": None, "candidate_count": 1}
 
     def __init__(
         self,
@@ -624,7 +628,8 @@ class GeminiProvider(LLMProvider):
         Makes a network call to the Gemini API. Falls back to tiktoken on any
         transient API failure so a temporary outage doesn't block calling
         code (cl100k_base diverges from Gemini's tokenizer but is a usable
-        estimate for budgeting).
+        estimate for budgeting), with a WARNING the first time. A permanent refusal
+        (bad key, unknown model) is raised, as in ``AnthropicProvider.count_tokens``.
         """
         try:
             result = await self.client.aio.models.count_tokens(
@@ -635,9 +640,7 @@ class GeminiProvider(LLMProvider):
                 raise ValueError("Gemini count_tokens returned no total_tokens")
             return int(result.total_tokens)
         except Exception as exc:
-            logger.debug("Gemini count_tokens API failed (%s); falling back to tiktoken.", exc)
-            from pyutilz.llm.token_counter import count_tokens
-            return count_tokens(text)
+            return self._estimate_after_failed_count(text, exc)
 
     async def get_account_credits(self) -> dict:
         """Not supported for Gemini: always raises NotImplementedError since account balance lives in GCP Cloud Billing, not the Gemini API."""

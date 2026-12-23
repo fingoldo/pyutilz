@@ -19,7 +19,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from pyutilz.llm.token_counter import count_tokens
+from pyutilz.llm.token_counter import count_tokens, count_with
 
 tiktoken: Any
 try:
@@ -45,8 +45,7 @@ def num_tokens_from_string(string: str, encoding_name: str) -> int:
     if encoding_name == "cl100k_base":
         return count_tokens(string)
     _require_tiktoken()
-    encoding = tiktoken.get_encoding(encoding_name)
-    return len(encoding.encode(string))
+    return count_with(tiktoken.get_encoding(encoding_name), string)
 
 
 def num_tokens_from_messages(messages: list[dict], model: str = "gpt-3.5-turbo-0613") -> int:
@@ -58,7 +57,7 @@ def num_tokens_from_messages(messages: list[dict], model: str = "gpt-3.5-turbo-0
 
     Non-string ``value`` entries (e.g. a structured tool-call payload) are
     coerced to ``str`` before encoding so a non-str content field does not
-    crash ``encoding.encode``.
+    crash the encoder.
     """
     _require_tiktoken()
     try:
@@ -72,7 +71,7 @@ def num_tokens_from_messages(messages: list[dict], model: str = "gpt-3.5-turbo-0
         for key, value in message.items():
             if not isinstance(value, str):
                 value = str(value)
-            num_tokens += len(encoding.encode(value))
+            num_tokens += count_with(encoding, value)
             if key == "name":  # if there's a name, the role is omitted
                 num_tokens += -1  # role is always required and always 1 token
     num_tokens += 2  # every reply is primed with <im_start>assistant

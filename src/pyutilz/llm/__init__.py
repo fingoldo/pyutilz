@@ -121,4 +121,11 @@ __all__ = [
     "clear_llm_settings_cache",
     "num_tokens_from_messages",
     "num_tokens_from_string",
+    "OpenRouterSpeech",
+    "SpeechRequest",
+    "SpeechResult",
+    "SpeechAccounting",
+    "SpeechError",
+    "SpeechInputError",
+    "fetch_generation_metadata",
 ]

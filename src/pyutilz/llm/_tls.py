@@ -1,10 +1,12 @@
-"""One TLS context for all HTTP clients of this package."""
+"""One TLS context for all HTTP clients of this package, and the client of a single lookup."""
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import os
 import ssl
+from typing import Any, Iterator
 
 
 def tls_context() -> ssl.SSLContext:
@@ -22,3 +24,19 @@ def _context_for(_cert_file: str | None, _cert_dir: str | None) -> ssl.SSLContex
     import httpx
 
     return httpx.create_ssl_context()
+
+
+@contextlib.contextmanager
+def lookup_client(client: Any, **options: Any) -> Iterator[Any]:
+    """``client`` as it is, or when it is None a new ``httpx.Client`` with ``options``, closed at the end.
+
+    A lookup that must not raise enters it inside its ``try``: no client can be made while the environment names a proxy or a certificate file that httpx
+    cannot use.
+    """
+    if client is not None:
+        yield client
+        return
+    import httpx
+
+    with contextlib.closing(httpx.Client(verify=tls_context(), **options)) as own:
+        yield own

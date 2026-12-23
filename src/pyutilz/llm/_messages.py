@@ -17,8 +17,10 @@ import contextlib
 import logging
 import shutil
 import tempfile
+from collections.abc import Container
 from pathlib import Path
 from typing import Any, Iterator
+from urllib.parse import unquote_to_bytes
 
 logger = logging.getLogger(__name__)
 
@@ -38,6 +40,58 @@ def _report_dropped(dropped: list[str], total: int, provider: str) -> None:
     logger.warning("%s: %d of %d image(s) not sent -- %s", provider, len(dropped), total, "; ".join(sorted(set(dropped))))
 
 
+#: Names in use for an image type that is registered under another one. The APIs do not know them.
+_IMAGE_TYPE_ALIASES = {"image/jpg": "image/jpeg", "image/pjpeg": "image/jpeg", "image/x-png": "image/png"}
+
+#: The image types that the APIs take, from the documentation of each (2026-12-23). A request with another one is refused as a whole.
+_ANTHROPIC_IMAGE_TYPES = frozenset({"image/jpeg", "image/png", "image/gif", "image/webp"})
+_GEMINI_IMAGE_TYPES = frozenset({"image/jpeg", "image/png", "image/webp", "image/heic", "image/heif"})
+
+
+def _is_data_uri(url: str) -> bool:
+    """Whether ``url`` has the scheme ``data``, which may be written in capitals like any other."""
+    return url[:5].lower() == "data:"
+
+
+def parse_data_uri(url: str) -> tuple[str, bytes] | None:
+    """The media type and the content of a ``data:`` URI, or None if it is not one or is malformed.
+
+    The type comes back in lower case and under its registered name. The payload may be base64, also with line breaks or without its padding, or
+    percent-encoded text, in which SVG images are often written.
+
+    Shared by every provider, because each of the APIs wants the same two pieces in a different envelope, and parsing the URI once for each invites several
+    slightly different notions of "malformed".
+    """
+    header, comma, payload = url[5:].partition(",")
+    media_type, *parameters = (part.strip().lower() for part in header.split(";"))
+    if not (_is_data_uri(url) and media_type and comma):
+        return None
+    content = unquote_to_bytes(payload)
+    if parameters and parameters[-1] == "base64":
+        compact = b"".join(content.split())
+        try:
+            content = base64.b64decode(compact + b"=" * (-len(compact) % 4), validate=True)
+        except ValueError:  # best-effort: None is the answer for a malformed URI, and the caller warns that the image is left out
+            return None
+    return (_IMAGE_TYPE_ALIASES.get(media_type, media_type), content) if content else None
+
+
+def _base64(content: bytes) -> str:
+    """``content`` in the form in which it stands in a JSON body."""
+    return base64.b64encode(content).decode("ascii")
+
+
+def _inline_image(url: str, allowed: Container[str] | None, dropped: list[str]) -> tuple[str, bytes] | None:
+    """The type and the content of a ``data:`` URI that can be sent, of any type if ``allowed`` is None. For any other the reason is added to ``dropped``."""
+    image = parse_data_uri(url)
+    if image is None:
+        dropped.append("a malformed data URI")
+    elif allowed is not None and image[0] not in allowed:
+        dropped.append(f"an image of the unsupported type {image[0][:40]!r}")
+        return None
+    return image
+
+
 def build_chat_messages(
     prompt: str,
     system: str | None = None,
@@ -48,7 +102,8 @@ def build_chat_messages(
     ``images`` are URLs or ``data:`` URIs. Given any, the user message's ``content`` becomes the
     OpenAI multimodal LIST form (one text part, then one ``image_url`` part each) that OpenRouter and
     every OpenAI-compatible vision endpoint accept; a ``data:image/png;base64,...`` URI is inlined,
-    so there is no upload step and no public URL is needed.
+    so there is no upload step and no public URL is needed. A malformed one is dropped with a warning,
+    and any other is sent in this form, whatever its own was. Which types a model takes is up to the model.
 
     With ``images=None`` the body is byte-identical to the pre-vision one -- ``content`` stays a
     plain string. That is load-bearing: a model without vision rejects the list form outright, and
@@ -63,8 +118,16 @@ def build_chat_messages(
         messages.append({"role": "system", "content": system})
     if images:
         content: list[dict[str, Any]] = [{"type": "text", "text": prompt}]
-        content.extend({"type": "image_url", "image_url": {"url": url}} for url in images)
-        messages.append({"role": "user", "content": content})
+        dropped: list[str] = []
+        for url in images:
+            address: str | None = url
+            if _is_data_uri(url):
+                image = _inline_image(url, None, dropped)
+                address = None if image is None else f"data:{image[0]};base64,{_base64(image[1])}"
+            if address is not None:
+                content.append({"type": "image_url", "image_url": {"url": address}})
+        _report_dropped(dropped, len(images), "OpenAI-compatible")
+        messages.append({"role": "user", "content": content if len(content) > 1 else prompt})
     else:
         messages.append({"role": "user", "content": prompt})
     return messages
@@ -86,7 +149,8 @@ def build_anthropic_content(prompt: str, images: list[str] | None = None) -> str
     model's attention.
 
     A ``data:`` URI is split into its media type and payload. Anything else is passed as a URL
-    block; a malformed entry is DROPPED with a warning rather than sent, because one bad attachment
+    block; a malformed entry, and an image of a type that the API does not take, is DROPPED with a
+    warning rather than sent, because one bad attachment
     must not 400 the whole evaluation -- the letter is still worth writing without that picture.
     """
     if not images:
@@ -94,35 +158,16 @@ def build_anthropic_content(prompt: str, images: list[str] | None = None) -> str
     content: list[dict[str, Any]] = [{"type": "text", "text": prompt}]
     dropped: list[str] = []
     for url in images:
-        if url.startswith("data:"):
-            split = split_data_uri(url)
-            if split is None:
-                dropped.append("a malformed data URI")
-                continue
-            media_type, payload = split
-            content.append({"type": "image", "source": {"type": "base64", "media_type": media_type, "data": payload}})
-        elif url.startswith(("http://", "https://")):
+        if _is_data_uri(url):
+            image = _inline_image(url, _ANTHROPIC_IMAGE_TYPES, dropped)
+            if image is not None:
+                content.append({"type": "image", "source": {"type": "base64", "media_type": image[0], "data": _base64(image[1])}})
+        elif url.lower().startswith(("http://", "https://")):
             content.append({"type": "image", "source": {"type": "url", "url": url}})
         else:
             dropped.append("a reference that is neither a data URI nor an http URL")
     _report_dropped(dropped, len(images), "Anthropic")
     return content if len(content) > 1 else prompt
-
-
-def split_data_uri(url: str) -> "tuple[str, str] | None":
-    """`(media_type, base64_payload)` for a ``data:`` URI, or None if it is not one or is malformed.
-
-    Shared by every provider that has to inline image bytes, because each of the three APIs wants
-    the same two pieces in a different envelope and parsing the URI three times invites three
-    slightly different notions of "malformed".
-    """
-    if not url.startswith("data:"):
-        return None
-    header, _, payload = url.partition(",")
-    media_type = header[5:].split(";", 1)[0]
-    if not payload or not media_type.startswith("image/"):
-        return None
-    return media_type, payload
 
 
 def build_gemini_parts(prompt: str, images: "list[str] | None" = None) -> "str | list[Any]":
@@ -139,24 +184,17 @@ def build_gemini_parts(prompt: str, images: "list[str] | None" = None) -> "str |
     """
     if not images:
         return prompt
-    import base64
-
     from google.genai import types
 
     parts: list[Any] = [types.Part.from_text(text=prompt)]
     dropped: list[str] = []
     for url in images:
-        split = split_data_uri(url)
-        if split is None:
+        if not _is_data_uri(url):
             dropped.append("a reference Gemini cannot inline (it takes image BYTES)")
             continue
-        media_type, payload = split
-        try:
-            raw = base64.b64decode(payload)
-        except Exception:  # a malformed part is dropped, never fatal
-            dropped.append("an image whose base64 payload will not decode")
-            continue
-        parts.append(types.Part.from_bytes(data=raw, mime_type=media_type))
+        image = _inline_image(url, _GEMINI_IMAGE_TYPES, dropped)
+        if image is not None:
+            parts.append(types.Part.from_bytes(data=image[1], mime_type=image[0]))
     _report_dropped(dropped, len(images), "Gemini")
     return parts if len(parts) > 1 else prompt
 
@@ -165,7 +203,6 @@ def build_gemini_parts(prompt: str, images: "list[str] | None" = None) -> "str |
 _IMAGE_EXTENSIONS: dict[str, str] = {
     "image/png": "png",
     "image/jpeg": "jpg",
-    "image/jpg": "jpg",
     "image/gif": "gif",
     "image/webp": "webp",
     "image/bmp": "bmp",
@@ -200,26 +237,18 @@ def images_on_disk(images: list[str] | None) -> Iterator[tuple[str, list[Path]]]
     dropped: list[str] = []
     try:
         for index, url in enumerate(images):
-            split = split_data_uri(url)
-            if split is None:
+            if not _is_data_uri(url):
                 dropped.append("a reference that cannot be written as a file")
                 continue
-            media_type, payload = split
-            try:
-                raw = base64.b64decode(payload)
-            except Exception:  # a malformed part is dropped, never fatal
-                dropped.append("an image whose base64 payload will not decode")
+            image = _inline_image(url, _IMAGE_EXTENSIONS, dropped)
+            if image is None:
                 continue
             # The extension comes from an allowlist, never from the URI. The media type is caller data, and
             # ``image/x/../../name`` used to become a path that escaped the temp dir and outlived the call.
-            extension = _IMAGE_EXTENSIONS.get(media_type.lower())
-            if extension is None:
-                dropped.append("an image of an unsupported media type")
-                continue
-            path = directory / f"attachment_{index + 1}.{extension}"
+            path = directory / f"attachment_{index + 1}.{_IMAGE_EXTENSIONS[image[0]]}"
             if path.resolve().parent != directory.resolve():  # pragma: no cover - unreachable with allowlisted names
                 raise ValueError(f"refusing to write an attachment outside {directory}")
-            path.write_bytes(raw)
+            path.write_bytes(image[1])
             written.append(path)
         _report_dropped(dropped, len(images), "claude-code")
         if not written:

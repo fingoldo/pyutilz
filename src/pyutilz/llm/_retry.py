@@ -173,10 +173,14 @@ def _stop_policy(retry_state: Any) -> bool:
 
 
 def _next_pause(retry_state: Any, exc: BaseException | None) -> float:
-    """Seconds until the next attempt: the planned pause, or the one that the server asks for (tenacity before 8.3 does not tell what it has planned)."""
+    """Seconds until the next attempt: the planned pause, or the one that the server asks for."""
     planned = getattr(retry_state, "upcoming_sleep", None)
+    if planned is None:
+        # tenacity before 8.3 plans the pause after this decision, so it is worked out here. Only the random part of the real one can differ.
+        wait = getattr(getattr(retry_state, "retry_object", None), "wait", None)
+        planned = wait(retry_state) if callable(wait) else 0.0
     requested = requested_pause(exc)
-    return max(planned if isinstance(planned, (int, float)) else 0.0, 0.0 if requested is None else requested)
+    return max(float(planned), 0.0 if requested is None else requested)
 
 
 def _over_the_deadline(retry_state: Any, exc: BaseException | None) -> bool:

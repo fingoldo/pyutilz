@@ -4,8 +4,9 @@ Downstream response caches and benchmark ledgers key on it (glossum ``response_c
 ``provider_identity``), so two providers that could be served by different upstreams, quantisations, plugins or
 request extras must never share a key, while two identically configured ones always do.
 
-The contract is enforced by a meta test: every ``OpenRouterProvider.__init__`` keyword is either in
-:data:`_ROUTE_FINGERPRINT_ATTRS` or in :data:`_ROUTE_FINGERPRINT_EXCLUDED` with a reason. A new routing knob
+The contract is enforced by a test, for this provider as for all others (``LLMProvider._ROUTE_KEYWORDS``): every
+``OpenRouterProvider.__init__`` keyword is either in :data:`_ROUTE_FINGERPRINT_ATTRS` or in
+:data:`_ROUTE_FINGERPRINT_EXCLUDED` with a reason. A new routing knob
 added to the constructor therefore fails that test until someone decides which side it belongs on, instead of
 silently pooling cache entries across routes.
 """
@@ -69,9 +70,20 @@ def route_plain(value: Any, *, mapping: bool = False) -> Any:
     return value
 
 
+def route_values(arguments: Mapping[str, Any]) -> dict[str, Any]:
+    """The routing keywords among the constructor's ``arguments``, copied to the last nested value.
+
+    A list or a dict that the caller goes on using must change neither the key of this provider nor what it sends.
+    """
+    return {name: route_plain(arguments[name], mapping=name in _MAPPING_KWARGS) for name in _ROUTE_FINGERPRINT_ATTRS}
+
+
 class OpenRouterRouteMixin:
     """Supplies the OpenRouter-specific route payload; ``LLMProvider.route_fingerprint`` digests it."""
 
+    # No defaults here: `_route_payload` lists every keyword, set or not, as the keys in existing caches do.
+    _ROUTE_KEYWORDS: Mapping[str, Any] = dict.fromkeys(_ROUTE_FINGERPRINT_ATTRS)
+    _ROUTE_EXCLUDED: Mapping[str, str] = _ROUTE_FINGERPRINT_EXCLUDED
     model_name: str
     _route_kwargs: dict[str, Any]
 

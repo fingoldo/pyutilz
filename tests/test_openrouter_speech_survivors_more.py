@@ -14,6 +14,7 @@ import httpx
 import pytest
 
 from pyutilz.llm import openrouter_speech as sp
+from pyutilz.llm._tls import tls_context
 from pyutilz.llm.openrouter_speech import SpeechError, SpeechRequest, SpeechResult
 
 _RealClient = httpx.Client
@@ -266,10 +267,12 @@ class TestFetchCredits:
         sp.fetch_credits("KEY", client=_recording_client(self._handler([]), closed))
         assert closed == []
 
-    def test_an_owned_client_is_built_with_the_timeout_and_auth_header_and_closed(self, client_factory):
-        made, closed = client_factory(self._handler([]))
+    def test_an_owned_client_has_the_timeout_sends_the_key_and_is_closed(self, client_factory):
+        seen = []
+        made, closed = client_factory(self._handler(seen))
         sp.fetch_credits("KEY")
-        assert made == [{"timeout": 15.0, "headers": {"Authorization": "Bearer KEY"}}]
+        assert made == [{"timeout": 15.0, "verify": tls_context()}]
+        assert seen[0].headers["Authorization"] == "Bearer KEY"
         assert closed == [1]
 
     def test_without_httpx_and_without_a_client_there_is_no_balance(self, monkeypatch):
@@ -314,10 +317,12 @@ class TestFetchGenerationProvider:
         sp.fetch_generation_provider("gen-1", "KEY", client=_recording_client(self._handler([]), closed))
         assert closed == []
 
-    def test_an_owned_client_is_built_with_the_timeout_and_auth_header_and_closed(self, client_factory):
-        made, closed = client_factory(self._handler([]))
+    def test_an_owned_client_has_the_timeout_sends_the_key_and_is_closed(self, client_factory):
+        seen = []
+        made, closed = client_factory(self._handler(seen))
         sp.fetch_generation_provider("gen-1", "KEY")
-        assert made == [{"timeout": 15.0, "headers": {"Authorization": "Bearer KEY"}}]
+        assert made == [{"timeout": 15.0, "verify": tls_context()}]
+        assert seen[0].headers["Authorization"] == "Bearer KEY"
         assert closed == [1]
 
     def test_without_httpx_and_without_a_client_there_is_no_lookup(self, monkeypatch):
@@ -344,7 +349,7 @@ class TestCatalogueFetch:
         made, closed = client_factory(self._handler([]))
         out = sp._fetch_speech_catalogue(None, sp.BASE_URL)
         assert list(out) == ["m"]
-        assert made == [{"timeout": 15.0}]
+        assert made == [{"timeout": 15.0, "verify": tls_context()}]
         assert closed == [1]
 
     def test_a_caller_supplied_client_is_not_closed(self):

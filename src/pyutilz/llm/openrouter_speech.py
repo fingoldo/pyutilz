@@ -30,6 +30,7 @@ import time
 from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Dict, Mapping, Optional, Sequence, Set, Tuple, Type
 
+from ._tls import lookup_client
 from .exceptions import LLMProviderError
 
 httpx: Any
@@ -506,17 +507,14 @@ def _fetch_speech_catalogue(client: Any, base_url: str = BASE_URL) -> Optional[D
     if client is None and httpx is None:
         logger.warning("httpx is not installed (optional extra 'llm'); speech prices are unknown")
         return None
-    http = client if client is not None else httpx.Client(timeout=15.0)
     try:
-        resp = http.get(f"{base_url}/models", params={"output_modalities": "speech"})
+        with lookup_client(client, timeout=15.0) as http:
+            resp = http.get(f"{base_url}/models", params={"output_modalities": "speech"})
         resp.raise_for_status()
         return {m["id"]: m for m in resp.json().get("data", ()) if "id" in m}
     except Exception as exc:  # best-effort: an outage leaves prices unknown (cost_usd None, counted), it must not stop synthesis
         logger.warning("speech catalogue fetch failed (%s: %s); costs will be reported as unknown", type(exc).__name__, exc)
         return None
-    finally:
-        if client is None:
-            http.close()
 
 
 def fetch_credits(api_key: str, client: Any = None) -> Optional[Dict[str, float]]:
@@ -526,9 +524,9 @@ def fetch_credits(api_key: str, client: Any = None) -> Optional[Dict[str, float]
     """
     if client is None and httpx is None:
         return None
-    http = client if client is not None else httpx.Client(timeout=15.0, headers={"Authorization": f"Bearer {api_key}"})
     try:
-        resp = http.get(f"{BASE_URL}/credits", headers={"Authorization": f"Bearer {api_key}"})
+        with lookup_client(client, timeout=15.0) as http:
+            resp = http.get(f"{BASE_URL}/credits", headers={"Authorization": f"Bearer {api_key}"})
         resp.raise_for_status()
         data = resp.json()["data"]
         total, used = float(data["total_credits"]), float(data["total_usage"])
@@ -536,9 +534,6 @@ def fetch_credits(api_key: str, client: Any = None) -> Optional[Dict[str, float]
     except Exception as exc:  # best-effort: a failed balance check is logged by the caller and never stops a run
         logger.warning("balance check failed (%s: %s)", type(exc).__name__, exc)
         return None
-    finally:
-        if client is None:
-            http.close()
 
 
 def fetch_generation_provider(generation_id: str, api_key: str, client: Any = None) -> Optional[Dict[str, str]]:
@@ -552,9 +547,9 @@ def fetch_generation_provider(generation_id: str, api_key: str, client: Any = No
         return None
     if client is None and httpx is None:
         return None
-    http = client if client is not None else httpx.Client(timeout=15.0, headers={"Authorization": f"Bearer {api_key}"})
     try:
-        resp = http.get(f"{BASE_URL}/generation", params={"id": generation_id}, headers={"Authorization": f"Bearer {api_key}"})
+        with lookup_client(client, timeout=15.0) as http:
+            resp = http.get(f"{BASE_URL}/generation", params={"id": generation_id}, headers={"Authorization": f"Bearer {api_key}"})
         resp.raise_for_status()
         data = resp.json()["data"]
         provider = str(data.get("provider_name") or "")
@@ -564,9 +559,6 @@ def fetch_generation_provider(generation_id: str, api_key: str, client: Any = No
     except Exception as exc:  # best-effort: a failed lookup is logged and never stops a run
         logger.warning("generation lookup failed (%s: %s)", type(exc).__name__, exc)
         return None
-    finally:
-        if client is None:
-            http.close()
 
 
 def _warn_if_expiring(model: str, entry: Mapping[str, Any]) -> None:

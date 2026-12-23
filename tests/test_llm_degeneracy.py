@@ -2,7 +2,14 @@
 
 from __future__ import annotations
 
+import random
+import re
+
+import pytest
+
+from pyutilz.llm._progress import TAIL_CHARS
 from pyutilz.llm.degeneracy import DegeneracyThresholds, degeneracy_report, repetition_loop
+from tests.timing_support import best_seconds
 
 
 def test_an_honest_extraction_is_not_flagged_and_the_report_says_what_it_measured() -> None:
@@ -61,3 +68,75 @@ def test_structured_but_varied_output_is_not_a_loop() -> None:
 def test_short_text_is_never_a_loop() -> None:
     assert repetition_loop("Hmm. " * 10) is None
     assert repetition_loop("") is None
+
+
+@pytest.mark.parametrize("cut", ["", "H", "Hm", "Hmm", "Hmm."])
+def test_a_loop_is_found_when_the_stream_ends_inside_a_unit(cut: str) -> None:
+    unit = repetition_loop("Hmm. " * 400 + cut)
+    assert unit is not None
+    assert sorted(unit.replace(" ", "")) == sorted("Hmm.")
+
+
+#: Loops that are mostly whitespace, each with the unit that is reported.
+PADDED = {
+    "newlines": ("\n" * 5_000, "\n"),
+    "spaces": (" " * 5_000, " "),
+    "indentation": ("\n                " * 300, " "),
+    "indented row": ('            "value": 0,\n' * 300, ' "value": 0,'),
+    "padded table row": ("| x                                        | 0        |\n" * 200, " | x | 0 |"),
+    "line between blank lines": ("ok\n\n\n\n\n\n\n\n\n\n" * 1_000, " ok"),
+}
+
+
+@pytest.mark.parametrize("min_span", [300, 1_200])
+@pytest.mark.parametrize("name", list(PADDED))
+def test_whitespace_belongs_to_the_loop(name: str, min_span: int) -> None:
+    """The text was shortened first and measured then, so a loop that is mostly indentation or padding never got long enough."""
+    text, unit = PADDED[name]
+    assert repetition_loop(f"The answer:{text}", min_span=min_span) == unit
+    assert repetition_loop(f"The answer:{text}"[-TAIL_CHARS:], min_span=min_span) == unit, "what StreamProgress keeps is enough"
+
+
+@pytest.mark.parametrize("min_span", [300, 1_200])
+def test_a_loop_has_to_cover_the_span(min_span: int) -> None:
+    before = "The rows of the table follow. "
+    row = "| x       | 0  |\n"
+    assert repetition_loop(before + row * (min_span // len(row) - 1), min_span=min_span) is None
+    assert repetition_loop(before + row * (min_span // len(row) + 1), min_span=min_span) == " | x | 0 |"
+
+
+def test_whitespace_after_an_answer_is_a_loop_only_when_it_goes_on() -> None:
+    assert repetition_loop("A whole answer." + "\n" * 1_199) is None
+    assert repetition_loop("A whole answer." + "\n" * 1_200) == "\n"
+
+
+def _by_backtracking(tail: str, min_span: int) -> str | None:
+    """The rule in its first form: a slow regular expression, exact for a text whose whitespace needs no shortening."""
+    match = re.search(r"(.{1,80}?)(?:\1){12,}\Z", tail, re.DOTALL)
+    return match.group(1) if match is not None and match.end() - match.start() >= min_span else None
+
+
+def test_the_answers_are_those_of_the_regular_expression() -> None:
+    """On random ends of a text: with a loop and without one, broken off inside a unit, and with units that contain a smaller loop."""
+    rng = random.Random(20261223)
+    found = 0
+    for _ in range(300):
+        unit = "".join(rng.choice("ab.") for _ in range(rng.choice([1, 2, 3, 7, 20, 79, 80, 81])))
+        before = "".join(rng.choice("abc.") for _ in range(rng.randrange(60)))
+        text = before + unit * rng.randrange(1, 40) + unit[: rng.randrange(len(unit) + 1)] + rng.choice(["", "", "", "c"])
+        min_span = rng.choice([50, 150, 400])
+        expected = _by_backtracking(text, min_span) if len(text) >= min_span else None
+        assert repetition_loop(text, min_span=min_span) == expected, (text, min_span)
+        found += expected is not None
+    assert 50 < found < 250
+
+
+@pytest.mark.parametrize(
+    "tail",
+    ["a" * 2_399 + "b", "abc " * 600 + "x", "| a | b |\n" * 240 + "end", "An ordinary sentence with some words in it, number 7. " * 45 + "Done"],
+    ids=["one letter", "short words", "table", "prose"],
+)
+def test_an_end_that_is_almost_a_loop_is_judged_quickly(tail: str) -> None:
+    """A watcher asks every second, in the event loop of all streams. Backtracking needed up to 0.9 s here."""
+    assert repetition_loop(tail) is None
+    assert 10 * best_seconds(lambda: repetition_loop(tail)) < best_seconds(lambda: _by_backtracking(tail, 1_200))

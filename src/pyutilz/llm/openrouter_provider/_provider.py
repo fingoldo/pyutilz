@@ -44,15 +44,15 @@ except ImportError:  # optional extra 'llm': absent in a core-only install
 
 from pyutilz.dev.logginglib import ONCE, log_throttle
 from pyutilz.llm.exceptions import LLMProviderError
+from pyutilz.llm._thinking import thinking_tokens
 from pyutilz.llm.base import PerCallAttr
 from pyutilz.llm.config import resolve_api_key
 from pyutilz.llm.openai_compat import OpenAICompatibleProvider, Pricing, first_choice
 from pyutilz.llm.openrouter_provider._accounting import OpenRouterAccountingMixin
 from pyutilz.llm.openrouter_provider._endpoints import OpenRouterEndpointsMixin
-from pyutilz.llm.openrouter_provider._route import _ROUTE_FINGERPRINT_ATTRS, OpenRouterRouteMixin
+from pyutilz.llm.openrouter_provider._route import OpenRouterRouteMixin, route_plain, route_values
 from pyutilz.llm.openrouter_provider._request import (
     OpenRouterRequestMixin,
-    as_plain,
     url_citations,
     build_plugins,
     build_provider_field,
@@ -192,8 +192,8 @@ class OpenRouterProvider(OpenRouterAccountingMixin, OpenRouterEndpointsMixin, Op
         system_cache_control: bool = False,
         extra_body: Any = None,
     ):
-        # Captured first, before any other local exists: the inputs route_fingerprint() digests (see _route.py).
-        self._route_kwargs = {name: value for name, value in locals().items() if name in _ROUTE_FINGERPRINT_ATTRS}
+        # Captured first, before any other local exists: the inputs route_fingerprint() digests (see _route.py). The requests are built from the same copies.
+        self._route_kwargs = own = route_values({**locals()})
         resolved_key = resolve_api_key("OpenRouter", "OPENROUTER_API_KEY", api_key, _pkg().get_llm_settings().openrouter_api_key)
         # Before the base class makes the first HTTP client, see `_client_headers`.
         self._app_name = app_name
@@ -204,7 +204,7 @@ class OpenRouterProvider(OpenRouterAccountingMixin, OpenRouterEndpointsMixin, Op
         self._provider_ignore = provider_ignore
         self._provider_sort = provider_sort
         self._provider_allow_fallbacks = provider_allow_fallbacks
-        self._models_fallback = models_fallback
+        self._models_fallback = own["models_fallback"]
         # Phase-4 request-shape knobs.
         # ``enable_web_search``: attaches OR's web-search plugin so the
         #   model can fetch live web results (citations come back in
@@ -217,7 +217,7 @@ class OpenRouterProvider(OpenRouterAccountingMixin, OpenRouterEndpointsMixin, Op
         #   the cheap "just cache the system prompt" lever.
         self._enable_web_search = enable_web_search
         self._anthropic_top_level_cache = anthropic_top_level_cache
-        self._provider_only = provider_only
+        self._provider_only = own["provider_only"]
         self._provider_require_parameters = provider_require_parameters
         # Built once: the routing block is the same for every request of this instance (validated here, so a typo such
         # as data_collection="denied" fails at construction rather than as a 400 on the first paid call).
@@ -236,9 +236,9 @@ class OpenRouterProvider(OpenRouterAccountingMixin, OpenRouterEndpointsMixin, Op
             require_parameters=provider_require_parameters,
         )
         self._plugins = build_plugins(enable_web_search, web_search_engine, web_search_max_results, pdf_engine)
-        self._transforms = transforms
+        self._transforms = own["transforms"]
         self._system_cache_control = system_cache_control
-        self._default_extra_body = as_plain(extra_body) if extra_body else None
+        self._default_extra_body = route_plain(own["extra_body"]) if own["extra_body"] else None
         # Session token tallies per model that SERVED the call (`models` fallback can differ from `model_name`):
         # [prompt, cache_hit, completion, reasoning, cache_write]. The estimate prices each at its own model's rates.
         self._usage_by_model: dict[str, list[int]] = {}
@@ -544,10 +544,11 @@ class OpenRouterProvider(OpenRouterAccountingMixin, OpenRouterEndpointsMixin, Op
         By then the catalogue did expose the difference: glm's entry carries ``reasoning.mandatory: true`` with
         efforts max/high/low only. The refusal-keyed fallback stays, since older entries lack the field.
         """
-        if isinstance(thinking, int) and not isinstance(thinking, bool) and thinking > 0:
-            # A positive int is a reasoning BUDGET in tokens: the reasoning doc's `max_tokens`, the alternative to
+        tokens = thinking_tokens(thinking)
+        if tokens is not None:
+            # A number is a reasoning BUDGET in tokens: the reasoning doc's `max_tokens`, the alternative to
             # `effort` (the two are exclusive). It is the cap the 2026-09-25 deepseek-v4.1-flash runaway above needed.
-            return {"reasoning": {"max_tokens": thinking}}
+            return {"reasoning": {"max_tokens": tokens}}
         enabled, effort = self._normalize_thinking(thinking)
         if not enabled:
             if self.model_name in _REASONING_CANNOT_BE_DISABLED or self._catalogue_says_reasoning_mandatory():

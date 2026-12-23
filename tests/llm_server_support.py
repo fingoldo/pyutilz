@@ -17,11 +17,26 @@ import pytest
 from pyutilz.core import jsonlib
 
 httpx = pytest.importorskip("httpx")
+tenacity = pytest.importorskip("tenacity")
 
 USAGE = {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
 
 #: The providers that share the OpenAI-compatible client, by the name in their messages.
 COMPATIBLE_PROVIDERS = ("OpenAI", "DeepSeek", "xAI", "OpenRouter")
+
+
+async def _sleep_by_name(seconds: float) -> None:
+    """``asyncio.sleep`` as it is when the pause begins, so that :class:`VirtualTime` can replace it."""
+    await asyncio.sleep(seconds)
+
+
+def _let_tenacity_sleep_by_name() -> None:
+    """tenacity before 8.3 binds ``asyncio.sleep`` when it is imported: without this, its pauses are real ones whatever a test puts there."""
+    init = tenacity.AsyncRetrying.__init__
+    init.__defaults__ = tuple(_sleep_by_name if value is asyncio.sleep else value for value in init.__defaults__ or ())
+
+
+_let_tenacity_sleep_by_name()
 
 
 def make_provider(monkeypatch: pytest.MonkeyPatch, name: str, **kwargs: Any) -> Any:

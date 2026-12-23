@@ -479,24 +479,13 @@ class TestGeminiCountTokensAndBillingHints:
         monkeypatch.setattr(tc, "count_tokens", lambda text: 99)
         assert asyncio.run(self._provider(_CountModels(total=None)).count_tokens("hello")) == 99
 
-    def test_an_api_failure_falls_back_and_is_logged_at_debug(self, monkeypatch):
+    def test_an_api_failure_falls_back_to_the_local_estimate(self, monkeypatch):
         import asyncio
 
         import pyutilz.llm.token_counter as tc
-        from pyutilz.llm import gemini_provider as gp
 
         monkeypatch.setattr(tc, "count_tokens", lambda text: 77)
-        recorded: list = []
-
-        class _DebugLog:
-            def debug(self, fmt, *args, **kwargs):
-                recorded.append((fmt, args))
-
-        monkeypatch.setattr(gp, "logger", _DebugLog())
         assert asyncio.run(self._provider(_CountModels(error=ConnectionError("down"))).count_tokens("hello")) == 77
-        fmt, args = recorded[0]
-        assert fmt == "Gemini count_tokens API failed (%s); falling back to tiktoken."
-        assert str(args[0]) == "down"
 
     def test_the_billing_query_refuses_with_its_gcp_hint(self):
         import asyncio

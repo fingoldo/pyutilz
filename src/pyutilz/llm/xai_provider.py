@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 import re
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Mapping
 from typing import Any
 
 
@@ -22,6 +22,7 @@ from pyutilz.llm._openai_compat_http import (
 )
 from pyutilz.llm._progress import note_stream_progress
 from pyutilz.llm._retry import lazy_retry
+from pyutilz.llm._thinking import thinking_level
 from pyutilz.llm.base import longest_prefix_lookup, normalize_thinking
 from pyutilz.llm.config import get_llm_settings, resolve_api_key
 from pyutilz.dev.logginglib import ONCE, log_throttle
@@ -191,6 +192,14 @@ class XAIProvider(OpenAICompatibleProvider):
     }
     _default_context_window = 2_000_000
 
+    # Live search is another endpoint, with tools that read the web.
+    _ROUTE_KEYWORDS: Mapping[str, Any] = {"live_search": False}
+    _ROUTE_EXCLUDED: Mapping[str, str] = {
+        **OpenAICompatibleProvider._ROUTE_EXCLUDED,
+        "live_search_max_sources": "ignored: the tools take no such limit",
+        "return_citations": "what is kept of the reply, not what is asked",
+    }
+
     def __init__(
         self,
         api_key: str | None = None,
@@ -234,18 +243,18 @@ class XAIProvider(OpenAICompatibleProvider):
         """
         return completion_tokens + reasoning_tokens
 
-    def _thinking_request_field(self, thinking: bool | str) -> dict[str, Any] | None:
+    def _thinking_request_field(self, thinking: bool | str | int) -> dict[str, Any] | None:
         """``{"reasoning_effort": ...}`` on the models that take it; None elsewhere (with a warning when reasoning was asked for).
 
         ``thinking=`` used to be dropped for xAI entirely. Off becomes ``low``, the lowest level: reasoning cannot be
         disabled on these models. An effort above what the model takes clamps to its highest level.
         """
-        enabled, effort = normalize_thinking(thinking)
         levels = longest_prefix_lookup(self.model_name, _EFFORT_LEVELS, None)
         if levels is None:
-            if enabled:
+            if normalize_thinking(thinking)[0]:
                 logger.warning("xAI %r takes no reasoning_effort; thinking=%r is not sent.", self.model_name, thinking)
             return None
+        enabled, effort = thinking_level(thinking, self.model_name, levels)
         if not enabled:
             return {"reasoning_effort": levels[0]}
         requested = "high" if effort is None else effort
@@ -308,7 +317,7 @@ class XAIProvider(OpenAICompatibleProvider):
         temperature: float | None = 0.7,
         max_tokens: int = 0,
         json_mode: bool = False,
-        thinking: bool | str | None = None,
+        thinking: bool | str | int | None = None,
         json_schema: dict[str, Any] | None = None,
         images: list[str] | None = None,
         tools: list[dict[str, Any]] | None = None,
@@ -339,7 +348,7 @@ class XAIProvider(OpenAICompatibleProvider):
         temperature: float | None = 0.7,
         max_tokens: int = 0,
         json_mode: bool = False,
-        thinking: bool | str | None = None,
+        thinking: bool | str | int | None = None,
         json_schema: dict[str, Any] | None = None,
         images: list[str] | None = None,
         tools: list[dict[str, Any]] | None = None,
@@ -361,7 +370,7 @@ class XAIProvider(OpenAICompatibleProvider):
 
     @lazy_retry(http_retry_policy)
     async def _generate_with_search(
-        self, prompt: str, system: str | None, temperature: float | None, max_tokens: int, thinking: bool | str | None, extra_body: dict[str, Any] | None = None
+        self, prompt: str, system: str | None, temperature: float | None, max_tokens: int, thinking: bool | str | int | None, extra_body: dict[str, Any] | None = None
     ) -> str:
         """One ``POST /responses`` with the search tools (https://docs.x.ai/docs/guides/tools/search-tools)."""
         self._reset_per_call_state()

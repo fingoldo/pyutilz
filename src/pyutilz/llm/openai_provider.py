@@ -14,6 +14,7 @@ except ImportError:  # optional extra 'llm': absent in a core-only install
 
 from pyutilz.llm.base import longest_prefix_lookup, normalize_thinking
 from pyutilz.llm._openai_compat_http import error_message, error_object
+from pyutilz.llm._thinking import thinking_level
 from pyutilz.llm.config import get_llm_settings, resolve_api_key
 from pyutilz.dev.logginglib import ONCE, log_throttle
 from pyutilz.llm.exceptions import LLMProviderError
@@ -57,6 +58,9 @@ _PRICING: dict[str, tuple[float, float]] = {
     "gpt-4.1-nano": (0.10, 0.40),
     # GPT-4o family.
     "gpt-4o": (2.50, 10.00),
+    # The first snapshot had a price, a price for cached input (none lower) and an output limit of its own. It was shut down on 2026-10-23; the rows are for
+    # the records of older sessions. The later ones are gpt-4o itself.
+    "gpt-4o-2024-05-13": (5.00, 15.00),
     "gpt-4o-mini": (0.15, 0.60),
     # o-series reasoning models. o1 deprecated for new traffic but
     # included for cost calculation on legacy logs.
@@ -99,6 +103,7 @@ _CACHE_HIT_COST: dict[str, float] = {
     "gpt-4.1-mini": 0.10,
     "gpt-4.1-nano": 0.025,
     "gpt-4o": 1.25,
+    "gpt-4o-2024-05-13": 5.00,
     "gpt-4o-mini": 0.075,
     "o1": 7.50,
     "o3": 0.50,
@@ -161,6 +166,7 @@ _MAX_TOKENS: dict[str, int] = {
     "gpt-4.1-mini": 32_000,
     "gpt-4.1-nano": 32_000,
     "gpt-4o": 16_384,
+    "gpt-4o-2024-05-13": 4_096,
     "gpt-4o-mini": 16_384,
     "o1": 100_000,
     "o1-pro": 100_000,
@@ -357,7 +363,7 @@ class OpenAIProvider(OpenAICompatibleProvider):
             return {k: v for k, v in body.items() if k != "reasoning_effort"}
         return None
 
-    def _thinking_request_field(self, thinking: bool | str) -> dict[str, Any] | None:
+    def _thinking_request_field(self, thinking: bool | str | int) -> dict[str, Any] | None:
         """``{"reasoning_effort": ...}`` for a reasoning model, None otherwise.
 
         The base returned None for OpenAI, so ``thinking=`` was silently ignored here although the base docstring
@@ -365,11 +371,12 @@ class OpenAIProvider(OpenAICompatibleProvider):
         (``_LOWEST_EFFORT``), since reasoning cannot be disabled on every family. A non-reasoning model has no such
         control: a request for reasoning there is warned about and not sent.
         """
-        enabled, effort = normalize_thinking(thinking)
         if not is_reasoning_model(self.model_name):
-            if enabled:
+            if normalize_thinking(thinking)[0]:
                 logger.warning("OpenAI %r is not a reasoning model; thinking=%r is not sent.", self.model_name, thinking)
             return None
+        # The three levels that every family takes; ``minimal`` and those above ``high`` exist on some only.
+        enabled, effort = thinking_level(thinking, self.model_name, ("low", "medium", "high"))
         if not enabled:
             return {"reasoning_effort": str(longest_prefix_lookup(self.model_name, _LOWEST_EFFORT, "low"))}
         return {"reasoning_effort": "medium" if effort is None else effort}

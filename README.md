@@ -217,11 +217,14 @@ send (o-series and `temperature`) would otherwise have no endpoint left.
 
 Per call, `generate()` / `generate_stream()` on every OpenAI-compatible provider accept `tools=`, `tool_choice=`
 (tool calls are read from `last_tool_calls`) and `extra_body=` (merged last; a dict value merges one level into an
-existing one, so `extra_body={"provider": {"zdr": True}}` adds to the routing block). On OpenRouter, `thinking=<int>`
-sends a reasoning budget `{"reasoning": {"max_tokens": n}}`. A `json_schema` without `strict` is sent with
-`strict: true`; an explicit `strict: False` is sent as given and leaves `last_json_schema_applied` False. An upstream
-failure after generation started (OpenRouter's mid-stream error event, or `finish_reason: "error"`) raises
+existing one, so `extra_body={"provider": {"zdr": True}}` adds to the routing block). A `json_schema` without `strict`
+is sent with `strict: true`; an explicit `strict: False` is sent as given and leaves `last_json_schema_applied` False.
+An upstream failure after generation started (OpenRouter's mid-stream error event, or `finish_reason: "error"`) raises
 `LLMStreamInterruptedError` with the fragment in `partial_text`, instead of returning it as an answer.
+
+**Thinking (every provider)** — `thinking=` takes `True` or `False`, a level (`"low"`, `"medium"`, `"high"`, ...) or a
+number of tokens. The number is the budget where the API has one: OpenRouter, Claude up to 4.5, Gemini 2.5 and Claude
+Code, within the limits of the model. Elsewhere the nearest level is sent, and one warning for each model names it.
 
 **Errors, retries and cache keys (every provider)** — every provider error derives from `LLMProviderError`
 (`from pyutilz.llm import ...`): `LLMTruncationError` (output limit hit; `partial_text`), `LLMStreamInterruptedError`
@@ -236,10 +239,11 @@ and at most `PYUTILZ_LLM_MAX_CONSECUTIVE_TIMEOUTS` read timeouts in a row (defau
 `PYUTILZ_LLM_BILLING_GRACE_SECONDS` (default 300). A status that waiting does not change, such as 401, 404 or 413, ends
 the call at once, with the reason that the server gave. `generate_json(..., json_schema=...)` constrains output where
 the provider supports it, and `generate_batch` forwards each request's `images`, `thinking`, `json_mode` and
-`json_schema`. `provider.route_fingerprint()` is a SHA-256 over the provider, model and (on OpenRouter) every routing
-and request-shaping option, for keying response caches and benchmark results: equal configurations give equal keys,
-and credentials never enter it. A provider can be used from successive `asyncio.run` calls: each event loop gets a
-semaphore and an HTTP client of its own, with the same proxy, certificates and headers, and its end closes the client.
+`json_schema`. `provider.route_fingerprint()` is a SHA-256 over the provider, the model and every option that changes
+what answers or what it is asked (the routing options of OpenRouter, live search of xAI, cached content and candidates
+of Gemini), for keying response caches and benchmark results: equal configurations give equal keys, and credentials
+never enter it. A provider can be used from successive `asyncio.run` calls: each event loop gets a semaphore and an
+HTTP client of its own, with the same proxy, certificates and headers, and its end closes the client.
 
 **Statistical proxy health tracking** — bans a port only when its
 error rate is `ban_rate_multiplier` × the cohort average (computed

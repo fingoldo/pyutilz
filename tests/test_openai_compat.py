@@ -334,10 +334,10 @@ class TestCosts:
     async def test_count_tokens_uses_tiktoken(self):
         p = _make_provider()
         result = await p.count_tokens("a" * 100)
-        from pyutilz.llm.token_counter import _HAS_TIKTOKEN
+        from pyutilz.llm import token_counter
 
         # 13 = the real BPE count for "a"*100; 25 = the len//4 heuristic used without tiktoken.
-        assert result == (13 if _HAS_TIKTOKEN else 25)
+        assert result == (25 if token_counter.tiktoken is None else 13)
 
 
 class TestGenerateJson:

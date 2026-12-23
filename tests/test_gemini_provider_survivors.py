@@ -527,7 +527,7 @@ class TestGenerateCallArgumentsSurvivors:
         assert ratings == [{"category": "HARM_CATEGORY_HATE_SPEECH", "probability": "LOW", "blocked": False}]
 
 class TestCountTokensAndUnsupportedAccountSurvivors:
-    """count_tokens reports the API's total, and falls back to the local token counter with a debug note when the API gives
+    """count_tokens reports the API's total, and falls back to the local token counter with a warning when the API gives
     no total or fails; the two account methods always raise with their explanations (gemini_provider.py 606-641)."""
 
     def _provider_with_count(self, result=None, error=None):
@@ -544,27 +544,31 @@ class TestCountTokensAndUnsupportedAccountSurvivors:
         p = self._provider_with_count(result=SimpleNamespace(total_tokens="42"))
         assert asyncio.run(p.count_tokens("hi")) == 42
 
-    def test_a_missing_total_falls_back_to_the_local_counter_with_a_debug_note(self, monkeypatch, caplog):
+    def test_a_missing_total_falls_back_to_the_local_counter_with_a_warning(self, monkeypatch, caplog):
         import asyncio
         import logging
 
+        from pyutilz.dev.logginglib import reset_log_throttles
         from pyutilz.llm import token_counter
 
+        reset_log_throttles()
         monkeypatch.setattr(token_counter, "count_tokens", lambda text: 7)
         p = self._provider_with_count(result=SimpleNamespace(total_tokens=None))
-        with caplog.at_level(logging.DEBUG):
+        with caplog.at_level(logging.WARNING):
             assert asyncio.run(p.count_tokens("hi")) == 7
-        assert "Gemini count_tokens API failed (Gemini count_tokens returned no total_tokens); falling back to tiktoken." in caplog.text
+        assert "Gemini count_tokens API failed (Gemini count_tokens returned no total_tokens); falling back to the tiktoken approximation." in caplog.text
 
     def test_an_api_failure_falls_back_to_the_local_counter_and_names_the_error(self, monkeypatch, caplog):
         import asyncio
         import logging
 
+        from pyutilz.dev.logginglib import reset_log_throttles
         from pyutilz.llm import token_counter
 
+        reset_log_throttles()
         monkeypatch.setattr(token_counter, "count_tokens", lambda text: 9)
         p = self._provider_with_count(error=RuntimeError("network down"))
-        with caplog.at_level(logging.DEBUG):
+        with caplog.at_level(logging.WARNING):
             assert asyncio.run(p.count_tokens("hi")) == 9
         assert "Gemini count_tokens API failed (network down)" in caplog.text
 

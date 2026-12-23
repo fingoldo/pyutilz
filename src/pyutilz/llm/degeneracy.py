@@ -17,6 +17,7 @@ caller supplies what "a record" and "its quoted span" mean, because that is the 
 
 from __future__ import annotations
 
+import math
 import re
 from collections import Counter
 from collections.abc import Hashable, Iterable
@@ -104,22 +105,35 @@ def degeneracy_report(records: Iterable[tuple[Hashable, str]], thresholds: Degen
     )
 
 
-#: A unit of at most this many characters, repeated back to back to the end of the text, is a loop when the
+#: A unit of at most this many characters, repeated back to back to the end of the text at least so often, is a loop when the
 #: repetition covers at least ``min_span`` characters. Generous on purpose: a list of IPA transcriptions or a
 #: table repeats structure, but not one short unit hundreds of times in a row.
-_LOOP_AT_END = re.compile(r"(.{1,80}?)(?:\1){12,}\Z", re.DOTALL)
+_MAX_UNIT = 80
+_MIN_REPEATS = 13
+
+#: How much of the end is read when ``min_span`` does not ask for more. All repeats of a table row that is padded to 300 characters fit in.
+_TAIL_CHARS = 4_096
 
 
 def repetition_loop(text: str, *, min_span: int = 1_200) -> str | None:
     """The unit a decoder is repeating at the end of ``text``, or None when it is not looping.
 
     Reads only the end of the text, since a loop is something a stream is still doing: a model that repeated
-    itself once and moved on is not stuck. Whitespace is normalised, so "Hmm.\nHmm. Hmm." is one unit repeated.
+    itself once and moved on is not stuck. Whitespace is normalised, so "Hmm.\nHmm. Hmm." is one unit repeated, but
+    ``min_span`` counts the characters of the text itself: indentation and padding belong to the loop. An end of
+    nothing but whitespace is a loop of its last character.
+
+    Cheap enough for polling a live stream: one slice is compared for each length of a unit.
     """
-    if not text or len(text) < min_span:
+    min_span = max(1, min_span)
+    if len(text) < min_span:
         return None
-    tail = _WS.sub(" ", text[-(min_span * 2) :]).strip()
-    match = _LOOP_AT_END.search(tail)
-    if match is None or match.end() - match.start() < min_span:
-        return None
-    return match.group(1)
+    span = len(_WS.sub(" ", text[-min_span:]).rstrip())
+    if span == 0:
+        return text[-1]
+    tail = _WS.sub(" ", text[-max(2 * min_span, _TAIL_CHARS) :]).strip()
+    for size in range(1, _MAX_UNIT + 1):
+        begin = len(tail) - size * max(_MIN_REPEATS, math.ceil(span / size))
+        if begin >= 0 and tail[begin:-size] == tail[begin + size :]:
+            return tail[-size:]
+    return None
