@@ -12,22 +12,12 @@
 # the marker keeps this file usable on a py3.8 interpreter, where those hooks are not needed.
 # Pinned to one full SHA shared with every workflow `uses:` ref, the reusable workflows' py-ci-shared-ref input and the
 # pre-commit rev: an unpinned install tracked master, so any py-ci-shared push could change this repo's gates unreviewed.
-py-ci-shared[api] @ git+https://github.com/fingoldo/py-ci-shared@9c77ed4b3ee22964bf377d6547c46992d91a29be ; python_version >= '3.9'  # 5601d414e0c919a6a25ffde050eee9a7882b265a  # pragma: allowlist secret
+py-ci-shared[api] @ git+https://github.com/fingoldo/py-ci-shared@9c77ed4b3ee22964bf377d6547c46992d91a29be ; python_version >= '3.9'  # v1.23.27  # pragma: allowlist secret
 
 # pytest-randomly moved to pyproject.toml's [dev] extra on 2026-09-03 (packaging audit 03/F02).
 # It was declared here alone, and no workflow installed this file then (ci.yml and mypy-full.yml do
 # now, for py-ci-shared) -- so the test-order randomisation the suite is designed around
 # (and the thinc seed-overflow compat shim in tests/conftest.py that exists only for it) ran on
-# none of the 21 CI legs. Unlike py-ci-shared above it is an ordinary PyPI package with no direct
+# none of the CI legs. Unlike py-ci-shared above it is an ordinary PyPI package with no direct
 # reference, so nothing kept it out of project metadata; every workflow's `[dev]` install now
 # gets it. Do not re-add it here: two declarations are two things to drift.
-
-# spacy 3.8.16 raises OverflowError in spacy/tokenizer.pyx while loading the en_core_web_sm 3.8.0 model on the CI legs;
-# 3.8.13 loads it and the suite runs green on it, with numpy held below 2.4 (2.4 reaches the same tokenizer path).
-# Marked for Python >=3.10, matching the nlp extra in pyproject.toml: spacy 3.8 pulls thinc>=8.3.12, which needs Python >=3.10,
-# so on the 3.9 legs the resolver has no solution. The 3.8 and 3.9 legs run without the spacy tests.
-spacy==3.8.21 ; python_version >= '3.10'
-# Windows on 3.15 has no MSVC numpy 2.3 wheel: the cap would resolve to numpy's experimental MINGW-W64 build, which segfaults on import
-# (the `Download nltk punkt_tab data` step died with exit 139). That leg takes numpy 2.5 and skips the spaCy model tests (tests/spacy_gate_support.py).
-numpy<2.4 ; python_version >= '3.9' and (python_version < '3.15' or sys_platform != 'win32')
-numpy>=2.5 ; python_version >= '3.15' and sys_platform == 'win32'

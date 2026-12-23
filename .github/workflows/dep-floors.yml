@@ -8,7 +8,8 @@ name: dependency floors
 # Weekly rather than per-push: floors move only when someone edits pyproject.toml, and a full lowest resolution can drag in old wheels that
 # need building from source.
 #
-# Non-blocking by design (`continue-on-error`), for now: the job exists first to measure how many floors are optimistic.
+# A test that fails on the floor versions gives a warning only, for now: the job exists first to measure how many floors are optimistic. Everything else
+# fails it. With `continue-on-error` on the whole job it was green for as long as the tests could not even start.
 
 on:
   schedule:
@@ -31,13 +32,14 @@ concurrency:
 
 jobs:
   # pyutilz has no lock file, so the graph to audit is resolved here, from pyproject.toml, with every extra enabled: `uv pip compile`
-  # pins the whole set for Linux on Python 3.12. The result is audited with --no-deps, since it is already fully pinned.
-  # Advisory: the current count is not zero, and blocking now would red the schedule on known debt rather than on a regression.
+  # pins the whole set for Linux on Python 3.12. The result is audited with --no-deps, since it is already fully pinned, and with
+  # --disable-pip: without that pip-audit lets pip read the metadata of every package, and cupy is a source distribution that builds only with CUDA.
+  # Known vulnerabilities give a warning, since the current count is not zero, and blocking now would red the schedule on known debt rather than on a
+  # regression. pip-audit ends with 1 for them and for its own errors alike, so the report file tells the two apart.
   audit:
-    name: known CVEs in the locked graph (advisory)
+    name: known CVEs in the resolved graph (advisory)
     runs-on: ubuntu-24.04
     timeout-minutes: 30
-    continue-on-error: true
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -61,13 +63,19 @@ jobs:
       - name: pip-audit the resolved graph
         run: |
           python -m pip install --disable-pip-version-check "pip-audit>=2.7"
-          python -m pip_audit -r audit-requirements.txt --no-deps --progress-spinner off
+          status=0
+          python -m pip_audit -r audit-requirements.txt --no-deps --disable-pip --progress-spinner off --format markdown --output audit.md || status=$?
+          if [ ! -s audit.md ]; then
+            echo "::error::pip-audit has written no report (exit code $status)"
+            exit 1
+          fi
+          cat audit.md
+          if [ "$status" -ne 0 ]; then echo "::warning::pip-audit reports known vulnerabilities, see the list above"; fi
 
   lowest-direct:
     name: install + smoke at declared floors
     runs-on: ubuntu-24.04
     timeout-minutes: 45
-    continue-on-error: true
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -86,10 +94,12 @@ jobs:
           cache-dependency-glob: pyproject.toml
 
       - name: Resolve every direct dependency to its floor
+        # The test tools come in a call of their own and in current versions: their floors are no claim of pyutilz, and the lowest pytest is one from 2010
+        # that does not even build. pytest-cov is among them because pyproject's pytest options and `--no-cov` below belong to it.
         run: |
           uv pip install --system --resolution=lowest-direct -e ".[pandas,polars,system,database]"
-          uv pip install --system --resolution=lowest-direct pytest pytest-timeout pytest-xdist
-          uv pip list
+          uv pip install --system "pytest>=8" pytest-cov pytest-timeout pytest-xdist
+          uv pip list --system
 
       - name: Import smoke
         run: |
@@ -102,6 +112,7 @@ jobs:
         env:
           PYTHONUNBUFFERED: "1"
         run: |
+          status=0
           pytest tests/test_core_jsonlib.py tests/test_pandaslib.py tests/test_polarslib.py \
             -m "not gpu" \
             -n auto \
@@ -109,4 +120,10 @@ jobs:
             -p no:randomly \
             --timeout=900 \
             --timeout-method=signal \
-            --durations=200
+            --durations=200 || status=$?
+          # 1: the tests ran and some of them failed. Anything above means that they did not run: a usage error, a crash, no test found.
+          if [ "$status" -eq 1 ]; then
+            echo "::warning::some tests fail with the lowest versions that pyproject.toml allows"
+            exit 0
+          fi
+          exit "$status"

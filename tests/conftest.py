@@ -2,9 +2,16 @@ import logging
 import os
 import sys
 import warnings
+from pathlib import Path
 import pytest
 import pandas as pd
 import numpy as np
+
+collect_ignore = []
+
+if not (Path(__file__).resolve().parents[1] / ".git").exists():
+    # The meta-tests check the repository: its workflows, hooks, docs and audit records, none of which a source distribution has.
+    collect_ignore.append("test_meta")
 
 if sys.version_info < (3, 9):
     # py-ci-shared requires python>=3.9, so requirements-dev.txt's marker skips it on the 3.8 legs. These meta-tests
@@ -12,9 +19,8 @@ if sys.version_info < (3, 9):
     # nothing is ignored: a missing or broken install must fail those gates, never drop them silently.
     # Derived rather than listed, so a new gate module is covered without editing this file.
     import re as _re
-    from pathlib import Path as _Path
 
-    _here = _Path(__file__).resolve().parent
+    _here = Path(__file__).resolve().parent
     # The code_audit detectors and the deferred-entry counter live in py-ci-shared now (pyutilz keeps aliases that import
     # it), so a test that imports them, at module level or inside a function, cannot run here either.
     _needs_shared_tooling = _re.compile(
@@ -24,7 +30,7 @@ if sys.version_info < (3, 9):
         r"|\bcount_user_deferred_entries\b",
         _re.M,
     )
-    collect_ignore = sorted(
+    collect_ignore += sorted(
         p.relative_to(_here).as_posix() for p in _here.rglob("test_*.py") if _needs_shared_tooling.search(p.read_text(encoding="utf-8", errors="replace"))
     )
 
@@ -249,14 +255,16 @@ def _no_heartbeat_retry_threads(monkeypatch: pytest.MonkeyPatch):
 
     ``job_completed`` retries a transiently failed send from a daemon thread. The existing tests simulate failures
     with ``requests`` patched for the duration of ONE test, so a retry firing later would hit the real network from
-    an unrelated test. The mechanism is switched off here and anything pending is dropped afterwards; the retry's
-    own tests (``test_monitoring_retry.py``) switch it back on with tiny delays.
+    an unrelated test. The mechanism is switched off here and anything pending is dropped afterwards, from the retriers
+    that a test makes for itself too; the retry's own tests (``test_monitoring_retry.py``) switch it back on with tiny delays.
     """
     from pyutilz.system import monitoring
 
+    from tests.heartbeat_thread_support import no_retry_thread_left
+
     monkeypatch.setattr(monitoring, "_RETRY_ENABLED", False)
-    yield
-    monitoring._RETRIER.clear()
+    with no_retry_thread_left(monitoring):
+        yield
 
 
 @pytest.fixture(autouse=True)

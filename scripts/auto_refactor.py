@@ -1,166 +1,103 @@
 """
-Automated refactoring script for pyutilz library.
+Look through the source of pyutilz for two recurring patterns.
 
-Fixes:
-1. Wildcard imports from typing
-2. Mutable default arguments
-3. Other common anti-patterns
+1. Wildcard imports from typing are replaced by the names that the file uses.
+2. Mutable default arguments are reported. Changing one needs a look at its callers, so nothing is rewritten.
 
 Run with: python scripts/auto_refactor.py
+The exit code is 1 when there was no file to look at, otherwise 0.
 """
 
+import ast
 import re
+import sys
+import typing
 from pathlib import Path
-from typing import List, Tuple
+from typing import Dict, List, Set
 
-# Root directory of pyutilz
-PYUTILZ_ROOT = Path(__file__).parent.parent
+# The library's own modules. Tests, scripts, build output and other checkouts below the repository are left alone.
+SOURCE_ROOT = Path(__file__).resolve().parent.parent / "src"
 
 
-def fix_typing_wildcard_imports(file_path: Path) -> Tuple[bool, List[str]]:
+def _names_used(tree: ast.AST) -> Set[str]:
+    """Every name that the code reads, those in quoted annotations included."""
+    names: Set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name):
+            names.add(node.id)
+        for annotation in (getattr(node, "annotation", None), getattr(node, "returns", None)):
+            if annotation is not None:
+                quoted = [part.value for part in ast.walk(annotation) if isinstance(part, ast.Constant) and isinstance(part.value, str)]
+                names.update(re.findall(r"\w+", " ".join(quoted)))
+    return names
+
+
+def fix_typing_wildcard_import(file_path: Path) -> List[str]:
     """
     Replace 'from typing import *' with explicit imports.
 
-    Analyzes the file to find which typing imports are actually used.
+    Returns the imported names; the list is empty, and the file untouched, when there is no such import or none of its names is used.
     """
-    with open(file_path, encoding="utf-8") as f:
+    # newline="" keeps the line ends of the file as they are, on Windows too.
+    with open(file_path, encoding="utf-8", newline="") as f:
         content = f.read()
 
     if "from typing import *" not in content:
-        return False, []
+        return []
 
-    # Common typing imports used in pyutilz
-    typing_symbols = ["Union", "Optional", "Sequence", "Dict", "List", "Tuple", "Any", "Callable", "Set", "Iterable", "Iterator"]
+    tree = ast.parse(content)
+    used = sorted(_names_used(tree) & set(typing.__all__))
+    wildcard_lines = [node.lineno for node in ast.walk(tree) if isinstance(node, ast.ImportFrom) and node.module == "typing" and node.names[0].name == "*"]
+    if not used or not wildcard_lines:
+        return []
 
-    # Find which typing symbols are actually used
-    used_symbols = []
-    for symbol in typing_symbols:
-        # Check if symbol is used (word boundary to avoid partial matches)
-        pattern = r"\b" + re.escape(symbol) + r"\b"
-        if re.search(pattern, content):
-            used_symbols.append(symbol)
-
-    if not used_symbols:
-        used_symbols = ["Any"]  # Default if we can't determine
-
-    # Replace wildcard import
-    old_import = r"from typing import \*.*\n"
-    new_import = f'from typing import {", ".join(sorted(used_symbols))}\n'
-
-    new_content = re.sub(old_import, new_import, content)
-
-    if new_content != content:
-        with open(file_path, "w", encoding="utf-8") as f:
-            f.write(new_content)
-        return True, used_symbols
-
-    return False, []
+    lines = content.split("\n")
+    for number in wildcard_lines:
+        lines[number - 1] = re.sub(r"from typing import \*[^\r]*", f"from typing import {', '.join(used)}", lines[number - 1])
+    with open(file_path, "w", encoding="utf-8", newline="") as f:
+        f.write("\n".join(lines))
+    return used
 
 
-def _build_mutable_default_index(root: Path) -> dict:
-    """One-shot AST scan of the entire ``root`` tree for mutable-default
-    findings. Result is a dict keyed by relative path (POSIX-form) ->
-    list[(line, severity, detail)].
+def find_mutable_defaults(root: Path) -> Dict[str, List[str]]:
+    """
+    The mutable default arguments (list, dict, set) in function signatures below ``root``: relative path -> one line for each of them.
 
-    Replaces the per-file regex match the previous version performed.
-    Delegates to ``py_ci_shared.code_audit.scan_mutable_defaults`` so the
-    detection logic stays in one place (importable + CLI-testable).
+    Delegates to ``py_ci_shared.code_audit.scan_mutable_defaults``, which also tells a default that the function
+    changes (P0) from one that is only read (Low).
     """
     from py_ci_shared.code_audit import scan_mutable_defaults
-    findings = scan_mutable_defaults(root)
-    index: dict = {}
-    for f in findings:
-        index.setdefault(f.file, []).append((f.line, f.severity, f.detail))
-    return index
+
+    found: Dict[str, List[str]] = {}
+    for finding in scan_mutable_defaults(root):
+        found.setdefault(finding.file, []).append(f"line {finding.line} [{finding.severity}]: {finding.detail.split(': ')[0]}")
+    return found
 
 
-def fix_mutable_defaults(file_path: Path, index: dict) -> Tuple[bool, List[str]]:
-    """
-    Report mutable default arguments (list, dict, set) in function signatures.
+def scan_and_fix_all(root: Path = SOURCE_ROOT) -> int:
+    """Look at every Python file below ``root``, apply the fixes, print the report and return the exit code."""
+    py_files = sorted(root.rglob("*.py"))
+    if not py_files:
+        print(f"[ERROR] No Python file below {root}: nothing was looked at.")
+        return 1
+    print(f"{len(py_files)} Python files below {root}")
 
-    Reads from the pre-built ``index`` (see ``_build_mutable_default_index``)
-    so we don't re-parse every file once per call. Returns
-    ``(has_findings, list_of_descriptors)`` for compatibility with the
-    existing summary block at the end of this script.
+    fixed = 0
+    for file_path in py_files:
+        names = fix_typing_wildcard_import(file_path)
+        if names:
+            fixed += 1
+            print(f"[OK] Fixed the typing import in {file_path.relative_to(root)}: {', '.join(names)}")
 
-    Severity distinction (P0 vs Low) comes from the AST-based scanner -
-    the prior regex couldn't tell mutated-in-body from read-only.
-    """
-    rel = file_path.relative_to(PYUTILZ_ROOT).as_posix()
-    matches = index.get(rel, [])
-    if not matches:
-        return False, []
-    descriptors = [f"line {line} [{severity}]: {detail.split(': ')[0]}" for line, severity, detail in matches]
-    return True, descriptors
+    mutable_defaults = find_mutable_defaults(root)
+    for name, functions in sorted(mutable_defaults.items()):
+        print(f"[WARN] Mutable defaults in {name}:")
+        for function in functions:
+            print(f"       - {function}")
 
-
-def scan_and_fix_all():
-    """Scan all Python files in pyutilz and apply fixes."""
-
-    print("=" * 70)
-    print("PYUTILZ AUTOMATED REFACTORING")
-    print("=" * 70)
-
-    # Find all Python files
-    py_files = list(PYUTILZ_ROOT.glob("*.py"))
-    py_files += list(PYUTILZ_ROOT.glob("**/*.py"))
-
-    # Exclude tests, scripts, __pycache__
-    py_files = [f for f in py_files if "__pycache__" not in str(f) and "tests" not in str(f) and "scripts" not in str(f) and f.name != "setup.py"]
-
-    print(f"\nFound {len(py_files)} Python files to analyze\n")
-
-    wildcard_fixes = []
-    mutable_defaults_issues = []
-
-    # One-shot AST scan of the whole tree (the prior per-file regex would
-    # be O(N) calls; this is O(N) parses with a structured result).
-    mutable_index = _build_mutable_default_index(PYUTILZ_ROOT)
-
-    for file_path in sorted(py_files):
-        rel_path = file_path.relative_to(PYUTILZ_ROOT)
-
-        # Fix wildcard imports
-        fixed_wildcard, used_symbols = fix_typing_wildcard_imports(file_path)
-        if fixed_wildcard:
-            wildcard_fixes.append((rel_path, used_symbols))
-            print(f"[OK] Fixed typing import in {rel_path}")
-            print(f"     Imports: {', '.join(used_symbols)}")
-
-        # Check for mutable defaults (uses pre-built AST index).
-        has_mutable, functions = fix_mutable_defaults(file_path, mutable_index)
-        if has_mutable:
-            mutable_defaults_issues.append((rel_path, functions))
-            print(f"[WARN] Found mutable defaults in {rel_path}:")
-            for func in functions:
-                print(f"       - {func}")
-
-    # Summary
-    print("\n" + "=" * 70)
-    print("SUMMARY")
-    print("=" * 70)
-    print(f"[OK] Fixed typing wildcard imports in {len(wildcard_fixes)} files")
-    print(f"[WARN] Found mutable defaults in {len(mutable_defaults_issues)} files (manual fix recommended)")
-
-    if mutable_defaults_issues:
-        print("\nFiles with mutable defaults needing manual review:")
-        for rel_path, functions in mutable_defaults_issues:
-            print(f"  - {rel_path}: {len(functions)} function(s)")
-
-    return len(wildcard_fixes), len(mutable_defaults_issues)
+    print(f"\nTyping wildcard imports fixed in {fixed} files, mutable defaults to look at in {len(mutable_defaults)} files.")
+    return 0
 
 
 if __name__ == "__main__":
-    import sys
-
-    # Create scripts directory if it doesn't exist
-    PYUTILZ_ROOT.joinpath("scripts").mkdir(exist_ok=True)
-
-    fixed, warnings = scan_and_fix_all()
-
-    if fixed > 0:
-        print(f"\n[OK] Refactoring complete! {fixed} files fixed.")
-        sys.exit(0)
-    else:
-        print("\n[OK] No fixes needed.")
-        sys.exit(0)
+    sys.exit(scan_and_fix_all())

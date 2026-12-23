@@ -54,6 +54,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Extra `polars-ds` for the Lempel-Ziv, correlation, regression and similar features of `polarslib`; it is not part of `all`, because some platforms have no wheel.
 - `core.atomic_write.replace_content` replaces the content of a file in one step and leaves its permissions as they are.
 - `web.proxy.ProxyRelay` opens a port on this machine in front of a proxy that wants a user name and a password.
 - `web.get_url(idempotent=False)` sends a request again only while it has not reached the server; when its answer is lost, `web.exceptions.OutcomeUnknownError` is raised.
@@ -114,6 +115,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The extras `web` and `system` bring `setuptools` on Python 3.12 and later, where `undetected-chromedriver` and `GPUtil` could not be imported without `distutils`.
 - `polarslib`: the peak features of Decimal columns count no extra peaks in the streaming engine of polars, the default one of version 2.
 - `pandaslib.remove_constant_columns` and its siblings no longer take a varying column for a constant one of the same name.
 - `numpylib.smart_ratios` no longer wraps around for unsigned or narrow integers, and `div0` divides pandas Series.

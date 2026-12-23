@@ -22,12 +22,13 @@ pip install pyutilz[all,dev]          # full install (recommended -- see the not
 
 pip install pyutilz                   # core only: orjson, numba, numpy, joblib, portalocker, psutil, pandas, tqdm, pympler
 pip install pyutilz[dataframes]       # pandas + pyarrow + polars
+pip install pyutilz[polars-ds]        # polars + polars-ds (Python 3.9+ only), for the feature builders of data.polarslib
 pip install pyutilz[database]         # SQLAlchemy + psycopg2 + pymysql + redis
-pip install pyutilz[web]              # selenium + undetected-chromedriver + requests + curl-cffi
+pip install pyutilz[web]              # selenium + undetected-chromedriver + requests + curl-cffi + setuptools (Python 3.12+ only)
 pip install pyutilz[cloud]            # boto3 + google-cloud-storage
 pip install pyutilz[nlp]              # spacy (>=3.10 only) + nltk + tiktoken + jellyfish + beautifulsoup4 + inflect + emoji-data-python
 pip install pyutilz[llm]              # anthropic + google-genai (>=1.51, Python 3.10+ only) + httpx + tenacity + pydantic + pydantic-settings + tiktoken
-pip install pyutilz[system]           # scipy + Pillow + py-cpuinfo + GPUtil + xmltodict + jellyfish
+pip install pyutilz[system]           # scipy + Pillow + py-cpuinfo + GPUtil + xmltodict + jellyfish + setuptools (Python 3.12+ only)
 pip install pyutilz[stats]            # documented empty alias -- pyutilz.stats needs only core numpy
 pip install pyutilz[speedups]         # empty alias kept for install compatibility -- orjson is already a core dependency
 pip install pyutilz[dash]             # flask + dash + dash-bootstrap-components (pyutilz.dev.dashlib)
@@ -38,18 +39,19 @@ pip install pyutilz[docs]             # mkdocs-material, to build this documenta
 pip install pyutilz[dev]              # pydantic + pytest + pytest-cov + pytest-benchmark + pytest-asyncio + pytest-instafail + pytest-progress + pytest-timeout + pytest-xdist + pytest-randomly + ruff + black + mypy + bandit + sqlglot
 ```
 
-`[all]` = `pandas,polars,database,web,cloud,nlp,llm,system,stats,speedups`. It deliberately leaves out four
+`[all]` = `pandas,polars,database,web,cloud,nlp,llm,system,stats,speedups`. It deliberately leaves out five
 groups, so `pip install pyutilz[all]` canNOT import `pyutilz.dev.dashlib` or
 `pyutilz.system.scheduling.prefect` -- add the extra explicitly (`pip install "pyutilz[all,dash]"`):
 
 - `[dash]` -- a whole flask/dash web-server stack for one notebook-dashboard helper.
 - `[prefect]` -- a full workflow-orchestration runtime with a large transitive tree.
 - `[tensorflow]` -- a multi-hundred-MB ML framework used by exactly one function.
+- `[polars-ds]` -- needed by two feature builders only, and without wheels for musl (Alpine) and free-threaded builds.
 - `[gpu]` -- PyPI's `cupy` is sdist-only, so this extra triggers a full local NVCC build. Install
   the matching binary wheel yourself instead (`pip install cupy-cuda12x`) and skip the extra;
   nothing breaks without it, since every cupy import site is `try/except`-guarded.
 
-`pyproject.toml`'s `all`/`gpu` comments are the source of truth for these exclusions.
+`pyproject.toml`'s `all`/`gpu`/`polars-ds` comments are the source of truth for these exclusions.
 
 For development:
 
@@ -59,13 +61,13 @@ cd pyutilz
 pip install -e ".[all,dev]"
 pip install -r requirements-dev.txt   # py-ci-shared -- a git checkout, so it cannot live in [dev]
 pip install pre-commit vulture        # not declared in any extras group; the hooks need both
-pre-commit install
+pre-commit install                    # the push hooks need one more package, see CONTRIBUTING.md
 pytest
 ```
 
 To build this documentation site locally: `pip install -e ".[docs]" && mkdocs serve`.
 
-Requires Python 3.8+. Tested on 3.8 through 3.14.
+Requires Python 3.8+. Tested on 3.8 through 3.15.
 
 ## Quick examples
 

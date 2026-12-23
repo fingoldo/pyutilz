@@ -136,30 +136,18 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Publish the badge document to the badges branch
+      # Nothing is installed in this job: its token can write to the repository, and an installed package would run code beside it.
+      # Both scripts need the standard library only.
+      - name: Write the badge document
         env:
           MATRIX: ${{ needs.plan.outputs.matrix }}
+          RESULT: ${{ needs.test.result }}
+        run: python scripts/ci_version_matrix.py badge --package pandas --legs "$MATRIX" --result "$RESULT" --out "$RUNNER_TEMP/pandas.json"
+
+      - name: Publish it to the badges branch
+        env:
           RESULT: ${{ needs.test.result }}
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
         run: |
-          python -m pip install packaging
-          python scripts/ci_version_matrix.py badge --package pandas --legs "$MATRIX" --result "$RESULT" --out "$RUNNER_TEMP/pandas.json"
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          remote="https://x-access-token:${GH_TOKEN}@github.com/${REPO}.git"
-          if git ls-remote --exit-code --heads "$remote" badges > /dev/null; then
-            git fetch --depth=1 "$remote" badges
-            git checkout -B badges FETCH_HEAD
-          else
-            git checkout --orphan badges
-            git rm -rf --quiet .
-          fi
-          cp "$RUNNER_TEMP/pandas.json" pandas.json
-          git add pandas.json
-          if git diff --cached --quiet; then
-            echo "badge unchanged"
-            exit 0
-          fi
-          git commit -m "pandas badge: $RESULT"
-          git push "$remote" HEAD:badges
+          python scripts/ci_publish_badge.py --file "$RUNNER_TEMP/pandas.json" --message "pandas badge: $RESULT" --repository "$REPO"

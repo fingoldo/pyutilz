@@ -59,9 +59,9 @@ _DECLARED_NARROWINGS = {
     "pyproject::[tool.ruff]::exclude": "VCS/build artifact dirs only. tests/ and scripts/ were REMOVED from this list 2026-09-02 and _benchmarks/ on 2026-09-03 (audit 06/F09), along with the pre-commit hook's mirror of it; all three are linted, with their idiomatic codes exempted per-file instead.",
     "pyproject::[tool.ruff.lint]::per-file-ignores": "Each entry carries its own inline reason at the call site in pyproject.toml; the exemptions are per-file and per-code, never whole-directory.",
     # -- mypy -------------------------------------------------------------------------
-    "pre-commit::mypy::files=^src/pyutilz/(dev/code_audit|stats)/": (
-        "The mirrors-mypy hook is the fast STRICT-mode beachhead, deliberately scoped to the two "
-        "subpackages verified clean under strict settings. The whole-project gate is a separate, "
+    r"pre-commit::mypy::files=^src/pyutilz/(stats/|text/secrets_scrub\.py|system/(single_flight_cache|monitoring)\.py|web/proxy/|llm/openrouter_provider/)": (
+        "The mirrors-mypy hook is the fast STRICT-mode beachhead, deliberately scoped to the modules "
+        "of the strict override table in pyproject.toml. The whole-project gate is a separate, "
         "unscoped hook (mypy-full-blocking) that checks the whole tree."
     ),
     # -- interrogate ------------------------------------------------------------------
@@ -86,6 +86,7 @@ _DECLARED_NARROWINGS = {
     # -- coverage ---------------------------------------------------------------------
     "pyproject::[tool.coverage.report]::fail_under": "The coverage ratchet, measured 84.87% on 2026-09-02 and set at 82 to absorb the Windows/Linux platform delta. Raise it when coverage rises.",
     "ci.yml::test::Run tests with coverage::run::-m=not gpu": "CI runners have no GPU; the gpu-marked tests run on the local GPU machine instead.",
+    "publish.yml::test::Run test suite::run::-m=not gpu": "The release runs the suite as ci.yml does, on the same kind of runner without a GPU.",
     "ci.yml::test::Run tests with coverage::run::--cov-fail-under=85": "The CI half of the same ratchet; test_ci_coverage_gate_matches_pyproject below asserts the two numbers stay equal rather than trusting this note.",
     "dep-floors.yml::lowest-direct::Fast test subset::run::-m=not gpu": "The floors job runs a representative slice of three test files to check that the declared floors import and work; the GPU-marked tests need a GPU runner, which this job does not have.",
 }
@@ -102,7 +103,7 @@ _COMPLETION_WRAPPED_TOOLS = {"python -m mypy": "py_ci_shared.mypy_gate"}
 # "Never trim a `# type: ignore` code" section for why those two branches differ. The extras
 # set below is ci.yml's; a workflow that deliberately installs a different one belongs in
 # _DECLARED_DIFFERENT_EXTRAS with the reason, exactly like a gate narrowing.
-_CANONICAL_EXTRAS = frozenset("pandas polars database system llm nlp cloud speedups dev".split())
+_CANONICAL_EXTRAS = frozenset("pandas polars polars-ds database system llm nlp cloud web dash speedups dev".split())
 
 # Key shape "<workflow>::<comma-joined sorted extras>", so exempting one install command in a
 # file does not exempt the file's other install commands too.
@@ -111,8 +112,8 @@ _DECLARED_DIFFERENT_EXTRAS = {
     "ci.yml::all,dev": "deptry's own install: the dependency-drift scan has to see every declared extra, or it reports each unseen one as unused.",
     "pip-audit.yml::all": "The advisory scan audits what `pip install pyutilz[all]` resolves; it runs no tests, so it needs neither [dev] nor ci.yml's narrower set.",
     "docs.yml::docs": "mkdocs builds prose; it imports no runtime extra, and installing them would add minutes to every docs run.",
-    "pandas-matrix.yml::database,dev,pandas,polars,system": "The pandas matrix runs only the pandas-facing tests, which import the pandas, polars, system and database helpers; llm, nlp, cloud and speedups are not imported by them.",
-    "polars-matrix.yml::database,dev,pandas,polars,system": "The polars matrix runs only the polars-facing tests, which import the same helpers as the pandas matrix; llm, nlp, cloud and speedups are not imported by them.",
+    "pandas-matrix.yml::database,dev,pandas,polars,system": "The pandas matrix runs only the pandas-facing tests, which import the pandas, polars, system and database helpers; the packages of the other extras are not imported by them.",
+    "polars-matrix.yml::database,dev,pandas,polars,system": "The polars matrix runs only the polars-facing tests, which import the same helpers as the pandas matrix; the packages of the other extras are not imported by them.",
 }
 
 _EXTRAS_INSTALL_RE = re.compile(r"""pip install (?:--system )?-e ["']?\.\[([a-z0-9,_-]+)\]["']?""")

@@ -1,10 +1,10 @@
 """Extra tests for strings.py — covers uncovered lines."""
 
-import pytest
-from tests.spacy_gate_support import importorskip_working_spacy
 import os
 import tempfile
 from unittest.mock import patch, MagicMock
+
+from tests.spacy_model_support import require_spacy_model
 
 # ---------------------------------------------------------------------------
 # jsonize_atrtributes — lines 83, 115-137
@@ -503,15 +503,7 @@ class TestTokenizeText:
 
 class TestSpacySentTokenize:
     def test_splits_into_sentences(self):
-        """Requires the spaCy English small model, which is a heavyweight optional asset -- the
-        precondition is an explicit skip naming exactly what is missing, not an if/else."""
-        pytest.importorskip("spacy")
-        spacy = importorskip_working_spacy()
-        try:  # audit-exempt: except_skip_masks_call_under_test -- spacy helper guards spacy.load() of an undownloaded model; the code under test is outside it
-            spacy.load("en_core_web_sm")
-        except OSError:
-            pytest.skip("spaCy model 'en_core_web_sm' is not downloaded on this host")
-
+        require_spacy_model()
         from pyutilz.text.strings import spacy_sent_tokenize
 
         sents = spacy_sent_tokenize("The cat sat. The dog barked! Did it rain?")

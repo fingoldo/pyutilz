@@ -499,8 +499,8 @@ def retune_all(
     # which we catch here to skip GPU specs (CPU specs still run).
     try:
         gpu_groups = _group_gpus_by_model()
-    except ImportError:
-        logger.warning("GPUtil not available; skipping multi-GPU grouping. " "Install with: pip install gputil")
+    except ImportError as exc:
+        logger.warning('GPUtil not available (%s); skipping multi-GPU grouping. Install with: pip install "pyutilz[system]"', exc)
         gpu_groups = {}
 
     results = {}  # {(model, kernel_name): n_regions} -- keyed per (model, kernel), NOT clobbered

@@ -320,8 +320,8 @@ def _gpu_initial_conditions_ok(min_gpu_free_ram_gb: float, gpu_ids: list) -> boo
         return True  # no minimum requested: every GPU passes the check, so there is nothing to verify
     try:
         import GPUtil
-    except ImportError:
-        logger.warning("GPUtil not available, so the requested GPU free RAM (%s GB) cannot be verified", min_gpu_free_ram_gb)
+    except ImportError as exc:
+        logger.warning("GPUtil not available, so the requested GPU free RAM (%s GB) cannot be verified: %s: %s", min_gpu_free_ram_gb, type(exc).__name__, exc)
         return False
 
     gpus = GPUtil.getGPUs()

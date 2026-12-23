@@ -864,8 +864,8 @@ def get_gpuutil_gpu_info(attrs: Union[str, list] = "name,memoryTotal,memoryFree,
 
     try:
         import GPUtil
-    except Exception:
-        logger.warning("Can't import GPUtil.")
+    except Exception as e:
+        logger.warning("Can't import GPUtil: %s: %s", type(e).__name__, e)
         return devices
 
     try:

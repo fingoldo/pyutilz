@@ -29,11 +29,9 @@ jobs:
       uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884  # v10.3.0
 
     - name: Install the package and its dev requirements
-      env:
-        UV_SYSTEM_PYTHON: "1"
       run: |
-        uv pip install -e ".[pandas,polars,database,system,llm,nlp,cloud,speedups,dev]"
-        uv pip install -r requirements-dev.txt
+        uv pip install --system -e ".[pandas,polars,polars-ds,database,system,llm,nlp,cloud,web,dash,speedups,dev]"
+        uv pip install --system -r requirements-dev.txt
 
     - name: Pick the base commit one week back
       run: |

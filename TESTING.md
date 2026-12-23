@@ -144,13 +144,16 @@ identity assertions comparing an old vs. new implementation) vs. `tests/test_ker
 header), but no test uses its `benchmark` fixture -- a `test_*_benchmark` name in `tests/` always
 belongs to one of the three surfaces above, never to that plugin.
 
-## Pre-commit hook
+## Commit and push hooks
 
 ```bash
 pip install pre-commit vulture && pre-commit install
 ```
 
-The hook runs the meta-test suite on every commit — measured at ~2 min on the reference box
+This installs both stages. The push hooks also need `host_gate_lock`, once per machine; the setup
+instructions in `CONTRIBUTING.md` show how.
+
+A push runs the meta-test suite — measured at ~2 min on the reference box
 (2026-09-02), not the seconds-scale cost the name suggests. For tight inner-loop work, a
 `manual`-stage variant skips the two sub-process-spawning tests
 (`test_optional_deps_isolation.py`, `test_no_top_level_side_effects.py`) and roughly halves that,
@@ -161,7 +164,7 @@ pre-commit run --hook-stage=manual pyutilz-meta-tests-static-only
 ```
 
 If a full meta-test run is too slow for your loop, run that manual variant while iterating and
-let the blocking pre-commit hook do the full pass at commit time — `--no-verify` skips every
+let the blocking push hook do the full pass — `--no-verify` skips every
 other gate too (Black, ruff, bandit, vulture, deptry) and is not the cheaper option it looks like.
 
 ## Local pip-audit on Windows

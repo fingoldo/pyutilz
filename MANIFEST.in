@@ -5,13 +5,16 @@
 # a vendored-source consumer) could not run the suite to validate their build, and could not read
 # offline the changelog that project.urls.Changelog advertises.
 #
-# Only *.py and *.json are collected from tests/ (the suite's only two file types today -- test
-# modules plus test_meta/'s API/annotation baseline snapshots); widening the pattern set just
-# makes every build print a "no files found matching" warning.
+# tests/ and scripts/ are taken by file type; the build job of ci.yml compares the archive with the files that git knows there, so a type that
+# is missing here fails that job.
+#
+# The suite runs from the unpacked archive, without the tests in tests/test_meta: those check the repository itself (its workflows, hooks, docs and audit
+# records), which the archive does not have. tests/conftest.py leaves them out where there is no git checkout.
 
 include CHANGELOG.md
 include CONTRIBUTING.md
 include TESTING.md
 include requirements-dev.txt
 
-recursive-include tests *.py *.json
+recursive-include tests *.py *.json *.jsonl
+recursive-include scripts *.py

@@ -64,23 +64,18 @@ jobs:
             pyproject.toml
             requirements-dev.txt
 
-      # Extras set kept identical to ci.yml's test job (all runtime extras except
-      # [gpu]/[dash]/[prefect]/[tensorflow]). `speedups` was missing until 2026-09-03, so this
+      # The same extras as in ci.yml's test job. `speedups` was missing until 2026-09-03, so this
       # coverage run always took the stdlib-json fallback branch and the merged report
       # understated every orjson-backed line.
-      - name: Install pyutilz with all runtime extras + dev tooling
-        env:
-          UV_SYSTEM_PYTHON: "1"
+      - name: Install pyutilz with the extras of the test job + dev tooling
         run: |
-          uv pip install -e ".[pandas,polars,database,system,llm,nlp,cloud,speedups,dev]"
+          uv pip install --system -e ".[pandas,polars,polars-ds,database,system,llm,nlp,cloud,web,dash,speedups,dev]"
 
       # tests/conftest.py imports py_ci_shared while registering pytest options, so a run without it dies at collection
       # (the nightly failed with ModuleNotFoundError after the uv migration dropped this step). ci.yml installs it the same way:
       # the one SHA pin lives in requirements-dev.txt, not in [dev], whose metadata cannot carry a git+https requirement.
       - name: Install py-ci-shared (pinned in requirements-dev.txt)
-        env:
-          UV_SYSTEM_PYTHON: "1"
-        run: uv pip install -r requirements-dev.txt
+        run: uv pip install --system -r requirements-dev.txt
 
       - name: Show installed versions
         run: |

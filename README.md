@@ -6,7 +6,7 @@
 [![coverage](https://img.shields.io/codecov/c/github/fingoldo/pyutilz/master?label=coverage)](https://codecov.io/gh/fingoldo/pyutilz)
 [![Ruff](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/astral-sh/ruff/main/assets/badge/v2.json)](https://github.com/astral-sh/ruff)
 [![pre-commit](https://img.shields.io/badge/pre--commit-enabled-brightgreen?logo=pre-commit)](https://github.com/pre-commit/pre-commit)
-[![Python 3.8-3.14](https://img.shields.io/badge/python-3.8%20%7C%203.9%20%7C%203.10%20%7C%203.11%20%7C%203.12%20%7C%203.13%20%7C%203.14-blue.svg)](https://github.com/fingoldo/pyutilz)
+[![Python 3.8-3.15](https://img.shields.io/badge/python-3.8%20%7C%203.9%20%7C%203.10%20%7C%203.11%20%7C%203.12%20%7C%203.13%20%7C%203.14%20%7C%203.15-blue.svg)](https://github.com/fingoldo/pyutilz)
 [![types: py.typed](https://img.shields.io/badge/types-py.typed-blue.svg)](https://peps.python.org/pep-0561/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![docs](https://github.com/fingoldo/pyutilz/actions/workflows/docs.yml/badge.svg?branch=master&event=push)](https://fingoldo.github.io/pyutilz/)
@@ -23,12 +23,13 @@ pip install pyutilz[all,dev]          # full install (recommended -- see the not
 
 pip install pyutilz                   # core only: orjson, numba, numpy, joblib, portalocker, psutil, pandas, tqdm, pympler
 pip install pyutilz[dataframes]       # pandas + pyarrow + polars
+pip install pyutilz[polars-ds]        # polars + polars-ds (Python 3.9+ only), for the feature builders of data.polarslib
 pip install pyutilz[database]         # SQLAlchemy + psycopg2 + pymysql + redis + filelock
-pip install pyutilz[web]              # selenium + undetected-chromedriver + requests + curl-cffi
+pip install pyutilz[web]              # selenium + undetected-chromedriver + requests + curl-cffi + setuptools (Python 3.12+ only)
 pip install pyutilz[cloud]            # boto3 + google-cloud-storage
 pip install pyutilz[nlp]              # spacy (>=3.10 only) + nltk + tiktoken + jellyfish + beautifulsoup4 + inflect + emoji-data-python
 pip install pyutilz[llm]              # anthropic + google-genai (>=1.51, Python 3.10+ only) + httpx + tenacity + pydantic + pydantic-settings + tiktoken + backports-zoneinfo (Python 3.8 only)
-pip install pyutilz[system]           # scipy + Pillow + py-cpuinfo + GPUtil + xmltodict + jellyfish
+pip install pyutilz[system]           # scipy + Pillow + py-cpuinfo + GPUtil + xmltodict + jellyfish + setuptools (Python 3.12+ only)
 pip install pyutilz[stats]            # documented empty alias -- pyutilz.stats needs only core numpy
 pip install pyutilz[speedups]         # empty alias kept for install compatibility -- orjson is already a core dependency
 pip install pyutilz[dash]             # flask + dash + dash-bootstrap-components (pyutilz.dev.dashlib)
@@ -39,18 +40,19 @@ pip install pyutilz[docs]             # mkdocs-material, to build this documenta
 pip install pyutilz[dev]              # pydantic + pytest + pytest-cov + pytest-benchmark + pytest-asyncio + pytest-instafail + pytest-progress + pytest-timeout + pytest-xdist + pytest-randomly + hypothesis + jinja2 + ruff + black + mypy + bandit + sqlglot
 ```
 
-`[all]` = `pandas,polars,database,web,cloud,nlp,llm,system,stats,speedups`. It deliberately leaves out four
+`[all]` = `pandas,polars,database,web,cloud,nlp,llm,system,stats,speedups`. It deliberately leaves out five
 groups, so `pip install pyutilz[all]` canNOT import `pyutilz.dev.dashlib` or
 `pyutilz.system.scheduling.prefect` -- add the extra explicitly (`pip install "pyutilz[all,dash]"`):
 
 - `[dash]` -- a whole flask/dash web-server stack for one notebook-dashboard helper.
 - `[prefect]` -- a full workflow-orchestration runtime with a large transitive tree.
 - `[tensorflow]` -- a multi-hundred-MB ML framework used by exactly one function.
+- `[polars-ds]` -- needed by two feature builders only, and without wheels for musl (Alpine) and free-threaded builds.
 - `[gpu]` -- PyPI's `cupy` is sdist-only, so this extra triggers a full local NVCC build. Install
   the matching binary wheel yourself instead (`pip install cupy-cuda12x`) and skip the extra;
   nothing breaks without it, since every cupy import site is `try/except`-guarded.
 
-`pyproject.toml`'s `all`/`gpu` comments are the source of truth for these exclusions.
+`pyproject.toml`'s `all`/`gpu`/`polars-ds` comments are the source of truth for these exclusions.
 
 For development:
 
@@ -60,11 +62,11 @@ cd pyutilz
 pip install -e ".[all,dev]"
 pip install -r requirements-dev.txt   # py-ci-shared -- a git checkout, so it cannot live in [dev]
 pip install pre-commit vulture        # not declared in any extras group; the hooks need both
-pre-commit install
+pre-commit install                    # the push hooks need one more package, see CONTRIBUTING.md
 pytest
 ```
 
-Requires Python 3.8+. Tested on 3.8 through 3.14.
+Requires Python 3.8+. Tested on 3.8 through 3.15.
 
 ## Modules
 

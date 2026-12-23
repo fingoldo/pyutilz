@@ -28,7 +28,7 @@ PROSE_FILES = [REPO_ROOT / name for name in ("README.md", "CONTRIBUTING.md", "TE
 MODULE_DOCS = [REPO_ROOT / "README.md", REPO_ROOT / "docs" / "modules.md", REPO_ROOT / "docs" / "index.md", REPO_ROOT / "CHANGELOG.md"]
 
 # One documented extras bullet in README's install block.
-_EXTRAS_BULLET_RE = r"pip install pyutilz\[(\w+)\]\s*#\s*(.*)"
+_EXTRAS_BULLET_RE = r"pip install pyutilz\[([\w-]+)\]\s*#\s*(.*)"
 # The prose sentence stating what the aggregate [all] group resolves to.
 _AGGREGATE_RE = r"`\[(all)\]` = `([\w,]+)`"
 

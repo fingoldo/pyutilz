@@ -28,9 +28,10 @@ _STEP_NAME = "Verify tag matches pyproject.toml version"
 
 def _find_step(name: str) -> dict:
     workflow = yaml.safe_load(_WORKFLOW_PATH.read_text(encoding="utf-8"))
-    for step in workflow["jobs"]["build"]["steps"]:
-        if step.get("name") == name:
-            return step
+    for job in workflow["jobs"].values():
+        for step in job["steps"]:
+            if step.get("name") == name:
+                return step
     raise AssertionError(f"step {name!r} not found in {_WORKFLOW_PATH}")
 
 

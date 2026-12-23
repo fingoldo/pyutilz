@@ -14,6 +14,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from tests.heartbeat_thread_support import no_retry_thread_left
 from pyutilz.system import monitoring
 from pyutilz.system.monitoring import job_completed
 
@@ -215,3 +216,19 @@ class TestGivingUpAndExit:
         thread.join(timeout=5.0)
         assert not thread.is_alive(), "no thread is kept alive when nothing is pending"
         assert threading.active_count() >= 1
+
+
+class TestNoThreadOutlivesItsTest:
+    """The suite-wide fixture stops the thread of every retrier, so that no test is answered for by the retries of an earlier one."""
+
+    def test_a_retrier_with_work_left_is_stopped(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(monitoring, "_attempt", lambda *args, **kwargs: False)
+        plain_init = monitoring._HeartbeatRetrier.__init__
+        with no_retry_thread_left(monitoring):
+            retrier = monitoring._HeartbeatRetrier()
+            retrier.submit(monitoring._Pending(("https://x/left", "complete"), "https://x/left", None, None, "healthchecks.io", "left"))
+            thread = retrier._thread
+            assert thread is not None and thread.is_alive()
+        assert not thread.is_alive()
+        assert retrier.pending_count() == 0
+        assert monitoring._HeartbeatRetrier.__init__ is plain_init, "the class is as it was before"

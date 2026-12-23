@@ -25,22 +25,23 @@ on:
         default: false
 
 concurrency:
-  group: ci-${{ github.ref }}
-  # Superseded PR runs are worth cancelling; a push to master is not. The 21-leg matrix takes
-  # longer than the gap between pushes on a busy day, so cancelling meant master's own result was
-  # never established -- three consecutive runs died at 10-20 of 21 legs with zero failures and
-  # nothing to show for the minutes spent.
+  # GitHub keeps one waiting run per group and cancels it when the next one arrives. So a push has a group of its own (two pushes close together both
+  # get a result), and the weekly sweep does not share one with pushes to the same branch.
+  group: ci-${{ github.event_name }}-${{ github.ref }}${{ github.event_name == 'push' && format('-{0}', github.sha) || '' }}
+  # Superseded PR runs are worth cancelling; a push to master is not. The matrix takes longer than the gap between
+  # pushes on a busy day, so cancelling meant master's own result was never established -- three consecutive runs died
+  # half-way with zero failures and nothing to show for the minutes spent.
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
 
 jobs:
-  # The matrix is chosen by EVENT, as in mlframe's ci.yml. A push runs five representative legs: ubuntu on
-  # the floor (3.8), the coverage leg (3.11) and the ceiling (3.14), plus windows and macOS on 3.11 so both
+  # The matrix is chosen by EVENT, as in mlframe's ci.yml. A push runs a few representative legs: ubuntu on
+  # the floor (3.8), the coverage leg (3.11) and the newest versions, plus windows and macOS on 3.11 so both
   # non-linux branches of the platform-specific code (wmi/pywin32, cp1251 console, POSIX permission bits)
   # still run on every commit. A pull_request, the weekly schedule and a workflow_dispatch with
-  # full_matrix=true run the full 21-leg sweep. The full sweep on every push cost ~150 runner-minutes
+  # full_matrix=true run every version on every OS. That on every push cost ~150 runner-minutes
   # (macOS billed 10x, windows 2x) and queued behind the ~20-concurrent-job account budget.
   matrix-setup:
     name: Choose the matrix for this event
@@ -68,8 +69,9 @@ jobs:
               # runs on the Intel image instead of being dropped.
               legs += [{"os": "macos-15-intel" if v in ("3.8", "3.9") else "macos-15", "python-version": v} for v in versions]
               # Free-threaded legs (optional, continue-on-error): orjson publishes no free-threaded wheel on PyPI, so
-              # the install drops it through .github/ci/free-threaded-overrides.txt and jsonlib runs on the stdlib.
-              legs += [{"os": "ubuntu-24.04", "python-version": v, "free_threaded": True} for v in ("3.13t", "3.14t", "3.15t")]
+              # the install drops it through .github/ci/free-threaded-overrides.txt and jsonlib runs on msgspec.
+              # There is no 3.13t leg: numba, llvmlite and msgspec, all three needed by the core, never had a wheel for it.
+              legs += [{"os": "ubuntu-24.04", "python-version": v, "free_threaded": True} for v in ("3.14t", "3.15t")]
           else:
               legs = [{"os": "ubuntu-22.04" if v == "3.8" else "ubuntu-24.04", "python-version": v} for v in ("3.8", "3.11", "3.14", "3.15")]
               legs += [{"os": "windows-2025", "python-version": "3.11"}, {"os": "macos-15", "python-version": "3.11"}]
@@ -123,16 +125,16 @@ jobs:
       # Single unconditional install for every matrix leg. The two Python-floor incompatibilities
       # that used to force a per-leg hand-edited install command are now expressed as environment
       # markers in pyproject.toml itself (`spacy ; python_version >= '3.10'` for [nlp]'s
-      # thinc>=8.3.12 floor, `google-genai ; python_version >= '3.9'` for [llm]), so pip resolves
+      # thinc>=8.3.12 floor, `google-genai ; python_version >= '3.10'` for [llm]), so pip resolves
       # each leg correctly from metadata rather than from a hand-transcribed package list here
       # that silently drifts whenever those groups change (2026-09-02 packaging audit).
+      # Left out are the extras that no test here needs: gpu, prefect, tensorflow and docs (pyproject.toml's comment on `all` has the reasons).
       env:
-        UV_SYSTEM_PYTHON: "1"
         FREE_THREADED: ${{ matrix.free_threaded }}
       run: |
         OVERRIDE=()
         if [ "$FREE_THREADED" = "true" ]; then OVERRIDE=(--override .github/ci/free-threaded-overrides.txt); fi
-        uv pip install -e ".[pandas,polars,database,system,llm,nlp,cloud,speedups,dev]" "${OVERRIDE[@]}"
+        uv pip install --system -e ".[pandas,polars,polars-ds,database,system,llm,nlp,cloud,web,dash,speedups,dev]" "${OVERRIDE[@]}"
         # The meta-suite imports py_ci_shared directly (value_bearing_asserts, deferred_drift,
         # gate_integrity, ...). It is deliberately NOT in [dev] - a git+https requirement in project
         # metadata makes the distribution unpublishable - so it is installed from the declared
@@ -140,21 +142,19 @@ jobs:
         # let CI and the declared dependency name different commits.
         # py-ci-shared requires python>=3.9: the requirement's marker skips it on the 3.8 legs, where
         # conftest ignores the meta-tests that import it; on every other leg a missing install fails.
-        uv pip install -r requirements-dev.txt "${OVERRIDE[@]}"
+        uv pip install --system -r requirements-dev.txt "${OVERRIDE[@]}"
 
-    - name: Download nltk punkt_tab data
-      # [nlp] installs the nltk PACKAGE but not its corpora -- those are a separate runtime
-      # download, never bundled by pip. tests/test_tokenizers_extra.py's
-      # AdvancedTokenizer.tokenize() calls nltk.sent_tokenize(), which needs punkt_tab on disk.
-      # Runs on every leg now that [nlp] itself installs everywhere (only spacy is
-      # marker-gated to >=3.10); nltk has no such floor.
-      run: python -c "import nltk; nltk.download('punkt_tab')"
+    - name: Check that the installed extras can be imported
+      # The tests of an optional package skip themselves when it cannot be imported, so without this step a package that is broken on one leg leaves
+      # that leg green. The free-threaded legs drop the packages that have no wheel for them, so there it would only repeat the override file.
+      if: matrix.free_threaded != true
+      run: python scripts/ci_check_extras.py pandas,polars,polars-ds,database,system,llm,nlp,cloud,web,dash,speedups
 
-    - name: Download the spaCy model AdvancedTokenizer loads
-      # spaCy ships no models with the package -- pyutilz.text.tokenizers.AdvancedTokenizer loads
-      # en_core_web_sm in __init__, and its tests skip without it. `|| true` because [nlp] gates
-      # spacy behind python_version >= '3.10', so the 3.8/3.9 legs have no spacy to download into.
-      run: python -m spacy download en_core_web_sm || true
+    - name: Download the language data
+      # [nlp] installs nltk and spaCy without their data, which is a separate download: AdvancedTokenizer.tokenize() calls nltk.sent_tokenize(), which
+      # needs punkt_tab, and AdvancedTokenizer loads en_core_web_sm in __init__. The script repeats a failed download and fails when the data still does
+      # not load. Only the legs without spaCy (Python below 3.10) do without the model.
+      run: python scripts/ci_language_data.py
 
     - name: Point the gate tests at the installed py-ci-shared
       # pyproject's ruff `extend` and the timezone/complexity gates read $PY_CI_SHARED_DIR/configs/. The package
@@ -238,7 +238,7 @@ jobs:
           # pyproject's ruff `extend` reads the shared base config from this checkout.
           PY_CI_SHARED_DIR: ${{ github.workspace }}/py-ci-shared
         run: |
-          python -m pip install "ruff==0.16.1"
+          python -m pip install "ruff==0.16.10"
           python -m ruff check --select C901 --no-cache src scripts tests
 
   lint-blocking:
@@ -265,70 +265,80 @@ jobs:
     # already builds+twine-checks on tag push, but that's too late to catch a packaging bug --
     # by then it's the actual release). Mirrors mlframe's ci.yml build-verification job.
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 30
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       with:
         persist-credentials: false
 
+    # A Python above 3.11, because 3.12 removed distutils: an extra whose package still imports it fails here and not at a user's.
     - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7.0.0
       with:
-        python-version: "3.11"
-        cache: pip
-        cache-dependency-path: pyproject.toml
+        python-version: "3.14"
+
+    - name: Set up uv
+      uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884  # v10.3.0
+      with:
+        enable-cache: true
+        cache-dependency-glob: pyproject.toml
 
     - name: Build distributions
+      # With the tools that publish.yml builds a release with, so that an update of them is tried here first.
       run: |
-        python -m pip install --upgrade pip build
-        python -m build
+        python -m pip install --require-hashes -r .github/release/requirements.txt
+        python -m build --no-isolation
 
     - name: Verify distributions with twine
       run: |
-        pip install twine
+        python -m pip install twine
         twine check dist/*
 
     - name: Verify sdist ships tests + changelog
-      # MANIFEST.in is the only thing putting these in the tarball, and a MANIFEST typo fails
-      # silently (setuptools just omits the files). Found 2026-09-02: the sdist contained neither,
-      # so downstream redistributors could not run the suite against their own build.
+      # MANIFEST.in is the only thing putting these in the tarball, and what it does not match is left out
+      # silently. Found 2026-09-02: the sdist contained neither, so downstream redistributors could not run
+      # the suite against their own build. Compared file by file since a fixture of a new file type was missing.
       run: |
         python - <<'PY'
-        import glob, sys, tarfile
+        import glob, subprocess, sys, tarfile
         sdist = glob.glob("dist/*.tar.gz")[0]
-        names = tarfile.open(sdist).getnames()
-        missing = [w for w in ("/tests/", "/CHANGELOG.md") if not any(w in n for n in names)]
-        if missing:
+        packed = {name.partition("/")[2] for name in tarfile.open(sdist).getnames()}
+        tracked = subprocess.run(["git", "ls-files", "tests", "scripts", "CHANGELOG.md"], check=True, capture_output=True, text=True).stdout.splitlines()
+        missing = [name for name in tracked if name not in packed]
+        if missing or not tracked:
             sys.exit(f"sdist {sdist} is missing {missing} -- check MANIFEST.in")
-        print(f"sdist OK: {len(names)} entries, tests/ and CHANGELOG.md present")
+        print(f"sdist OK: {len(packed)} entries, all {len(tracked)} tracked files of tests/ and scripts/ and the changelog are there")
         PY
 
-    - name: Install wheel + smoke import
-      run: |
-        pip install dist/*.whl
-        python -c "import pyutilz; print('pyutilz', pyutilz.__version__)"
+    - name: Install the wheel with one extra at a time and import its modules
+      run: python scripts/ci_extras_alone.py dist/*.whl
 
   # Single aggregation point for branch-protection required status checks: the actual gating
-  # jobs above are a python-version matrix (currently 7 versions) plus several reusable-workflow
+  # jobs above are a python-version matrix plus several reusable-workflow
   # calls, so their individual check names churn whenever the matrix is resized -- listing them
   # all as required checks would go stale silently. This job's own fixed name is the one required
   # check; `if: always()` lets it run even after an upstream failure so it can report that failure
   # itself rather than being skipped (a skipped required check blocks merge same as a failed one,
   # but with no clear reason in the PR UI). lint-advisory is intentionally excluded -- it's
   # advisory by design (see lint-advisory.yml), never a merge gate. Mirrors mlframe's ci.yml.
+  # Every other job is in `needs`, matrix-setup too, and only `success` passes: when matrix-setup fails, GitHub
+  # reports the test legs as skipped, and a gate that looked for failures only was green with no test run.
+  # tests/test_ci_workflows.py holds both.
   ci-required:
     name: CI required checks
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
-    needs: [test, ruff-blocking, complexity-blocking, lint-blocking, build]
+    needs: [matrix-setup, test, ruff-blocking, complexity-blocking, lint-blocking, build]
     steps:
       - name: Check all required jobs succeeded
         env:
           NEEDS_JSON: ${{ toJson(needs) }}
-          ANY_FAILED: ${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') }}
+          RESULTS: ${{ join(needs.*.result, ' ') }}
         run: |
           echo "$NEEDS_JSON"
-          if [[ "$ANY_FAILED" == "true" ]]; then
-            echo "One or more required jobs failed or were cancelled."
-            exit 1
-          fi
+          for result in $RESULTS; do
+            if [[ "$result" != "success" ]]; then
+              echo "::error::A required job ended with '$result'."
+              exit 1
+            fi
+          done

@@ -70,10 +70,15 @@ pip install -r requirements-dev.txt
 
 # pre-commit itself and vulture are NOT declared in any extras group or requirements file --
 # install them explicitly, or `pre-commit install` fails on the next line and the blocking
-# `vulture-blocking` hook fails on your first commit with "No module named vulture".
+# `vulture-blocking` hook fails on your first push with "No module named vulture".
 pip install pre-commit vulture
 
-# Install the pre-commit hooks (runs the meta-test suite + linters on every commit)
+# The heavy push hooks start through host_gate_lock, which lets one of them run at a time on a machine.
+# No requirement installs it: do this once per machine, or a push fails with "No module named host_gate_lock".
+git clone https://github.com/fingoldo/py-ci-shared.git ../py-ci-shared
+pip install -e ../py-ci-shared/packages/host_gate_lock
+
+# Install the hooks: quick checks on every commit; the meta-test suite, mypy and the other slow gates on every push
 pre-commit install
 
 # Verify installation
@@ -91,7 +96,7 @@ pip install -e .[web]         # For web scraping development
 pip install -e .[dev]         # For development tools only
 pip install -e .[docs]        # mkdocs-material, to build/preview the documentation site
 pip install -r requirements-dev.txt   # py-ci-shared (needed by the pre-commit hooks)
-pip install pre-commit vulture        # not covered by any extra or requirements file
+pip install pre-commit vulture        # not covered by any extra or requirements file; host_gate_lock is one more, see above
 ```
 
 `[all]` does NOT include `[dash]`, `[prefect]`, `[tensorflow]` or `[gpu]` — see the `all` group's

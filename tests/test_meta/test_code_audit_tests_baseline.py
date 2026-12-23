@@ -35,13 +35,12 @@ are keyed by check plus TEST FUNCTION NAME rather than by line number, because a
 numbers rot on every edit above the site -- which is exactly what had happened to three of them
 by 2026-09-03 (audit F10):
 
-* ``except_skip_masks_call_under_test`` x5 -- ``test_llm_live.py``'s
+* ``except_skip_masks_call_under_test`` x4 -- ``test_llm_live.py``'s
   ``test_generate_json_smoke`` catches only ``asyncio.TimeoutError`` (an infinite tenacity retry
   against a rate-limited key) and its sibling re-``raise``s anything that is not an upstream
   503/quota message; ``test_pandaslib_extra2.py``'s dtype-availability helper has an ``except``
   covering the ``pd.array(...)`` construction only (the function under test is called outside
-  it); ``test_strings_extra2.py``'s spacy helper covers ``spacy.load()`` of an undownloaded
-  model; and ``test_meta/test_complexity_ratchet.py``'s helper skips when ruff is absent from
+  it); and ``test_meta/test_complexity_ratchet.py``'s helper skips when ruff is absent from
   PATH or returns non-JSON, neither of which is the code under test. The scanner sees the
   ``try`` but not the narrowing.
 * ``vacuous_assertion`` x2 -- ``system/test_hardware_detection.py``'s power-plan and battery

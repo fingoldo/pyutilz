@@ -1,10 +1,16 @@
 # Pre-commit hooks for pyutilz.
 #
-# Install:
+# Install (CONTRIBUTING.md has the whole setup; the push hooks also need host_gate_lock, once per machine):
 #   pip install pre-commit && pre-commit install
 #
-# The hook runs the meta-test suite under ``tests/test_meta/`` on every
-# commit. This is exactly the set of tests designed to catch package-
+# That installs both stages, see default_install_hook_types below.
+#
+# A commit runs the checks that take seconds: secrets, typos, ruff, Black, the
+# workflow linters and mypy on the strictly typed modules.
+#
+# A push runs the slow ones: mypy on the whole project, bandit, vulture,
+# interrogate, deptry, a smoke test, and the meta-test suite under
+# ``tests/test_meta/``. This is exactly the set of tests designed to catch package-
 # level drift: lazy-import-proxy breaks, alias-vs-target mismatches,
 # top-level side-effect regressions, optional-dep contamination, and
 # API-snapshot drift. Total runtime: about 3 min (measured 2026-09-02; the
@@ -16,6 +22,9 @@
 # A ``manual``-stage variant is also defined for tight inner-loop work
 # — it skips the sub-process tests (PT-8 and PT-9) and runs in ≈ 5 s:
 #   pre-commit run --hook-stage=manual pyutilz-meta-tests-static-only
+
+# Plain ``pre-commit install`` sets up the commit stage only, and a contributor who followed the guide never saw a push gate run.
+default_install_hook_types: [pre-commit, pre-push]
 
 repos:
   # Secret-scanner -- catches accidental commits of LLM API keys
@@ -179,16 +188,20 @@ repos:
         types: [python]
         stages: [pre-commit]
 
-  # MyPy: scoped to the strict-mode beachhead (see [tool.mypy.overrides] in
-  # pyproject.toml) -- dev.code_audit and stats, both verified clean 2026-07-06.
+  # MyPy: scoped to the modules of the strict [[tool.mypy.overrides]] table in
+  # pyproject.toml, so an untyped function in one of them is reported by the commit.
   # Expanding the files= regex is gated on a dedicated typing pass per subpackage,
-  # same policy as mlframe. numpy pinned <2.5: 2.5+'s bundled .pyi stubs use PEP 695
+  # same policy as mlframe; tests/test_ci_workflows.py compares it with the table.
+  # numpy pinned <2.5: 2.5+'s bundled .pyi stubs use PEP 695
   # `type` statements that mypy rejects under python_version="3.10".
+  # The first two args are the defaults of this hook. The cache is its own because the
+  # whole-project hook runs another mypy release, and each discards what the other stored.
   - repo: https://github.com/pre-commit/mirrors-mypy
     rev: v2.4.1
     hooks:
       - id: mypy
-        files: '^src/pyutilz/(dev/code_audit|stats)/'
+        files: '^src/pyutilz/(stats/|text/secrets_scrub\.py|system/(single_flight_cache|monitoring)\.py|web/proxy/|llm/openrouter_provider/)'
+        args: [--ignore-missing-imports, --scripts-are-modules, --cache-dir=.mypy_cache/strict-hook]
         additional_dependencies: ['numpy<2.5']
 
   # Security-lint gate: bandit -ll (medium+ severity). Blocking since 2026-07-09 -- triaged to 0
@@ -263,12 +276,13 @@ repos:
   # Workflow-security gate: zizmor (unpinned actions, template-injection, excessive
   # permissions, credential persistence in .github/workflows/*.yml). Blocking since 2026-07-11
   # -- this repo's own workflows were triaged to 0 findings alongside mlframe's (see ci.yml's
-  # lint-blocking call, run-zizmor: true); mirrors that CI gate exactly.
+  # lint-blocking call, run-zizmor: true); mirrors that CI gate exactly. The version is ZIZMOR_VERSION in
+  # py-ci-shared's tool_versions.py, which that CI job runs; without one uvx takes whatever is newest.
   - repo: local
     hooks:
       - id: zizmor-blocking
         name: "zizmor workflow security scan (blocking)"
-        entry: uvx zizmor .
+        entry: uvx zizmor@1.30.1 .
         language: system
         pass_filenames: false
         files: '^\.github/workflows/.*\.ya?ml$'
@@ -330,8 +344,8 @@ repos:
         pass_filenames: false
         stages: [pre-push]
 
-  # Pre-push smoke tests. CI runs the whole suite (~12 min locally, 21 matrix legs on CI: -m "not gpu" -n auto
-  # --cov-fail-under=85); that is CI's job. Locally push runs the meta-tests + whole-project gates above and this
+  # Pre-push smoke tests. CI runs the whole suite (~12 min locally) on a matrix of systems and Python versions, with the
+  # coverage floor; that is CI's job. Locally push runs the meta-tests + whole-project gates above and this
   # small smoke subset (tests/stats, the mypy-strict beachhead package). Left to CI: the full suite, the coverage
   # floor, the OS/Python matrix, CodeQL, dependency-review, pip-audit, docs build, build/twine checks.
   - repo: local

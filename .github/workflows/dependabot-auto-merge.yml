@@ -1,8 +1,9 @@
 name: Dependabot auto-merge
 
-# Enables EVERY Dependabot PR (github-actions ecosystem; pip is currently disabled via
-# open-pull-requests-limit: 0, see dependabot.yml) to merge itself once this repo's own CI is
-# green, without a human clicking merge or reviewing the version jump -- including major bumps.
+# Enables EVERY Dependabot PR (github-actions, pre-commit and pip, see dependabot.yml) to merge
+# itself once this repo's own CI is green, without a human clicking merge or reviewing the version
+# jump -- including major bumps. For pip those come one per PR: dependabot.yml groups minor and
+# patch updates only.
 # Mirrors mlframe's dependabot-auto-merge.yml (2026-08-23): a manual per-PR review step is toil
 # without a real safety payoff once branch protection's required status checks (CI required
 # checks, MyPy, Black) are the actual gate -- a genuinely breaking bump fails CI and auto-merge

@@ -54,11 +54,16 @@ def test_f06_pin_check_fails_on_a_different_pin(tmp_path):
     assert out.returncode == 1 and "0.0.1" in out.stdout, out.stdout
 
 
+in_a_checkout = pytest.mark.skipif(not (REPO_ROOT / ".pre-commit-config.yaml").exists(), reason="the source distribution has no hooks")
+
+
+@in_a_checkout
 def test_f06_pin_check_is_wired_as_a_hook():
     text = (REPO_ROOT / ".pre-commit-config.yaml").read_text(encoding="utf-8")
     assert "py_ci_shared.pinned_tool_versions" in text
 
 
+@in_a_checkout
 def test_f09_benchmarks_is_no_longer_excluded_from_ruff():
     pyproject = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
     precommit = (REPO_ROOT / ".pre-commit-config.yaml").read_text(encoding="utf-8")

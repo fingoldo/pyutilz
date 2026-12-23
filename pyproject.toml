@@ -41,6 +41,7 @@ classifiers = [
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
     "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
     "Framework :: AsyncIO",
     "Topic :: Software Development :: Libraries",
     "Topic :: Software Development :: Libraries :: Python Modules",
@@ -152,6 +153,15 @@ polars = [
     "python-dateutil>=2.8",
 ]
 
+# The feature builders of data/polarslib (build_aggregate_features_polars, create_ts_features_polars) use polars_ds on processors with AVX2.
+# An extra of its own, and not part of `all`: polars-ds has no wheels for musl (Alpine) or free-threaded builds, so there it would have to be compiled.
+polars-ds = [
+    "pyutilz[polars]",
+    # Before polars 1.27 the regression expressions of polars_ds 0.11 return another type than the builders read (found by trying the releases).
+    "polars>=1.27 ; python_version >= '3.9'",
+    "polars-ds>=0.11 ; python_version >= '3.9'",
+]
+
 # Combined dataframe stack (self-referential to avoid duplication/drift).
 # pandas/polars stay as individual extras too for callers who only need one.
 dataframes = [
@@ -187,6 +197,9 @@ web = [
     "undetected-chromedriver>=3.0",
     "requests>=2.28",
     "curl-cffi>=0.7",
+    # undetected-chromedriver imports distutils without declaring it. Python 3.12 removed distutils, and setuptools brings its own copy;
+    # 66.1 is the first setuptools that runs on 3.12.
+    "setuptools>=66.1 ; python_version >= '3.12'",
 ]
 
 # Cloud storage packages
@@ -296,6 +309,8 @@ system = [
     # Hardware detection (migrated from ml_perf_test)
     "py-cpuinfo>=9.0",
     "GPUtil>=1.4",
+    # GPUtil imports distutils without declaring it: see the web extra.
+    "setuptools>=66.1 ; python_version >= '3.12'",
     "xmltodict>=0.13",
     # text/similarity.py unconditionally imports jellyfish at module level (found by
     # code_audit's undeclared_import scanner, 2026-07-21 audit follow-up); jellyfish is
@@ -328,20 +343,21 @@ gpu = [
     "cupy>=12.0",
 ]
 
-# All optional dependencies (self-referential to avoid duplication/drift).
-#
-# Deliberately EXCLUDED, and this comment is the single source of truth for why (previously it was
-# recorded only in .github/workflows/mypy-full.yml): `gpu` (source-only cupy, see its own note
-# above), `dash` (flask + dash + dash-bootstrap-components -- a whole web-server stack for one
-# niche notebook-dashboard helper, dev/dashlib.py), `prefect` (a full workflow-orchestration
-# runtime with a large transitive tree, for system/scheduling/prefect.py) and `tensorflow` (a
-# multi-hundred-MB ML framework used by exactly one function, system/parallel.py's set_tf_gpu()).
 # Drop-in accelerators: nothing imports these unconditionally, every use site falls back to the
 # stdlib when they are absent, so this group only ever makes an existing code path faster.
 # orjson, the fastest JSON backend, on every Python version. Below 3.13 it is already a core dependency; from 3.13 on
 # the core installs msgspec instead, and this extra adds orjson back wherever a wheel exists (none for free-threaded builds yet).
 speedups = ["orjson>=3"]
 
+# All optional dependencies (self-referential to avoid duplication/drift).
+#
+# Deliberately EXCLUDED, and this comment is the single source of truth for why (previously it was
+# recorded only in .github/workflows/mypy-full.yml): `gpu` (source-only cupy, see its own note
+# above), `dash` (flask + dash + dash-bootstrap-components -- a whole web-server stack for one
+# niche notebook-dashboard helper, dev/dashlib.py), `prefect` (a full workflow-orchestration
+# runtime with a large transitive tree, for system/scheduling/prefect.py), `tensorflow` (a
+# multi-hundred-MB ML framework used by exactly one function, system/parallel.py's set_tf_gpu())
+# and `polars-ds` (no wheels for some platforms, see its own note above).
 # Consequence to keep in mind: `pip install pyutilz[all]` canNOT import pyutilz.dev.dashlib or
 # pyutilz.system.scheduling.prefect -- add the matching extra explicitly, e.g.
 # `pip install "pyutilz[all,dash]"`.
@@ -381,17 +397,19 @@ dev = [
     # it is an ordinary PyPI package with no direct reference, so it belongs here, where every
     # workflow's `[dev]` install picks it up.
     "pytest-randomly>=3.12",
-    # black==26.10.0 requires Python >=3.10 (found 2026-07-19: installing dev-extras on the py3.8/
+    # This black release requires Python >=3.10 (found 2026-07-19: installing dev-extras on the py3.8/
     # py3.9 CI matrix cells hard-failed the whole `pip install -e ".[dev]"` step, since pip can't
     # satisfy an unconditional exact pin against an interpreter the release doesn't support). The
     # marker keeps `pip install .[dev]` installable there -- those cells don't need black to run
     # pytest, matching the identical py-ci-shared marker below.
-    "black==26.10.1 ; python_version >= '3.10'",   # pinned exact, matching CI's uvx black==26.10.1 (black-filtered.yml)
+    # Pinned exact to BLACK_VERSION in py-ci-shared's tool_versions.py, the release its black-filtered.yml runs; tests/test_ci_workflows.py compares the two.
+    "black==26.5.1 ; python_version >= '3.10'",
     "ruff==0.16.10",                 # pinned exact, matching RUFF_VERSION in py-ci-shared's tool_versions.py, which its ruff-blocking.yml runs --
                                     # an open range here is exactly how mlframe's prior v0.8.6 pre-commit-
                                     # vs-CI drift went unnoticed for a long time (2026-07-18 architecture review).
-    "mypy==2.4.1 ; python_version >= '3.10'",  # no mypy 2.x is published for 3.8/3.9, and the gate runs on 3.11; pinned exact, matching CI's mypy-full.yml `mypy-version` and .pre-commit-config.yaml's
-                                    # mirrors-mypy `rev: v2.3.1`. Was an open `mypy>=1.0`, which spanned a MAJOR version
+    "mypy==2.4.1 ; python_version >= '3.10'",  # no mypy 2.x is published for 3.8/3.9, and the gate runs on 3.11; pinned exact: mypy-full.yml installs
+                                    # this extra, and the `rev` of mirrors-mypy in .pre-commit-config.yaml is the same release (tests/test_ci_workflows.py
+                                    # compares them). Was an open `mypy>=1.0`, which spanned a MAJOR version
                                     # boundary (1.x vs the 2.x this config is written against, see [tool.mypy] below) on the
                                     # one whole-project blocking gate -- the same drift class the ruff pin above documents.
     "bandit>=1.7",
@@ -486,7 +504,7 @@ fail_under = 85
 # Black code formatter
 [tool.black]
 line-length = 160
-target-version = ['py38', 'py39', 'py310', 'py311', 'py312', 'py313', 'py314']
+target-version = ['py38', 'py39', 'py310', 'py311', 'py312', 'py313', 'py314', 'py315']
 exclude = '''
 /(
     \.git
@@ -593,8 +611,7 @@ max-complexity = 10
 
 # scripts/ entered ruff's scope 2026-09-02 alongside tests/.
 "scripts/vulture_whitelist.py" = ["F821", "B018"]  # the file's ENTIRE content is bare name references, so vulture counts those names as used -- undefined names and useless expressions are the file working exactly as designed
-"scripts/auto_refactor.py" = ["T201"]  # a CLI script whose output to stdout is its user interface
-"scripts/prove_meta_checks.py" = ["T201"]  # a CLI script whose CAUGHT/MISSED report to stdout is its user interface
+"scripts/*.py" = ["T201"]  # CLI scripts: what they print is their user interface, or the log of a CI step
 
 # Deptry: unused / missing / transitive dependency scan. Made blocking 2026-07-09 after a real
 # triage pass (run with the [all,dev] extras actually installed -- deptry's DEP001/DEP002 are
@@ -617,6 +634,7 @@ Pillow = "PIL"
 "py-cpuinfo" = "cpuinfo"
 "python-dateutil" = "dateutil"
 GPUtil = "GPUtil"
+polars-ds = "polars_ds"
 
 [tool.deptry.per_rule_ignores]
 # selenium/undetected-chromedriver/boto3/google-cloud-storage: real runtime deps, but
@@ -630,6 +648,7 @@ DEP002 = [
     "hypothesis",  # property-based tests in tests/test_similarity.py import it through importorskip; deptry scans src/ only
     "jinja2",  # pandas Styler, which the tests in tests/test_benchmarks_survivors.py import, needs it; deptry scans src/ only
     "backports.zoneinfo",  # loaded by importlib.import_module on Python 3.8 only (claude_code_cli._zoneinfo_module), which deptry cannot see
+    "setuptools",  # GPUtil and undetected-chromedriver import the distutils it brings; nothing in src/ imports setuptools itself
     "selenium",
     "undetected-chromedriver",
     "boto3",
@@ -663,7 +682,6 @@ DEP001 = [
     "catboost",  # core/pythonlib.py load_file() -- lazy-imported only for the .bin/CatBoost branch
     "IPython",  # core/pythonlib.py is_jupyter_notebook(), data/pandaslib/_common.py, dev/notebook_init.py -- notebook-only
     "nvidia",  # core/pythonlib.py -- CUDA_HOME discovery from the nvidia pip package, guarded
-    "polars_ds",  # data/polarslib.py -- gated on check_cpu_flag("avx2")
     "filelock",  # database/deltalakes.py -- guarded, FileLock/Timeout set to None on ImportError
     "flask_login",  # dev/dashlib.py -- guarded, Dash-only feature
     "concurrent_log_handler",  # dev/logginglib.py -- guarded, falls back to stdlib RotatingFileHandler
@@ -684,13 +702,14 @@ DEP001 = [
 # this repo controls or wants to depend on staying stable, so both codes are ignored
 # for the same verified-optional names rather than re-triaging every time a transitive pin shifts.
 DEP003 = [
-    "catboost", "IPython", "nvidia", "polars_ds", "filelock", "matplotlib", "seaborn", "anyio", "botocore",
+    "catboost", "IPython", "nvidia", "filelock", "matplotlib", "seaborn", "anyio", "botocore",
     "flask_login",  # dev/dashlib.py -- guarded, Dash-only feature; now pulled in transitively in some envs (previously genuinely absent)
     "pgvector",  # database/psycopg2_pool.py -- guarded, only used if the caller's DB has the pgvector extension
     "claude_code_sdk",  # llm/claude_code_provider.py -- guarded SDK monkey-patch block; present in dev envs with the CLI SDK installed
     "wmi",  # system/system/probing.py -- guarded, Windows-only; present on Windows dev boxes, absent in Linux CI
     "cupy_backends",  # system/gpu_dispatch.py -- the CUDA runtime bindings shipped inside cupy, imported behind an ImportError guard so the provenance probe skips the cupy package import
     "py_ci_shared",  # dev/code_audit wrappers import it lazily; a development tool installed from requirements-dev.txt, never a runtime dependency
+    "urllib3",  # web/web/fetching.py -- two of its exception classes, imported where an error of requests is looked at; requests always brings it
 ]
 
 # Interrogate: docstring coverage. Blocking at --fail-under=100 since 2026-07-09 (see the CI

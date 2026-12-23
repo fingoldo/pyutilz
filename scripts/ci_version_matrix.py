@@ -29,9 +29,12 @@ import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
-from typing import Iterable, Optional
+from typing import TYPE_CHECKING, Iterable, Optional
 
-from packaging.version import InvalidVersion, Version
+if TYPE_CHECKING:
+    from packaging.version import Version
+
+# ``packaging`` is imported by the functions that compare versions. ``badge`` runs in a job that can write to the repository and installs nothing there.
 
 PYPI_URL = "https://pypi.org/pypi/{package}/json"
 RETRIES = 5
@@ -48,6 +51,8 @@ class Leg:
 
 def lock_floor(lock_text: str, package: str) -> str:
     """The lowest version of ``package`` that ``uv.lock`` resolves (it can hold several, one per marker environment)."""
+    from packaging.version import Version
+
     pattern = re.compile(r'\[\[package\]\]\r?\nname = "' + re.escape(package) + r'"\r?\nversion = "([^"]+)"')
     versions = [Version(v) for v in pattern.findall(lock_text)]
     if not versions:
@@ -57,6 +62,8 @@ def lock_floor(lock_text: str, package: str) -> str:
 
 def usable_releases(releases: dict[str, list[dict]]) -> list[Version]:
     """Final releases that still have at least one non-yanked file, as sorted versions."""
+    from packaging.version import InvalidVersion, Version
+
     found: list[Version] = []
     for text, files in releases.items():
         try:
@@ -72,6 +79,8 @@ def usable_releases(releases: dict[str, list[dict]]) -> list[Version]:
 
 def plan(floor: str, releases: Iterable[Version]) -> list[Leg]:
     """The legs for ``floor`` and the available ``releases``: floor, newest of the floor's major series, newest overall; equal versions once."""
+    from packaging.version import Version
+
     available = sorted(set(releases))
     if not available:
         raise ValueError("no usable releases")
@@ -119,6 +128,8 @@ def fetch_releases(package: str, opener=urllib.request.urlopen, sleep=time.sleep
 
 def _plan_command(args: argparse.Namespace) -> int:
     """Print the matrix JSON for ``--package`` and, with ``--github-output``, append it as the ``matrix`` output."""
+    from packaging.version import Version
+
     if args.floor:
         floor = str(Version(args.floor))
     else:
@@ -126,7 +137,7 @@ def _plan_command(args: argparse.Namespace) -> int:
             floor = lock_floor(fh.read(), args.package)
     legs = plan(floor, usable_releases(fetch_releases(args.package)))
     document = json.dumps(matrix(legs, args.python), separators=(",", ":"))
-    print(document)  # noqa: T201 -- the matrix JSON is this command's output, read from stdout by the workflow logs
+    print(document)
     if args.github_output:
         with open(args.github_output, "a", encoding="utf-8") as out:
             out.write(f"matrix={document}\n")

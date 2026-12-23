@@ -55,6 +55,7 @@ _OPTIONAL_DEP_GROUPS: dict[str, list[str]] = {
     # `pip install pyutilz[prefect]` genuinely does provide.
     "pandas": ["pyarrow", "polars"],
     "polars": ["polars"],
+    "polars-ds": ["polars", "polars_ds"],
     "database": ["sqlalchemy", "psycopg2", "pymysql", "redis"],
     "web": ["selenium", "undetected_chromedriver", "requests", "curl_cffi"],
     "cloud": ["google.cloud.storage", "boto3"],
@@ -109,7 +110,8 @@ _NLP_LAZY_ONLY_DEPS = ["spacy", "nltk", "jellyfish", "tiktoken", "bs4", "inflect
 # the 2026-07-21 audit fix, it has NO optional dependency at all -- numba/joblib/portalocker are
 # real core pyproject.toml dependencies now, so this module must import with every optional
 # group masked, the same bar as pyutilz.core/pyutilz.text's own package __init__.py files.
-_ALWAYS_IMPORTABLE_SUBPACKAGES = ["pyutilz", "pyutilz.core", "pyutilz.text", "pyutilz.core.pythonlib"]
+# pyutilz.data.pandaslib works on pandas frames, and pandas is a core dependency: polars and pyarrow are asked for by the functions that need them.
+_ALWAYS_IMPORTABLE_SUBPACKAGES = ["pyutilz", "pyutilz.core", "pyutilz.text", "pyutilz.core.pythonlib", "pyutilz.data.pandaslib"]
 
 # Leaf submodules that are frequently imported directly by real callers, mapped to the ONE
 # optional-dep group (from _OPTIONAL_DEP_GROUPS) each legitimately needs. Complements
@@ -121,7 +123,6 @@ _ALWAYS_IMPORTABLE_SUBPACKAGES = ["pyutilz", "pyutilz.core", "pyutilz.text", "py
 _LEAF_MODULE_OWN_GROUP: dict[str, str] = {
     "pyutilz.core.matrix": "system",  # Pillow, scipy
     "pyutilz.data.polarslib": "polars",
-    "pyutilz.data.pandaslib": "pandas",
     "pyutilz.database.db": "database",
     "pyutilz.text.strings": "nlp",
     "pyutilz.text.tokenizers": "nlp",
@@ -133,6 +134,8 @@ _LEAF_MODULE_OWN_GROUP: dict[str, str] = {
     # imported them; each does an unguarded module-level import of its group's packages.
     "pyutilz.dev.dashlib": "dash",
     "pyutilz.system.scheduling.prefect": "prefect",
+    "pyutilz.llm.openrouter_provider": "llm",  # httpx, tenacity, pydantic
+    "pyutilz.system.distributed": "database",  # it keeps its nodes and jobs in PostgreSQL
 }
 
 # Extras groups deliberately NOT given a masking scenario in _OPTIONAL_DEP_GROUPS above, with the
@@ -145,7 +148,7 @@ _EXTRAS_WITHOUT_MASKING_SCENARIO = {
     "stats": "empty documented alias -- its former sole member numpy is a core dependency now",
     "dev": "test/lint tooling, not importable-feature deps: nothing in src/pyutilz imports it",
     "docs": "mkdocs-material, a site-build tool never imported by the package",
-    "speedups": "empty alias kept for install compatibility: its former sole member orjson is a core dependency now",
+    "speedups": "orjson, which core/jsonlib.py uses when it is there and which the core itself brings below Python 3.13; no module needs it",
 }
 
 

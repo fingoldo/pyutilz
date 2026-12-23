@@ -55,7 +55,7 @@ _TESTS_DIR = _REPO_ROOT / "tests"
 _SRC_DIR = _REPO_ROOT / "src" / "pyutilz"
 _CI_WORKFLOW = _REPO_ROOT / ".github" / "workflows" / "ci.yml"
 
-_CI_INSTALL_RE = re.compile(r"""pip install -e ["']?\.\[([^\]]+)\]""")
+_CI_INSTALL_RE = re.compile(r"""pip install (?:--system )?-e ["']?\.\[([^\]]+)\]""")
 # ``raise ImportError("AdvancedTokenizer requires spacy, which ...")`` -- the idiom pyutilz uses for
 # a class whose dependency is imported lazily. The package name is the first word after "requires".
 _REQUIRES_RE = re.compile(r"\brequires\s+([A-Za-z_][A-Za-z0-9_.]*)")
@@ -75,7 +75,8 @@ def _marker_gated_roots() -> set:
     """Import roots of requirements that carry an environment marker inside an INSTALLED extra.
 
     ``spacy ; python_version >= '3.10'`` is installed on most legs and absent on 3.8/3.9, which is
-    indistinguishable from "not installed at all" from a test's point of view.
+    indistinguishable from "not installed at all" from a test's point of view. A package that an installed
+    extra asks for without a marker as well (polars, which ``polars-ds`` wants in a later version) is on every leg.
     """
     try:
         import tomllib  # Python >= 3.11
@@ -89,18 +90,16 @@ def _marker_gated_roots() -> set:
         data = tomllib.load(f)
     known_roots = {dep for deps in _OPTIONAL_DEP_GROUPS.values() for dep in deps}
     installed = _ci_installed_extras()
-    roots = set()
+    marked, unmarked = set(), set()
     for group, requirements in data.get("project", {}).get("optional-dependencies", {}).items():
         if group not in installed:
             continue  # an absent group is already covered wholesale below
         for requirement in requirements:
-            if ";" not in requirement:
-                continue
             name = re.split(r"[;<>=!\[ ]", requirement.strip(), maxsplit=1)[0].lower()
             for root in known_roots:
                 if root.lower().replace(".", "").replace("_", "") == name.replace("-", "").replace("_", ""):
-                    roots.add(root)
-    return roots
+                    (marked if ";" in requirement else unmarked).add(root)
+    return marked - unmarked
 
 
 def _gated_third_party_roots() -> set:

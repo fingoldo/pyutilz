@@ -4,7 +4,7 @@ from pyutilz.dev.logginglib import reset_log_throttles
 import sys
 import threading
 import pytest
-from tests.spacy_gate_support import importorskip_working_spacy
+from tests.spacy_model_support import require_spacy_model
 from pyutilz.llm.exceptions import JSONParsingError
 import pyutilz.llm.claude_code_provider as ccmod
 from pyutilz.text.similarity import normalize_sentence, sentences_similarity
@@ -32,20 +32,6 @@ def _make_openai_compat_provider():
 
 
 _BS = chr(92)
-
-
-def _require_spacy_model(name: str = "en_core_web_sm") -> None:
-    """Skips unless the spaCy model AdvancedTokenizer loads in __init__ is present.
-
-    spaCy installs the package but never the models -- those are a separate download, so the
-    precondition is an explicit skip naming what is missing rather than a silently passing test.
-    """
-    pytest.importorskip("spacy")
-    spacy = importorskip_working_spacy()
-    # is_package is a pure existence check -- loading the model inside a try/except whose handler
-    # skips would let a genuine breakage in the model-loading path masquerade as "not installed".
-    if not spacy.util.is_package(name):
-        pytest.skip(f"spaCy model {name!r} is not downloaded on this host")
 
 
 def test_f53_base_reset_per_call_state_clears_stale_metadata():
@@ -515,7 +501,7 @@ def test_f40_min_morpheme_length_above_one_does_not_crash(monkeypatch):
     """FIRSTLETTER_CAPITAL/ALLLETTERS_CAPITAL were assigned only inside the `j == 1` branch, so
     starting the loop at j=2 raised NameError on the first word."""
     nltk = pytest.importorskip("nltk")
-    _require_spacy_model()
+    require_spacy_model()
     from pyutilz.text.tokenizers import AdvancedTokenizer
 
     tok = AdvancedTokenizer()
@@ -530,7 +516,7 @@ def test_f63_capitalization_flags_describe_the_word_not_the_offset(monkeypatch):
     """Both flags were recomputed at every start offset, so "aBCDE" -- neither capitalized nor
     all-caps -- contributed to both counters."""
     nltk = pytest.importorskip("nltk")
-    _require_spacy_model()
+    require_spacy_model()
     from pyutilz.text.tokenizers import AdvancedTokenizer
 
     tok = AdvancedTokenizer()

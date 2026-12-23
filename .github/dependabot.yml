@@ -19,10 +19,9 @@ updates:
   # mirrors-mypy -- were the only pinned third-party versions in the repo no bot ever looked at,
   # while the SHA-pinned actions above got weekly bumps. Two of the five gate CI-equivalent
   # checks (codespell mirrors ci.yml's codespell-paths; mirrors-mypy must stay equal to
-  # pyproject.toml's `mypy==2.3.1` pin), which is exactly the pre-commit-vs-CI drift class the
+  # pyproject.toml's exact mypy pin), which is exactly the pre-commit-vs-CI drift class the
   # ruff pin's comment in pyproject.toml documents. Grouped like github-actions above so the
-  # whole ecosystem costs one PR (and one CI run) per week rather than one per hook, which is
-  # what keeps it inside the Actions-minutes budget that disabled `pip` below.
+  # whole ecosystem costs one PR (and one CI run) per week rather than one per hook.
   - package-ecosystem: pre-commit
     directory: "/"
     schedule:
@@ -38,8 +37,11 @@ updates:
 
   # Re-enabled 2026-10-16. It was disabled 2026-07-10 to save Actions minutes; the repo is public, so Actions no longer
   # run against a minutes quota. Minor and patch bumps are grouped below, so each week costs one PR and one CI run.
+  # /.github/release holds the tools that build a release, pinned by hash; ci.yml builds with them, so a bump is tried in its pull request.
   - package-ecosystem: pip
-    directory: "/"
+    directories:
+      - "/"
+      - "/.github/release"
     schedule:
       interval: weekly
     open-pull-requests-limit: 3
@@ -51,9 +53,11 @@ updates:
         update-types:
           - minor
           - patch
-    # ruff is pinned to py-ci-shared's RUFF_VERSION (its workflows run that exact release, and the pinned-tool-versions
-    # gate fails on any other pin). A bump here breaks that gate until py-ci-shared releases the new version first.
+    # ruff and black are pinned to RUFF_VERSION and BLACK_VERSION of py-ci-shared (its workflows run those exact releases, and the
+    # pinned-tool-versions gate and tests/test_ci_workflows.py fail on any other pin). A bump here breaks them until py-ci-shared
+    # releases the new version first.
     ignore:
       - dependency-name: "ruff"
+      - dependency-name: "black"
     cooldown:
       default-days: 7

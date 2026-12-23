@@ -417,8 +417,12 @@ def test_or9_refused_off_switch_is_repaired_to_minimal(sent: dict) -> None:
     openrouter_module._provider._REASONING_CANNOT_BE_DISABLED.discard("openai/gpt-oss-20b-unlisted")
 
 
+_LIVE_RESULTS = Path(__file__).resolve().parents[2] / "audits" / "implemented" / "2026-09-26" / "or9_live_results.json"
+
+
+@pytest.mark.skipif(not _LIVE_RESULTS.exists(), reason="the source distribution has no audit records")
 def test_or9_recorded_live_results_support_the_fallback() -> None:
-    data = jsonlib.loads((Path(__file__).resolve().parents[2] / "audits" / "implemented" / "2026-09-26" / "or9_live_results.json").read_text(encoding="utf-8"))
+    data = jsonlib.loads(_LIVE_RESULTS.read_text(encoding="utf-8"))
     mandatory = {r["model"] for r in data["results"] if r["variant"] == "enabled_false" and r["http_status"] == 400}
     assert len(mandatory) >= 3
     checked = [r for r in data["results"] if r["model"] in mandatory]

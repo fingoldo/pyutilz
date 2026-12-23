@@ -1,10 +1,8 @@
 name: MyPy
 
 # Whole-project mypy check (the fast strict-mode beachhead workflow was retired). The install
-# command below mirrors ci.yml's `test` job install step exactly (all runtime extras except
-# [gpu]/[dash]/[prefect]/[tensorflow] -- pyproject.toml's comment on the `all` extra is the
-# single source of truth for why those four are excluded, and it names exactly those four:
-# `speedups` was missing here until 2026-09-03, which type-checked every orjson call site in
+# command below names the same extras as ci.yml's `test` job, so that the types come from the packages the
+# tests run with (`speedups` was missing here until 2026-09-03, which type-checked every orjson call site in
 # the orjson-ABSENT branch while ci.yml ran the tests in the orjson-present one).
 # A real blocking gate (no continue-on-error) since 2026-07-13: `mypy src/pyutilz` verified
 # clean (0 errors, 191 source files as of 2026-12-12, with warn_unreachable now on) -- the
@@ -62,15 +60,13 @@ jobs:
             pyproject.toml
             requirements-dev.txt
 
-      # mypy itself comes from the [dev] extra's `mypy==2.3.1` pin, so this workflow cannot
+      # mypy itself comes from the [dev] extra's exact pin, so this workflow cannot
       # drift from pyproject.toml and .pre-commit-config.yaml's mirrors-mypy rev the way a
       # separately-declared `mypy-version:` input could. py-ci-shared supplies the mypy_gate
       # wrapper only; it comes from requirements-dev.txt, at the same SHA the reusable workflows use.
       - name: Install project + the mypy gate wrapper
-        env:
-          UV_SYSTEM_PYTHON: "1"
         run: |
-          uv pip install -e ".[pandas,polars,database,system,llm,nlp,cloud,speedups,dev]" -r requirements-dev.txt
+          uv pip install --system -e ".[pandas,polars,polars-ds,database,system,llm,nlp,cloud,web,dash,speedups,dev]" -r requirements-dev.txt
 
       - name: Show mypy version
         run: mypy --version
