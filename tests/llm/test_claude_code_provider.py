@@ -110,11 +110,10 @@ class TestPatchedCommandBuilder:
         transport._is_streaming = is_streaming
         return transport
 
-    def test_a_non_streaming_prompt_moves_to_stdin_via_print_dash(self):
+    def test_a_non_streaming_prompt_moves_to_stdin_and_no_dash_stands_for_it(self):
         transport = self._transport(is_streaming=False)
         cmd = ccp._sc.SubprocessCLITransport._build_command(transport)
-        idx = cmd.index("--print")
-        assert cmd[idx + 1] == "-"
+        assert cmd[-1] == "--print"
         assert "a long prompt body" not in cmd
 
     def test_a_streaming_command_is_left_as_the_sdk_built_it(self):

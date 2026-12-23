@@ -45,13 +45,14 @@ class TestUnsupportedSdkVersion:
         assert (
             "claude-code-sdk version 9.9.9 is NOT in supported set "
             "['0.0.25', '0.0.26', '0.0.27', '0.0.28', '0.0.29', '0.0.30']. "
-            "Monkey-patches SKIPPED -- using unpatched SDK. "
+            "Monkey-patches SKIPPED -- using the CLI backend: an unpatched SDK puts both prompts in the command line. "
             "Review and update patches in claude_code_provider.py for this version."
         ) in caplog.text
 
-    def test_the_patches_are_not_applied_for_an_unsupported_version(self, monkeypatch):
+    def test_an_unsupported_version_is_not_patched_and_not_used(self, monkeypatch):
         namespace = _exec_provider_source(monkeypatch, _stub_sdk("9.9.9"))
         assert namespace["_PATCHES_APPLIED"] is False
+        assert namespace["_HAS_SDK"] is False
 
     def test_a_sdk_without_a_version_attribute_is_reported_as_unknown(self, monkeypatch, caplog):
         caplog.set_level(logging.ERROR)

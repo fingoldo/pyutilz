@@ -13,6 +13,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `ClaudeCodeProvider(on_rate_limit="raise")` raises `ClaudeCodeRateLimitError` (with `reset_in_seconds`) at the subscription's usage limit instead of sleeping until the reset, so a caller with many calls to make can stop; `"wait"` stays the default. `backend="cli"` / `"sdk"` picks the transport (default: the SDK when a supported version is installed).
+- `ClaudeCodeProvider.last_call_summary()`: the fields of `OpenRouterProvider.last_call_summary()` for a Claude Code call, with the model that answered, the whole prompt in tokens and its cached parts, how the answer ended, and the metered cost split by model. A failed call keeps the cost the CLI reported for it, and an unreported figure is None (`attempt_archive` filed it as a cost of 0).
+
 - `pyutilz.performance.gpu_hw_launch` reads the launch limits of the current card instead of assuming 48 KB and a 2048-thread SM: `shared_bytes_per_block(static)` (the opt-in shared-memory limit less a kernel's static part, 0 without a device), `opt_in_dynamic_shared(kernel, bytes)` (raises a cupy kernel's dynamic shared-memory cap, only upward, or says the device cannot give it), `numba_opt_in_dynamic_shared` and `numba_launchable_with_shared(dispatcher, args, bytes)` (the same for numba kernels, compiling the specialization first when the request is past the default), `device_resident_threads()` (SM count x threads an SM holds, the capacity a grid-stride grid is sized against) and `device_fill_blocks(kernel, block)` (blocks the kernel keeps resident on the whole device). A probe that read no device no longer blanks the cached limits for the rest of the process.
 
 - `pyutilz.dev.reflow_prose` (`python -m pyutilz.dev.reflow_prose [--check] [--width N] [--measure line|text] PATH...`): rejoins prose comments and docstrings hard-wrapped short to the project width.
@@ -65,6 +68,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `ClaudeCodeProvider`: every prompt reached the model with a line holding `-` in front of it, because the CLI takes that argument as text and not as "read stdin". When stdin arrived empty, the model answered the dash; now the CLI refuses such a call.
+- `ClaudeCodeProvider` (SDK path): the CLI sent every prompt a second time, to Haiku, to write a title for a session that is not kept, and that call was billed with the answer. It is switched off.
+- `ClaudeCodeProvider`: a failed call raises `ClaudeCodeCallError`, which `except LLMProviderError` catches. It was a bare `RuntimeError`, or a bare `Exception` from the SDK (it is still a `RuntimeError`).
+- `ClaudeCodeProvider` (SDK path) is confined as the CLI path is: it runs in an empty temporary directory, so the `CLAUDE.md` files of the caller's repository no longer go into every prompt; permissions are refused instead of bypassed; no session is stored; and an error or a cancel ends the CLI's whole process tree instead of leaving it running on Windows.
+- `ClaudeCodeProvider`: with an installed claude-code-sdk version it has no patches for, the CLI backend is used. The unpatched SDK was used before, which puts both prompts in the command line.
+- `ClaudeCodeProvider` no longer starts a `claude.cmd` lying in the current directory, where Windows looks first, and finds a native install under `~/.local/bin` that PATH does not name.
+- `ClaudeCodeProvider`: a line of the CLI's output that is valid JSON but no event ended a paid call with an `AttributeError`; it is skipped.
 - `ClaudeCodeProvider` (SDK path) on Windows with an npm-installed CLI: cmd.exe cut the command at the first newline of the system prompt, so the model, the disabled tools and the MCP restriction were lost, the user's default model answered, and text after an `&` could run as a command. The system prompt now always goes through a file, on every platform, and a `claude.cmd` command with a shell-significant argument is refused.
 - `ClaudeCodeProvider` raises `ClaudeCodeModelMismatchError` when the answer was written by another model than the requested one (also after the CLI's own fallback on a refusal); before, that text was returned as the requested model's answer.
 - `ClaudeCodeProvider` (SDK path) on Windows: a system prompt that pushed the `claude` command line past the 32,767-character CreateProcess limit failed with `WinError 206`; above 24,000 characters the prompt now goes through a content-addressed `--system-prompt-file` (`claude_code_cli.system_prompt_argv_to_file`, `cached_system_prompt_file`).

@@ -2,13 +2,13 @@
 
 import re
 
-from pyutilz.llm.exceptions import ClaudeCodeModelMismatchError
+from pyutilz.llm.exceptions import ClaudeCodeCallError, ClaudeCodeModelMismatchError
 
 
 def _check_attempt_budget(attempt: int, max_attempts: int) -> None:
     """Raise once ``attempt`` exceeds ``max_attempts`` (0 means unlimited)."""
     if max_attempts != 0 and attempt > max_attempts:
-        raise RuntimeError(f"ClaudeCodeProvider: exceeded {max_attempts} retry attempts")
+        raise ClaudeCodeCallError(f"ClaudeCodeProvider: exceeded {max_attempts} retry attempts")
 
 
 def _strip_json_fence(text: str) -> str:

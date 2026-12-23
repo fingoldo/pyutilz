@@ -29,33 +29,52 @@ import re
 import time
 from datetime import datetime, timedelta
 from types import SimpleNamespace
-from typing import Any, Optional
+from typing import Any, Iterator, Optional
 
 logger = logging.getLogger(__name__)
 
 
 from pyutilz.core import jsonlib
-from pyutilz.llm.exceptions import ClaudeCodeToolUseError, LLMProviderError
+from pyutilz.llm.exceptions import ClaudeCodeCallError, ClaudeCodeToolUseError, LLMProviderError
 
 
 def _find_claude_executable() -> str:
-    """Find the claude executable path safely."""
-    claude_path = shutil.which("claude")
-    if claude_path:
-        return claude_path
+    """Path of the ``claude`` executable: from PATH, else from the places its installers use.
 
-    if sys.platform == "win32":
-        npm_prefix = os.environ.get("APPDATA", "")
-        possible_paths = [
-            os.path.join(npm_prefix, "npm", "claude.cmd"),
-            os.path.join(npm_prefix, "npm", "claude"),
-            os.path.join(os.path.expanduser("~"), "AppData", "Roaming", "npm", "claude.cmd"),
-        ]
-        for path in possible_paths:
-            if os.path.isfile(path):
-                return path
+    One lying in the CURRENT directory is refused. ``shutil.which`` looks there first on Windows, so a ``claude.cmd`` in whatever folder the caller works in (a
+    cloned repository, unpacked downloads) would be started with the caller's environment and prompt.
+    """
+    found = shutil.which("claude")
+    if found and os.path.dirname(found) not in ("", os.curdir):
+        return found
+    for path in (*(_claude_in_path_folders() if found else ()), *_install_locations()):
+        if os.path.isfile(path):
+            return path
 
     raise FileNotFoundError("Claude CLI not found. Install with: npm install -g @anthropic-ai/claude-code")
+
+
+def _claude_in_path_folders() -> Iterator[str]:
+    """The names the shell would try for ``claude`` in the absolute folders of PATH, in their order."""
+    endings = os.environ.get("PATHEXT", ".COM;.EXE;.BAT;.CMD").split(os.pathsep) if sys.platform == "win32" else [""]
+    for folder in os.environ.get("PATH", os.defpath).split(os.pathsep):
+        if os.path.isabs(folder):
+            yield from (os.path.join(folder, "claude" + ending) for ending in endings)
+
+
+def _install_locations() -> "tuple[str, ...]":
+    """Where the npm and the native installers put the CLI, for a process whose PATH does not name the folder."""
+    home = os.path.expanduser("~")
+    if sys.platform != "win32":
+        folders = (os.path.join(home, ".local", "bin"), os.path.join(home, ".npm-global", "bin"), os.path.join(home, "node_modules", ".bin"), os.path.join(home, ".yarn", "bin"))
+        return tuple(os.path.join(folder, "claude") for folder in (*folders, "/usr/local/bin"))
+    npm_prefix = os.environ.get("APPDATA", "")
+    return (
+        os.path.join(npm_prefix, "npm", "claude.cmd"),
+        os.path.join(npm_prefix, "npm", "claude"),
+        os.path.join(home, "AppData", "Roaming", "npm", "claude.cmd"),
+        os.path.join(home, ".local", "bin", "claude.exe"),
+    )
 
 
 # Windows and POSIX error codes that say "this call will fail identically every time": the binary
@@ -155,6 +174,20 @@ def thinking_delta_of(event: dict) -> str:
     delta = (event.get("event") or {}).get("delta") or {}
     text = delta.get("thinking") if isinstance(delta, dict) and delta.get("type") == "thinking_delta" else ""
     return text if isinstance(text, str) else ""
+
+
+def keep_result_fields(message: Any, data: Any) -> None:
+    """Put the ``stop_reason`` and ``modelUsage`` of a raw ``result`` event on the SDK's ``ResultMessage``, which drops both."""
+    if isinstance(data, dict):
+        message.stop_reason = data.get("stop_reason")
+        message.model_usage = data.get("modelUsage")
+
+
+def sdk_failure(exc: Exception) -> ClaudeCodeCallError:
+    """A failure of the SDK, which re-raises most of its own errors as a bare ``Exception``, as this domain's error; what the CLI wrote to stderr is kept in the text."""
+    stderr = str(getattr(exc, "stderr", None) or "")  # audit-exempt: default_via_or -- no stderr and an empty one read the same
+    text = f"Claude Code SDK failed: {exc}"
+    return ClaudeCodeCallError(text if stderr in text else f"{text}\n{stderr}")
 
 
 def flag_rejected(stderr: str | None, flag: str = "--thinking-display") -> bool:
@@ -324,6 +357,9 @@ def _consume_cli_stream(
             # normal and would otherwise be noise on every cancelled call.
             logger.debug("Ignoring a stream line that is not JSON (%d chars): %.120s", len(raw), raw)
             continue
+        if not isinstance(event, dict):
+            logger.debug("Ignoring a stream line that is not an event (%d chars): %.120s", len(raw), raw)
+            continue
 
         if event.get("type") == "result":
             result_event = event
@@ -372,7 +408,9 @@ class _CliResultMessage:
     ``generate()`` reading the same four fields out of a dict.
     """
 
-    __slots__ = ("duration_ms", "num_turns", "served_model", "session_id", "thinking_text", "total_cost_usd", "usage")
+    __slots__ = (
+        "cost_reported", "duration_ms", "model_usage", "num_turns", "served_model", "session_id", "stop_reason", "thinking_text", "total_cost_usd", "usage",
+    )
 
     def __init__(self, event: dict) -> None:
         raw = event.get("usage") or {}
@@ -384,6 +422,9 @@ class _CliResultMessage:
             output_tokens_details=raw.get("output_tokens_details"),
         )
         self.total_cost_usd = float(event.get("total_cost_usd", 0.0) or 0.0)
+        self.cost_reported = event.get("total_cost_usd") is not None
+        self.stop_reason = event.get("stop_reason")
+        self.model_usage = event.get("modelUsage")
         self.session_id = event.get("session_id")
         self.num_turns = event.get("num_turns")
         self.duration_ms = event.get("duration_ms")
@@ -428,7 +469,10 @@ def _kill_process_tree(proc: "subprocess.Popen") -> None:
 
 
 def cli_argv(claude_path: str, model: str, effort: str | None, thinking_display: str | None) -> list[str]:
-    """The argv of one ``claude --print`` call up to, and excluding, the system-prompt file and the ``-`` that makes it read stdin.
+    """The argv of one ``claude --print`` call up to, and excluding, the system-prompt file. The prompt goes to stdin, which the CLI reads when no prompt argument is given.
+
+    A ``-`` argument is NOT "read stdin" to this CLI: it is a prompt of its own. Every call made with one began with a line holding a dash, and when stdin arrived empty the
+    model answered the dash; without it the CLI exits with "Input must be provided" and no model is called (CLI 2.1.286).
 
     Every flag keeps the reason it was chosen, below. Carved out of ``ClaudeCodeProvider._generate_cli`` (2026-11-12) when adding
     ``--thinking-display`` would have pushed that module past its 1000-line budget.
@@ -464,11 +508,10 @@ def cli_argv(claude_path: str, model: str, effort: str | None, thinking_display:
         "--strict-mcp-config",
         *(["--effort", effort] if effort else []),
         *(["--thinking-display", thinking_display] if thinking_display else []),
-        # LAST, immediately before the `-` positional: --tools is variadic, so it eats
-        # following arguments until the next flag. It parses correctly today with flags
-        # after it, but nothing pins that, and a variadic that swallowed the next flag
-        # would fail OPEN -- the tool restriction would silently not apply. With nothing
-        # after it there is nothing to swallow.
+        # LAST but for the system-prompt file: --tools is variadic, so it eats following
+        # arguments until the next flag. It parses correctly today with flags after it,
+        # but nothing pins that, and a variadic that swallowed the next flag would fail
+        # OPEN -- the tool restriction would silently not apply.
         "--tools", "",
     ]
 
@@ -673,9 +716,9 @@ def _stream_one_call(
         raise subprocess.TimeoutExpired(proc.args, timeout)
 
     if error_text is not None:
-        raise RuntimeError(f"Claude CLI error: {error_text}")
+        raise ClaudeCodeCallError(f"Claude CLI error: {error_text}", {"result_event": result_event})
     if result_text is None:
-        raise RuntimeError(f"Claude CLI produced no result. stderr: {stderr_data}")
+        raise ClaudeCodeCallError(f"Claude CLI produced no result. stderr: {stderr_data}")
 
     # A parsed ``result`` success event is the authoritative
     # success signal for the stream-json protocol, so we report
@@ -690,7 +733,7 @@ def _stream_one_call(
 # Rate-limit parsing, moved here from claude_code_provider (2026-09-26) when that module reached its
 # 1000-line budget; re-exported from there for existing importers.
 _RATE_LIMIT_PATTERN = re.compile(
-    r"(?:hit your limit|rate.?limit|quota exceeded|usage limit)",
+    r"(?:hit your (?:[\w-]+ )?limit|(?:hour|session|weekly) limit reached|rate.?limit|quota exceeded|usage limit)",
     re.IGNORECASE,
 )
 _RESET_TIME_PATTERN = re.compile(
