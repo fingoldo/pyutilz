@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Behaviour change
 
+- `web.browser.init` raises `TypeError` for a name that is not a setting; it used to accept it without effect.
+- `web.browser.LoginAndGetCookies` returns True only with every cookie of `required_cookies`; it repeats the login while one is missing and then raises.
+- `web.browser.ensure_session_is_valid` logs in again on the next call when the login failed.
 - `web.proxy.verify_proxy_ip` raises `ProxyCheckError` for a proxy that does not work instead of ending the program; `exit_on_fail=True` still ends it.
 - `DecodoProvider.proxy_url` percent-encodes the user name and the password itself; give them to `ProxyConfig` unencoded.
 - `DecodoSubscription` holds None for a quota or usage the API does not state; it was 0.0, which read as used up.
@@ -42,6 +45,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `web.proxy.ProxyRelay` opens a port on this machine in front of a proxy that wants a user name and a password.
 - `web.get_url(idempotent=False)` sends a request again only while it has not reached the server; when its answer is lost, `web.exceptions.OutcomeUnknownError` is raised.
 - `web.set_params(m_max_proxy_wait_seconds=...)` limits the wait for a free proxy; then `web.exceptions.NoFreeProxyError` is raised.
 - `text.secrets_scrub.log_excerpt` masks secrets in a text and cuts it for a log line.
@@ -100,6 +104,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `web.browser`: a proxy with a password works in current Chrome; its extension was no longer loaded, and Chrome connected without the proxy.
+- `web.browser`: `logout_signs` given as a text, as by default, is one sign; each of its letters counted before.
+- `web.browser` gives up when the browser dies 20 times in a row instead of starting it for ever.
+- `web.browser` refuses a proxy without a host, port or user name instead of using the text "None".
 - `web.proxy.requests_session` uses the proxy of the provider even when `HTTPS_PROXY` is set.
 - `web.proxy` with `port_range=0` connects to the base port instead of the port after it.
 - `graphql.beautify_gql_query` no longer cuts a query at a `#` inside a string, and keeps block strings as they are.

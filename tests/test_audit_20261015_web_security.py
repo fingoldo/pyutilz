@@ -39,18 +39,14 @@ def test_x01_heartbeat_error_log_does_not_leak_api_key(monkeypatch, caplog):
 
 
 # --------------------------------------------------------------------------------------------------------------------
-# X-02 / R-05: start_selenium must not expose a CDP debugging port, and must remove the proxy zip on failure too
+# X-02 / R-05: start_selenium must not expose a CDP debugging port, and must leave nothing of the proxy behind on failure
 # --------------------------------------------------------------------------------------------------------------------
 class _FakeOptions:
     def __init__(self) -> None:
         self.arguments: list = []
-        self.extensions: list = []
 
     def add_argument(self, arg: str) -> None:
         self.arguments.append(arg)
-
-    def add_extension(self, path: str) -> None:
-        self.extensions.append(path)
 
 
 class _FailingWebdriver:
@@ -79,37 +75,16 @@ def test_x02_start_selenium_passes_no_remote_debugging_flag(monkeypatch):
     assert not [a for a in opts.arguments if "remote-debugging" in a]
 
 
-def test_r05_proxy_plugin_zip_removed_when_chrome_start_fails(monkeypatch):
-    opts = _FakeOptions()
-    created: list = []
-
-    def _fake_configure_proxy(options, proxy_server):
-        fd, path = tempfile.mkstemp(suffix=".zip", prefix="pyutilz_test_plugin_")
-        os.close(fd)
-        created.append(path)
-        return path
-
-    monkeypatch.setattr(browser, "_create_chrome_options", _make_fake_chrome_options(opts))
-    monkeypatch.setattr(browser, "_configure_proxy", _fake_configure_proxy)
+def test_r05_the_relay_to_the_proxy_is_closed_when_chrome_start_fails(monkeypatch):
+    """It adds the user name and the password of the proxy, so it must not outlive a browser that never came up."""
+    closed: list = []
+    monkeypatch.setattr(browser, "_create_chrome_options", _make_fake_chrome_options(_FakeOptions()))
+    monkeypatch.setattr(browser, "_configure_proxy", lambda options, proxy_server: SimpleNamespace(close=lambda: closed.append(True)))
     monkeypatch.setattr(browser, "proxy_server", {"PROXY_PASS": "pw"})
     monkeypatch.setattr(browser, "target", "https://example.invalid", raising=False)
-    with pytest.raises(RuntimeError):
+    with pytest.raises(RuntimeError, match="driver failed to start"):
         browser.start_selenium()
-    assert created, "proxy plugin stub was not created"
-    assert not os.path.exists(created[0]), "proxy-auth zip must be removed even when Chrome() raises"
-
-
-def test_r05_atexit_hook_registered_once(monkeypatch):
-    import atexit
-
-    registered: list = []
-    monkeypatch.setattr(atexit, "register", lambda fn, *a, **k: registered.append(fn))
-    monkeypatch.setattr(browser, "_proxy_plugin_atexit_registered", False)
-    monkeypatch.setattr(browser, "_PROXY_PLUGIN_FILES", set())
-    for _ in range(3):
-        path = browser._add_authenticated_proxy(_FakeOptions(), {"PROXY_PASS": "pw", "PROXY_USER": "u", "PROXY_HOST": "h", "PROXY_PORT": "1"})
-        browser._remove_proxy_plugin(path)
-    assert registered.count(browser._remove_leftover_proxy_plugins) == 1
+    assert closed == [True]
 
 
 # --------------------------------------------------------------------------------------------------------------------

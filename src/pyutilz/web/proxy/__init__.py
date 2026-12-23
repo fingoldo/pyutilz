@@ -17,6 +17,10 @@ IP verification
 Session helpers
 ---------------
 - :func:`curl_session`, :func:`requests_session`
+
+Programs that cannot give a password
+-----------------------------------
+- :class:`ProxyRelay` — a port on this machine in front of a proxy with a user name and a password (Chrome needs it)
 """
 
 from .base import PortHealthTracker, ProxyConfig, ProxyProvider
@@ -33,6 +37,7 @@ from .ip_check import (
     parse_ip_response,
     verify_proxy_ip,
 )
+from .relay import ProxyRelay
 from .session import curl_session, requests_session
 
 __all__ = [
@@ -54,4 +59,6 @@ __all__ = [
     # Sessions
     "curl_session",
     "requests_session",
+    # Relay
+    "ProxyRelay",
 ]

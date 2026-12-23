@@ -1,7 +1,8 @@
 """Regression tests for the 2026-09-03 security audit (audits/2026-09-03/02-security.md).
 
 Every test here is fully offline: no network, no real browser or chromedriver, no database. The
-browser tests call the extension's JS builder and the sandbox predicate directly, the HTTP
+browser tests call the sandbox predicate directly (the credentials of a proxy, F02, no longer go
+through JavaScript: tests/web/test_relay.py), the HTTP
 tests patch ``urlopen_checked``/build a ``HTTPRedirectHandler`` directly, and the logging test
 exercises the ``logged`` decorator with ``db_path=None`` so nothing is persisted.
 """
@@ -55,40 +56,6 @@ class TestSandboxNotDisabledUnconditionally:
             node for node in ast.walk(tree) if isinstance(node, ast.Call) and any(isinstance(a, ast.Constant) and a.value == "--no-sandbox" for a in node.args)
         ]
         assert len(unguarded) == 1, "exactly one --no-sandbox call site, inside the _should_disable_sandbox() guard"
-
-
-# ---------------------------------------------------------------------------
-# F02 -- proxy credentials are escaped before reaching the extension's JS
-# ---------------------------------------------------------------------------
-
-
-class TestProxyCredentialEscaping:
-    """Drives the extension's JS builder directly -- no browser, no chromedriver, no selenium import."""
-
-    def _js(self, password="p", host="proxy.example", port="8080", user="u"):
-        from pyutilz.web.browser import _build_proxy_extension_js
-
-        return _build_proxy_extension_js({"PROXY_HOST": host, "PROXY_PORT": port, "PROXY_USER": user, "PROXY_PASS": password})
-
-    def test_quote_in_password_does_not_break_the_script(self):
-        password = 'p"a' + chr(92) + "ss"
-        script = self._js(password=password)
-        # jsonlib.dumps emits an escaped literal, so the raw quote never appears unescaped.
-        assert jsonlib.dumps(password) in script
-        assert 'password: "p"a' not in script
-
-    def test_injection_payload_stays_inside_the_string_literal(self):
-        payload = 'x"};alert(1);var y={"a":"'
-        script = self._js(password=payload)
-        assert jsonlib.dumps(payload) in script
-        assert "alert(1)" not in script.replace(jsonlib.dumps(payload), "")
-
-    def test_non_numeric_port_fails_loudly(self):
-        with pytest.raises(ValueError):
-            self._js(port="80; drop")
-
-    def test_numeric_port_is_emitted_unquoted(self):
-        assert "port: 8080" in self._js()
 
 
 # ---------------------------------------------------------------------------

@@ -20,12 +20,13 @@ logger=logging.getLogger(__name__)
 # ----------------------------------------------------------------------------------------------------------------------------
 
 import os
+import weakref
 
 # ----------------------------------------------------------------------------------------------------------------------------
 # Typing
 # ----------------------------------------------------------------------------------------------------------------------------
 
-from typing import TYPE_CHECKING, Any, Dict, Optional, Set, Tuple, cast
+from typing import TYPE_CHECKING, Any, Dict, Optional, Tuple, cast
 
 if TYPE_CHECKING:
     # Type-checking-only: selenium is an optional [web] extra and every runtime import of it in
@@ -36,6 +37,8 @@ if TYPE_CHECKING:
     # such as execute_cdp_cmd() are used below.
     from selenium.webdriver.chrome.webdriver import WebDriver
     from selenium.webdriver.remote.webelement import WebElement
+
+    from pyutilz.web.proxy.relay import ProxyRelay
 
 # ----------------------------------------------------------------------------------------------------------------------------
 # Selenium connectivity
@@ -55,7 +58,7 @@ if TYPE_CHECKING:
 # Utilz
 # ----------------------------------------------------------------------------------------------------------------------------
 
-from pyutilz.core import jsonlib, pythonlib
+from pyutilz.core import pythonlib
 
 from datetime import datetime, timezone
 from time import sleep
@@ -82,8 +85,8 @@ home_page: Optional[str] = None
 user_agent: Optional[str] = None
 TheCookies: Optional[str] = None
 data_dir: Optional[str] = None  # "chrome-data"
-logout_signs = "Sign-In"
-successful_login_signs = ()  # Define as empty tuple, to be overridden by user
+logout_signs: Tuple[str, ...] = ("Sign-In",)  # the title of a page that asks to log in contains one of these
+successful_login_signs: Tuple[str, ...] = ()  # the same for a page that shows a login; to be set by the user, without it no login can be confirmed
 login_input_name = "email"
 password_input_name = "password"  # nosec B105 - this is the HTML form field NAME/selector used to locate the password input element, not a literal credential value (the actual secret is the module-level `pwd` variable, supplied by the caller)  # pragma: allowlist secret
 use_real_useragent = True
@@ -114,6 +117,39 @@ _SESSION_REFRESH_BACKOFF_BASE = 2
 # cap on the session-refresh backoff before jitter.
 _SESSION_REFRESH_BACKOFF_CAP_SECONDS = 30
 
+# how many times in a row the browser may fail before the caller gets an error.
+_MAX_BROWSER_FAILURES = 20
+
+# what init() accepts: the settings above, and the state that a caller may want to put in place or to reset.
+_SETTINGS = frozenset(
+    {
+        "TheCookies",
+        "basic_headers",
+        "browser",
+        "data_dir",
+        "find_executable",
+        "fixed_cookies",
+        "headers",
+        "home_page",
+        "last_session_updated_at",
+        "login",
+        "login_input_name",
+        "logout_signs",
+        "no_sandbox",
+        "password_input_name",
+        "proxy_server",
+        "pwd",
+        "required_cookies",
+        "successful_login_signs",
+        "target",
+        "undetectable",
+        "use_real_useragent",
+        "use_subprocess",
+        "user_agent",
+        "version_main",
+    }
+)
+
 def find_element_by_xpath(browser: Any, query: str) -> "WebElement":
     """Locates an element by XPath."""
     from selenium.webdriver.common.by import By
@@ -140,8 +176,13 @@ def find_element_by_tag_name(browser: Any, query: str) -> "WebElement":
     return cast("WebElement", browser.find_element(By.TAG_NAME, query))
 
 def init(**params) -> None:
-    """Sets module-level configuration variables (e.g. target, home_page, login, pwd) from keyword arguments."""
+    """Sets module-level configuration variables (e.g. target, home_page, login, pwd) from keyword arguments.
 
+    A name that is not a setting raises TypeError and nothing is set: a misspelt ``proxy_server`` must not end in a browser without a proxy.
+    """
+    unknown = sorted(set(params) - _SETTINGS)
+    if unknown:
+        raise TypeError(f"browser.init() has no setting {', '.join(unknown)}; the settings are {', '.join(sorted(_SETTINGS))}")
     globals().update(params)
 
 def close_browser() -> None:
@@ -158,6 +199,9 @@ def close_browser() -> None:
             browser.quit()
     except Exception as e:  # nosec B110 - best-effort cleanup on a browser handle that may already be dead/closed; the function unconditionally sets browser=None on the next line regardless
         logger.debug("Ignoring error while closing browser: %s", e)
+    close_proxy_relay = getattr(browser, "close_proxy_relay", None)
+    if close_proxy_relay is not None:
+        close_proxy_relay()
     browser = None
 
 def browser_get(path:str)->None:
@@ -180,75 +224,14 @@ def browser_get(path:str)->None:
             raise(e)
 
 def find_chrome_executable() -> Optional[str]:
-    """fix find_chrome_executable for x86 Windows"""
-    candidates = set()
-    for item in map(os.environ.get, ("PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA")):
-        if item:  # it happens to be None
-            for subitem in (
-                "Google/Chrome/Application",
-                "Google/Chrome Beta/Application",
-                "Google/Chrome Canary/Application",
-            ):
-                candidates.add(os.sep.join((item, subitem, "chrome.exe")))
-    for candidate in candidates:
-        if os.path.exists(candidate) and os.access(candidate, os.X_OK):
-            return os.path.normpath(candidate)
+    """fix find_chrome_executable for x86 Windows; the stable Chrome wherever it is installed, else Beta, else Canary"""
+    folders = [folder for folder in map(os.environ.get, ("PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA")) if folder]  # it happens to be None
+    for channel in ("Google/Chrome/Application", "Google/Chrome Beta/Application", "Google/Chrome Canary/Application"):
+        for folder in folders:
+            candidate = os.sep.join((folder, channel, "chrome.exe"))
+            if os.path.exists(candidate) and os.access(candidate, os.X_OK):
+                return os.path.normpath(candidate)
     return None
-
-def _build_proxy_extension_js(proxy_server: dict) -> str:
-    """Render the proxy-auth extension's background.js for ``proxy_server``.
-
-    A module-level function, not an inline literal inside ``start_selenium()``: the escaping
-    below is the security-relevant part of this file and needs a seam a test can reach without
-    starting a browser."""
-    return """
-    var config = {
-            mode: "fixed_servers",
-            rules: {
-            singleProxy: {
-                scheme: "http",
-                host: %s,
-                port: %d
-            },
-            bypassList: ["localhost"]
-            }
-        };
-
-    chrome.proxy.settings.set({value: config, scope: "regular"}, function() {});
-
-    function callbackFn(details) {
-        return {
-            authCredentials: {
-                username: %s,
-                password: %s
-            }
-        };
-    }
-
-    chrome.webRequest.onAuthRequired.addListener(
-                callbackFn,
-                {urls: ["<all_urls>"]},
-                ['blocking']
-    );
-    """ % (
-        # json.dumps, not raw %s inside a JS string literal: these four values arrive from a
-        # rotating-proxy vendor's API response, a config file or a DB row, and were spliced
-        # unescaped into the source of an extension holding `webRequest`+`webRequestBlocking`
-        # over `<all_urls>` -- the most privileged JS context in the browser. A password
-        # containing a plain `"` or `\` (legal, and common in generated credentials) silently
-        # broke the script so `onAuthRequired` never registered and every request went out
-        # unauthenticated (unexplained 407s); a hostile one (`x"};alert(1);var y={"a":"`)
-        # executed arbitrary JS able to read and rewrite every request of the authenticated
-        # session. json.dumps emits a correctly escaped JS/JSON string literal for any input,
-        # so it supplies its own quotes -- the `"%s"` wrappers are gone from the template
-        # above. The port goes through int() + %d so a non-numeric port fails loudly here
-        # instead of being spliced into parseInt().
-        jsonlib.dumps(str(proxy_server["PROXY_HOST"])),
-        int(proxy_server["PROXY_PORT"]),
-        jsonlib.dumps(str(proxy_server["PROXY_USER"])),
-        jsonlib.dumps(str(proxy_server["PROXY_PASS"])),
-    )
-
 
 def _should_disable_sandbox() -> bool:
     """Whether to pass Chrome ``--no-sandbox``.
@@ -276,106 +259,29 @@ def _should_disable_sandbox() -> bool:
     return False
 
 
-def _remove_if_exists(path: str) -> None:
-    """Delete the file at ``path`` if it still exists."""
-    if os.path.exists(path):
-        os.remove(path)
+def _configure_proxy(options: Any, proxy_server: dict) -> "Optional[ProxyRelay]":
+    """Make Chrome go through ``proxy_server``; what is returned for a proxy with a password has to stay open as long as the browser runs.
 
-
-# Proxy-auth plugin zips written by _add_authenticated_proxy and not yet removed (R-05).
-_PROXY_PLUGIN_FILES: Set[str] = set()
-_proxy_plugin_atexit_registered: bool = False
-
-
-def _remove_proxy_plugin(path: str) -> None:
-    """Forget and delete one proxy-auth plugin zip; a failed removal is logged at debug and left to the atexit backstop."""
-    _PROXY_PLUGIN_FILES.discard(path)
-    try:
-        _remove_if_exists(path)
-    except OSError as e:  # nosec B110 - best-effort cleanup; the process-wide atexit backstop retries removal of anything still tracked
-        logger.debug("Could not remove temporary proxy-auth plugin file %s: %s", path, e)
-
-
-def _remove_leftover_proxy_plugins() -> None:
-    """atexit backstop: delete every proxy-auth plugin zip that was not removed explicitly."""
-    for path in list(_PROXY_PLUGIN_FILES):
-        _remove_proxy_plugin(path)
-
-
-def _add_authenticated_proxy(options: Any, proxy_server: dict) -> str:
-    """Write a proxy-auth Chrome extension zip for ``proxy_server`` and add it to ``options``; returns the zip path."""
-    import zipfile
-    import tempfile
-    import atexit
-
-    manifest_json = """
-    {
-        "version": "1.0.0",
-        "manifest_version": 2,
-        "name": "Chrome Proxy",
-        "permissions": [
-            "proxy",
-            "tabs",
-            "unlimitedStorage",
-            "storage",
-            "<all_urls>",
-            "webRequest",
-            "webRequestBlocking"
-        ],
-        "background": {
-            "scripts": ["background.js"]
-        },
-        "minimum_chrome_version":"22.0.0"
-    }
+    Chrome takes no user name and password on its command line, so the browser is given the address of a relay on this machine, which adds them. The
+    address of the proxy stands on the command line in both cases: if anything about it fails, the pages fail, and Chrome does not go around it.
     """
-
-    background_js = _build_proxy_extension_js(proxy_server)
-    # Regression fix: previously written to a hardcoded "proxy_auth_plugin.zip" in the
-    # process's current working directory, with no cleanup anywhere in this file -- the
-    # plaintext proxy password (embedded in background.js above) sat on disk
-    # indefinitely in a commonly backed-up / accidentally `git add .`-ed location,
-    # readable by any other local process/user on a shared host, and two concurrent
-    # scraping workers (this package explicitly supports parallelism) could race on the
-    # same filename. tempfile.mkstemp gives an unpredictable path with restrictive
-    # default permissions (further tightened via chmod below); atexit is a defensive
-    # backstop in case the immediate cleanup below is ever skipped (e.g. an exception
-    # between here and webdriver.Chrome() starting) -- the PRIMARY cleanup is the
-    # explicit os.remove() right after Chrome has loaded the extension, a few lines down,
-    # since relying on atexit alone would leave the file on disk for a long-running
-    # scraper's entire process lifetime.
-    plugin_fd, pluginfile = tempfile.mkstemp(suffix=".zip", prefix="pyutilz_proxy_auth_")
-    os.close(plugin_fd)
-    os.chmod(pluginfile, 0o600)
-    # R-05: one process-wide atexit hook removes every plugin file still tracked here. Registering a
-    # callback per call accumulated one per LoginAndGetCookies retry until process exit.
-    _PROXY_PLUGIN_FILES.add(pluginfile)
-    global _proxy_plugin_atexit_registered
-    if not _proxy_plugin_atexit_registered:
-        atexit.register(_remove_leftover_proxy_plugins)
-        _proxy_plugin_atexit_registered = True
-
-    with zipfile.ZipFile(pluginfile, "w") as zp:
-        zp.writestr("manifest.json", manifest_json)
-        zp.writestr("background.js", background_js)
-    options.add_extension(pluginfile)
-    return pluginfile
-
-
-def _add_unauthenticated_proxy(options: Any, proxy_server: dict) -> None:
-    """Add a plain ``--proxy-server`` argument for an unauthenticated ``proxy_server``."""
-    if not proxy_server.get("PROXY_HOST") or not proxy_server.get("PROXY_PORT"):
-        raise ValueError(f"start_selenium: proxy_server is missing PROXY_HOST/PROXY_PORT: {proxy_server!r}")
-    options.add_argument(f"--proxy-server={proxy_server['PROXY_HOST']}:{proxy_server['PROXY_PORT']}")  # example: "localhost:8118"
-
-
-def _configure_proxy(options: Any, proxy_server: dict) -> Optional[str]:
-    """Apply ``proxy_server`` to ``options``; returns the temporary proxy-auth zip path, or None if none was written."""
     # Truthiness, not len(): a present-but-None PROXY_PASS (the JSON way of saying
     # "unauthenticated proxy") made len() raise TypeError.
-    if proxy_server.get("PROXY_PASS"):
-        return _add_authenticated_proxy(options, proxy_server)
-    _add_unauthenticated_proxy(options, proxy_server)
-    return None
+    with_account = bool(proxy_server.get("PROXY_PASS"))
+    needed = ("PROXY_HOST", "PROXY_PORT", "PROXY_USER") if with_account else ("PROXY_HOST", "PROXY_PORT")
+    missing = [name for name in needed if not proxy_server.get(name)]
+    if missing:
+        raise ValueError(f"start_selenium: proxy_server is missing {', '.join(missing)}")  # only the names: the values may contain the password
+    host, port = str(proxy_server["PROXY_HOST"]), int(proxy_server["PROXY_PORT"])
+    if not with_account:
+        options.add_argument(f"--proxy-server={host}:{port}")  # example: "localhost:8118"
+        return None
+
+    from pyutilz.web.proxy.relay import ProxyRelay
+
+    relay = ProxyRelay(host, port, str(proxy_server["PROXY_USER"]), str(proxy_server["PROXY_PASS"]))
+    options.add_argument(f"--proxy-server={relay.address}")
+    return relay
 
 
 def _create_chrome_options(kwargs: Dict[str, Any]) -> Tuple[Any, Any]:
@@ -426,7 +332,7 @@ def start_selenium() -> "WebDriver":
     if data_dir:
         options.add_argument(f"--user-data-dir={data_dir}")
 
-    pluginfile = _configure_proxy(options, proxy_server) if proxy_server else None
+    relay = _configure_proxy(options, proxy_server) if proxy_server else None
 
     if _should_disable_sandbox():
         options.add_argument("--no-sandbox")
@@ -443,20 +349,21 @@ def start_selenium() -> "WebDriver":
     #    path=os.path.join(path, 'chromedriver')
     #    kwargs["path"]=path
 
-    # R-05: remove the proxy-auth zip on both success and failure. Previously the removal ran only after
-    # webdriver.Chrome() returned, so a driver startup error left a credential-bearing file behind.
     try:
-        browser = webdriver.Chrome(**kwargs)
-    finally:
-        if pluginfile is not None:
-            # Chrome has read the extension during driver startup (or startup failed), so the zip is no longer needed.
-            _remove_proxy_plugin(pluginfile)
-
-    return browser
+        started: Any = webdriver.Chrome(**kwargs)
+    except BaseException:
+        if relay is not None:
+            relay.close()
+        raise
+    if relay is not None:
+        # close_browser() calls this. For a caller who quits the returned driver on their own, it runs when the driver object is gone or the program ends.
+        started.close_proxy_relay = weakref.finalize(started, relay.close)
+    browser = started
+    return cast("WebDriver", started)
 
 
 def ensure_session_is_valid(interval_minutes: Optional[int] = 10) -> None:
-    """Re-runs LoginAndGetCookies() if the session was never updated or is older than `interval_minutes`."""
+    """Re-runs LoginAndGetCookies() if the last login that worked is older than `interval_minutes`, or if there was none."""
     global last_session_updated_at
     do_update = False
     if last_session_updated_at is None:
@@ -472,8 +379,17 @@ def ensure_session_is_valid(interval_minutes: Optional[int] = 10) -> None:
         if (now_time - last_session_updated_at).total_seconds() / 60 >= interval_minutes:
             do_update = True
     if do_update:
-        LoginAndGetCookies()
-        last_session_updated_at = datetime.now(timezone.utc)
+        last_session_updated_at = None  # so that after a failure of any kind the next call tries again
+        # Without successful_login_signs no login can be confirmed. The attempt has to do then, or every call would log in again.
+        if LoginAndGetCookies() or not successful_login_signs:
+            last_session_updated_at = datetime.now(timezone.utc)
+        else:
+            logger.warning("Not logged in to %s; the next call will try again", target)
+
+
+def _pause_before_retry(failures: int) -> None:
+    """A pause that grows with the number of ``failures`` in a row."""
+    sleep(min(_SESSION_REFRESH_BACKOFF_BASE**failures, _SESSION_REFRESH_BACKOFF_CAP_SECONDS) * random())  # nosec B311 - jittered backoff, not security-sensitive
 
 
 def _ensure_browser() -> None:
@@ -513,19 +429,20 @@ def _ensure_browser() -> None:
                     # an unbounded, zero-delay busy loop pinning a CPU core at 100% forever
                     # (with logger.exception re-logging the same traceback every iteration).
                     _session_refresh_attempts += 1
-                    if _session_refresh_attempts >= 20:
+                    if _session_refresh_attempts >= _MAX_BROWSER_FAILURES:
                         raise RuntimeError(
                             f"LoginAndGetCookies: session-refresh failed {_session_refresh_attempts} times "
                             f"in a row with an unrecognized error, giving up: {e}"
                         ) from e
-                    sleep(min(_SESSION_REFRESH_BACKOFF_BASE**_session_refresh_attempts, _SESSION_REFRESH_BACKOFF_CAP_SECONDS) * random())  # nosec B311 - jittered backoff on an unrecognized session-refresh error, not security-sensitive
+                    _pause_before_retry(_session_refresh_attempts)
             else:
                 break
 
 
 def _navigate_home(page: str) -> bool:
-    """Open ``page``, restarting Selenium on a dead window; return False on any other error."""
+    """Open ``page``, restarting Selenium on a dead window; return False on any other error. RuntimeError when the window dies again and again."""
     global browser
+    failures = 0
     while True:
         try:
             browser_get(page)
@@ -533,16 +450,26 @@ def _navigate_home(page: str) -> bool:
         except Exception as e:  # noqa: PERF203 -- per-attempt retry loop; the try/except IS the retry mechanism
             ste = str(e)
             if "not reachable" in ste or "no such window" in ste:
-                logger.warning("Restarting Selenium instance")  # audit-exempt: unthrottled_hot_loop_log -- driver restart is itself bounded by the retry loop around it
+                failures += 1
+                if failures >= _MAX_BROWSER_FAILURES:
+                    raise RuntimeError(f"LoginAndGetCookies: the browser died {failures} times in a row while it opened the home page, giving up: {e}") from e
+                logger.warning("Restarting Selenium instance")  # audit-exempt: unthrottled_hot_loop_log -- at most _MAX_BROWSER_FAILURES times, with a pause after each
                 # On the "no such window" half the driver process is typically still alive;
                 # overwriting the handle directly orphaned a chromedriver on every restart.
                 close_browser()
+                _pause_before_retry(failures)
                 browser = start_selenium()
             else:
                 logger.exception(e)
                 return False
         else:
             return True
+
+
+def _shows(signs: Any, title: str) -> bool:
+    """Whether ``title`` contains one of ``signs``. A bare string is one sign, not one for each of its letters."""
+    signs = (signs,) if isinstance(signs, str) else signs or ()
+    return pythonlib.anyof_elements_in_string([sign for sign in signs if sign], title)
 
 
 def _submit_credentials(keys: Any) -> bool:
@@ -592,7 +519,7 @@ def _submit_credentials(keys: Any) -> bool:
     pythonlib.imitate_delay(min_delay_seconds=5, max_delay_seconds=15, b_force=True)
 
     title = drv.title
-    if not pythonlib.anyof_elements_in_string(successful_login_signs, title):
+    if not _shows(successful_login_signs, title):
         logger.critical("Can't login to %s,got page %s", target, title)
         return False
     logger.info("Logged in to %s", target)
@@ -602,33 +529,25 @@ def _submit_credentials(keys: Any) -> bool:
 def _check_login_state(keys: Any) -> bool:
     """Return True when the page shows a successful login, submitting credentials first if a logout sign is shown."""
     drv = cast("WebDriver", browser)
-    if pythonlib.anyof_elements_in_string(("Cloudflare",), drv.title):
+    if _shows("Cloudflare", drv.title):
         logger.warning("Ddos or captcha protection on %s. Waiting for operator to solve it...", target)
         sleep(_LOGIN_WAIT_SECONDS)
 
-    if pythonlib.anyof_elements_in_string(logout_signs, drv.title):
+    if _shows(logout_signs, drv.title):
         return _submit_credentials(keys)
-    return bool(pythonlib.anyof_elements_in_string(successful_login_signs, drv.title))
+    if not successful_login_signs:
+        logger.warning("successful_login_signs is not set, so it cannot be told whether %s is logged in, and no cookies are taken", target)
+    return _shows(successful_login_signs, drv.title)
 
 
-def _collect_required_cookies(cookies_vals: dict, seconds_to_sleep_on_error: int, restart_on_no_cookie: bool) -> Optional[Any]:
-    """Read every required cookie into ``cookies_vals``; return the name of a missing cookie when a restart is requested."""
+def _collect_required_cookies(cookies_vals: dict) -> Optional[Any]:
+    """Read every required cookie into ``cookies_vals``; return the name of the first one that the browser does not have, or None."""
     drv = cast("WebDriver", browser)
     for c in required_cookies:
         cook = drv.get_cookie(c)
         if cook is None:
-            logger.error(
-                "Unexpected: required cookie %s is missing when getting cookies from %s. Sleeping %s seconds...",
-                c,
-                target,
-                seconds_to_sleep_on_error,
-            )
-            sleep(seconds_to_sleep_on_error)
-            if restart_on_no_cookie:
-                return c
-        else:
-            cook = cook.get("value")
-            cookies_vals[c] = cook
+            return c
+        cookies_vals[c] = cook.get("value")
     return None
 
 
@@ -656,46 +575,10 @@ def _publish_cookies(cookies_vals: dict, default_headers: bool) -> None:
             headers["authorization"] = "Bearer " + str(cookies_vals["oauth2_global_js_token"])
 
 
-def _restart_for_missing_cookie(
-    missing: str,
-    default_headers: bool,
-    seconds_to_sleep_on_error: int,
-    restart_on_no_cookie: bool,
-    restart_attempt: int,
-    max_restart_attempts: int,
-) -> bool:
-    """Quit the browser after a missing required cookie and retry the whole login, bounded by ``max_restart_attempts``."""
-    global browser
-    # Regression fix: this recursive retry previously (a) called
-    # LoginAndGetCookies(default_headers=default_headers) only, silently
-    # dropping the caller's own seconds_to_sleep_on_error/restart_on_no_cookie
-    # overrides back to their defaults on every subsequent retry level, and
-    # (b) had no depth limit, so a persistently-failing cookie check would
-    # eventually hit Python's own opaque RecursionError after ~1000 frames
-    # (many hours later, given the seconds_to_sleep_on_error sleep each level)
-    # instead of failing with a clear, actionable error.
-    if restart_attempt >= max_restart_attempts:
-        raise RuntimeError(f"LoginAndGetCookies: exceeded {max_restart_attempts} restart attempts without obtaining required cookie {missing!r} for {target}")
-    logger.warning("Trying to restart Selenium...")
-    try:
-        cast("WebDriver", browser).quit()
-    except Exception as e:  # nosec B110 - best-effort cleanup before forcing a Selenium restart; the next line unconditionally sets browser=None regardless of whether quit() succeeded
-        logger.debug("Ignoring error while closing browser before restart: %s", e)
-    browser = None
-    return LoginAndGetCookies(
-        default_headers=default_headers,
-        seconds_to_sleep_on_error=seconds_to_sleep_on_error,
-        restart_on_no_cookie=restart_on_no_cookie,
-        _restart_attempt=restart_attempt + 1,
-        _max_restart_attempts=max_restart_attempts,
-    )
-
-
 def LoginAndGetCookies(
     default_headers: bool = True,
     seconds_to_sleep_on_error: int = 60,
     restart_on_no_cookie: bool = False,
-    _restart_attempt: int = 0,
     _max_restart_attempts: int = 50,
 ) -> bool:
     """
@@ -703,31 +586,35 @@ def LoginAndGetCookies(
     Logins, if not logged in already (detected by opening a home page)
     Extracts (or updates) desired cookies from Selenium browser instance into global headers dict.
 
-    ``_restart_attempt``/``_max_restart_attempts`` are internal bookkeeping for the
-    restart_on_no_cookie retry below -- not meant to be passed by external callers.
+    Returns True only if the page shows one of ``successful_login_signs`` and the browser has every cookie of ``required_cookies``. While one of them is
+    missing, all of this is repeated after ``seconds_to_sleep_on_error`` seconds, in a new browser if ``restart_on_no_cookie`` is set, and RuntimeError is
+    raised if it is still missing after ``_max_restart_attempts`` repetitions (which is not meant to be passed by external callers).
     """
-    _ensure_browser()
     if home_page is None:
         raise ValueError("pyutilz.web.browser.home_page must be set (e.g. `browser.home_page = url`) before calling LoginAndGetCookies()")
-    if not _navigate_home(home_page):
-        return False
 
     from selenium.webdriver.common.keys import Keys
 
-    res = _check_login_state(Keys)
-
-    if res:
+    attempt = 0
+    while True:
+        _ensure_browser()
+        if not _navigate_home(home_page) or not _check_login_state(Keys):
+            return False
         cookies_vals = fixed_cookies.copy()
-        if len(required_cookies) > 0:
-            missing = _collect_required_cookies(cookies_vals, seconds_to_sleep_on_error, restart_on_no_cookie)
-            if missing is not None:
-                return _restart_for_missing_cookie(
-                    missing,
-                    default_headers,
-                    seconds_to_sleep_on_error,
-                    restart_on_no_cookie,
-                    _restart_attempt,
-                    _max_restart_attempts,
-                )
-        _publish_cookies(cookies_vals, default_headers)
-    return res
+        missing = _collect_required_cookies(cookies_vals)
+        if missing is None:
+            _publish_cookies(cookies_vals, default_headers)
+            return True
+        if attempt >= _max_restart_attempts:
+            raise RuntimeError(f"LoginAndGetCookies: exceeded {_max_restart_attempts} restart attempts without obtaining required cookie {missing!r} for {target}")
+        attempt += 1
+        logger.error(  # audit-exempt: unthrottled_hot_loop_log -- at most _max_restart_attempts times, with a pause after each
+            "Unexpected: required cookie %s is missing when getting cookies from %s. Sleeping %s seconds...",
+            missing,
+            target,
+            seconds_to_sleep_on_error,
+        )
+        sleep(seconds_to_sleep_on_error)
+        if restart_on_no_cookie:
+            logger.warning("Trying to restart Selenium...")  # audit-exempt: unthrottled_hot_loop_log -- as above
+            close_browser()
