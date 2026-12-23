@@ -7,6 +7,7 @@ from typing import Literal
 from ._common import (
     Any,
     Optional,
+    cs,
     logger,
     pl,
 )
@@ -45,8 +46,8 @@ def create_ts_features_polars(
     constant, a weighted mean whose weights sum to zero. A missing value stays null.
 
     ``dtype`` is the type of the features only: the index, the group keys and the window boundaries keep theirs, or ids above
-    2**24 would be merged by Float32. ``engine`` is given to ``collect``; with a GPU engine only the features that it can compute
-    are built.
+    2**24 would be merged by Float32. Decimal columns are taken as Float64. ``engine`` is given to ``collect``; with a GPU engine
+    only the features that it can compute are built.
 
     Recipe for integer window rolling:
         create_rolling_features(df.with_columns(row_idx=pl.col("tokenAddress").cum_count().over("tokenAddress")),period="24i",index_column="row_idx",...).drop("row_idx")
@@ -61,26 +62,28 @@ def create_ts_features_polars(
     if group_keys:
         kwargs["exclude_fields"] = list(kwargs.get("exclude_fields") or []) + group_keys
 
+    named_keys = [key for key in group_keys if isinstance(key, str)]
+    # Older releases of polars have no mode and no number of distinct values for Decimal, and their mean of a group is null.
+    frame = df.lazy().with_columns((cs.decimal() - cs.by_name(named_keys, require_all=False)).cast(pl.Float64))
+
     fragile_features = kwargs.setdefault("fragile_features", [])
-    expressions, columns_to_unnest, unnest_rules = build_aggregate_features_polars(df, dtype=dtype, engine="gpu" if _is_gpu_engine(engine) else "cpu", **kwargs)
+    expressions, columns_to_unnest, unnest_rules = build_aggregate_features_polars(
+        frame, dtype=dtype, engine="gpu" if _is_gpu_engine(engine) else "cpu", **kwargs
+    )
 
     if rolling:
-        res = df.lazy().rolling(index_column=index_column, period=period, offset=offset, closed=closed, group_by=group_by).agg(expressions)
+        res = frame.rolling(index_column=index_column, period=period, offset=offset, closed=closed, group_by=group_by).agg(expressions)
     else:
-        res = (
-            df.lazy()
-            .group_by_dynamic(
-                index_column=index_column,
-                every=every if every is not None else period,
-                period=period,
-                offset=offset,
-                closed=closed,
-                label=label,
-                group_by=group_by,
-                include_boundaries=include_boundaries,
-            )
-            .agg(expressions)
-        )
+        res = frame.group_by_dynamic(
+            index_column=index_column,
+            every=every if every is not None else period,
+            period=period,
+            offset=offset,
+            closed=closed,
+            label=label,
+            group_by=group_by,
+            include_boundaries=include_boundaries,
+        ).agg(expressions)
 
     # ----------------------------------------------------------------------------------------------------------------------------
     # Unnest remaining arrays in one go
@@ -94,7 +97,7 @@ def create_ts_features_polars(
 
     if dtype == pl.Float32:
         boundaries = ["_lower_boundary", "_upper_boundary"] if include_boundaries and not rolling else []
-        res = cast_f64_to_f32(res, exclude=[index_column, *(key for key in group_keys if isinstance(key, str)), *boundaries])
+        res = cast_f64_to_f32(res, exclude=[index_column, *named_keys, *boundaries])
 
     if clean_memory:
         _facade.clean_ram()

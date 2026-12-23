@@ -4,6 +4,8 @@ Split out of the historical flat ``pyutilz.core.pythonlib`` module; re-exported 
 package ``__init__`` to preserve the public import surface.
 """
 
+import contextlib
+import importlib
 from typing import Optional
 
 from ._common import logger, lru_cache, os
@@ -105,8 +107,28 @@ def _cpu_flags() -> Optional[frozenset]:
     return frozenset(flags)
 
 
+# The flags behind each level of the x86-64 architecture, by which newer numpy releases name what they have found.
+_X86_LEVELS = {
+    "X86V2": {"SSE3", "SSSE3", "SSE41", "SSE42", "POPCNT"},
+    "X86V3": {"AVX", "AVX2", "BMI1", "BMI2", "F16C", "FMA", "MOVBE"},
+    "X86V4": {"AVX512F", "AVX512BW", "AVX512CD", "AVX512DQ", "AVX512VL"},
+}
+
+
+@lru_cache(maxsize=1)
+def _numpy_cpu_flags() -> frozenset:
+    """The flags that numpy has found, in capitals and without underscores. It asks the processor itself, within this process."""
+    for name in ("numpy._core._multiarray_umath", "numpy.core._multiarray_umath"):  # the second one is for numpy before 1.26
+        with contextlib.suppress(ImportError, AttributeError):
+            found = {feature.upper().replace("_", "") for feature, present in importlib.import_module(name).__cpu_features__.items() if present}
+            return frozenset(found.union(*(_X86_LEVELS[level] for level in found & _X86_LEVELS.keys())))
+    return frozenset()
+
+
 def check_cpu_flag(flag: str = "avx2") -> bool:
     """Check if CPU supports a specific instruction set flag. The CPU is probed once per process.
+
+    numpy is asked first. py-cpuinfo collects its answer from other processes, and when one of them fails the rest looks like that of an older CPU.
 
     Args:
         flag: CPU flag to check (e.g., "avx2", "sse4_2", "avx512f")
@@ -114,6 +136,8 @@ def check_cpu_flag(flag: str = "avx2") -> bool:
     Returns:
         bool: True if flag is supported, False otherwise
     """
+    if flag.upper().replace("_", "") in _numpy_cpu_flags():
+        return True
     try:
         flags = _cpu_flags()
     except ImportError as e:

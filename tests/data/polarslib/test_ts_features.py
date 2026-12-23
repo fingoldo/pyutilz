@@ -4,6 +4,7 @@ Frames are small polars frames built in memory."""
 
 from __future__ import annotations
 
+import platform
 from datetime import datetime, timedelta
 
 import polars as pl
@@ -18,6 +19,7 @@ START = datetime(2026, 1, 1)
 def quick(monkeypatch):
     """Skip the memory release, which is slow, and the polars-ds features, which need an optional package."""
     monkeypatch.setattr(ts_features._facade, "clean_ram", lambda: None)
+    monkeypatch.setattr(platform, "machine", lambda: "x86_64")
     monkeypatch.setattr(ts_features._facade, "check_cpu_flag", lambda flag="avx2": False)
 
 
@@ -65,6 +67,23 @@ class TestKeys:
         assert out["_upper_boundary"].to_list() == [2**24 + i for i in range(2, 6)]
 
 
+class TestDecimalColumns:
+    def test_they_have_the_features_of_the_same_numbers_in_float64(self):
+        """Some releases of polars raise for them, and others leave the mean null."""
+        wide = _frame(x=[i % 5 + 0.25 for i in range(12)], w=[1.0, 2.0, 3.0] * 4)
+        options = dict(index_column="ts", period="6h", weighting_fields=["w"], othersvals_at_extremums=True, ewm_spans=[3])
+        expected = ts_features.create_ts_features_polars(wide, **options)
+        decimals = wide.with_columns(pl.col("x", "w").cast(pl.Decimal(12, 2)))
+        assert ts_features.create_ts_features_polars(decimals, **options).equals(expected)
+        assert expected["x_mean"].null_count() == 0
+
+    def test_a_decimal_key_keeps_its_type(self):
+        df = _frame(x=[float(i) for i in range(12)], key=pl.Series([1.0, 2.0] * 6).cast(pl.Decimal(12, 2)))
+        out = ts_features.create_ts_features_polars(df, index_column="ts", period="12h", group_by="key", numaggs=["mean"])
+        assert out.schema["key"] == df.schema["key"]
+        assert sorted(out["x_mean"].to_list()) == [5.0, 6.0]
+
+
 class TestEngine:
     class GPUEngine:
         """Stands for ``polars.GPUEngine``, a configured engine object."""
@@ -80,10 +99,13 @@ class TestEngine:
         class CollectedError(Exception):
             """Raised in place of running the query."""
 
-        def collect(self, **options):
+        def collect(self, *args, **options):
+            if "engine" not in options:  # older releases of polars run small queries of their own while the frame is built
+                return real_collect(self, *args, **options)
             asked.append(options["engine"])
             raise CollectedError
 
+        real_collect = pl.LazyFrame.collect
         monkeypatch.setattr(ts_features, "build_aggregate_features_polars", builder)
         monkeypatch.setattr(pl.LazyFrame, "collect", collect)
         with pytest.raises(CollectedError):

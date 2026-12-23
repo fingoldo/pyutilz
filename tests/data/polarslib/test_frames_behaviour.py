@@ -6,6 +6,7 @@ import logging
 import re
 
 import polars as pl
+import pytest
 
 from pyutilz.data.polarslib import frames
 
@@ -51,6 +52,27 @@ class TestDropConstantColumns:
     def test_a_column_of_nulls_has_no_min_and_is_dropped(self):
         df = pl.DataFrame({"n": [None, None], "b": [1, 2]}, schema={"n": pl.Float64, "b": pl.Int64})
         assert frames.drop_constant_columns(df).columns == ["b"]
+
+    @pytest.mark.parametrize("missing", [None, float("nan")])
+    def test_one_number_among_missing_values_stays(self, missing):
+        """A rare event: whether it was observed is the information. The minimum equals the maximum here as well."""
+        df = pl.DataFrame({"rare": [missing, 7.0, missing], "b": [1, 2, 3]}, schema={"rare": pl.Float64, "b": pl.Int64})
+        assert frames.drop_constant_columns(df).columns == ["rare", "b"]
+
+    def test_a_count_with_nulls_stays_and_one_without_is_dropped(self):
+        df = pl.DataFrame({"some": [1, None, 1], "all": [1, 1, 1], "b": [1, 2, 3]})
+        assert frames.drop_constant_columns(df).columns == ["some", "b"]
+
+    def test_a_column_of_nan_is_dropped_with_or_without_nulls(self):
+        nan = float("nan")
+        df = pl.DataFrame({"nan": [nan, nan], "both": [nan, None], "b": [1, 2]}, schema={"nan": pl.Float64, "both": pl.Float64, "b": pl.Int64})
+        assert frames.drop_constant_columns(df).columns == ["b"]
+
+    @pytest.mark.parametrize("rows", [0, 1])
+    def test_nothing_is_constant_in_a_frame_of_fewer_than_two_rows(self, rows):
+        """A frame without rows lost every numeric column, and one with a single row did as well."""
+        df = pl.DataFrame({"a": [1], "x": [None], "s": ["x"]}, schema={"a": pl.Int64, "x": pl.Float64, "s": pl.String}).head(rows)
+        assert frames.drop_constant_columns(df).columns == ["a", "x", "s"]
 
     def test_a_frame_without_numeric_columns_is_returned_as_is(self):
         df = pl.DataFrame({"s": ["x", "y"]})

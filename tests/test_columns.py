@@ -5,6 +5,8 @@ alone. Polars is used directly on small in-memory frames."""
 
 from __future__ import annotations
 
+from decimal import Decimal
+
 import polars as pl
 import pytest
 
@@ -135,6 +137,43 @@ class TestOverflowOnOneSideOnly:
         with caplog.at_level("WARNING"):
             columns.cast_f64_to_f32(pl.DataFrame({"small": [-5, 0, 5]}))
         assert not any("beyond 2**24" in rec.getMessage() for rec in caplog.records)
+
+
+class TestValuesBeyondFloat32:
+    INF = float("inf")
+
+    def _messages(self, caplog, df):
+        """The narrowed frame and what was logged about infinite values."""
+        with caplog.at_level("WARNING"):
+            out = columns.cast_f64_to_f32(df)
+        return out, [record.getMessage() for record in caplog.records if "infinite" in record.getMessage()]
+
+    def test_the_columns_with_values_that_become_infinite_are_named(self, caplog):
+        out, messages = self._messages(caplog, pl.DataFrame({"big": [1e39, 1.5], "negative": [None, -1e39], "fine": [1.0, 3e38]}))
+        assert out["big"].to_list() == [self.INF, 1.5]
+        assert len(messages) == 1
+        assert "['big', 'negative']" in messages[0]
+
+    def test_a_value_that_was_infinite_before_is_no_loss(self, caplog):
+        out, messages = self._messages(caplog, pl.DataFrame({"x": [self.INF, float("nan"), 1.0]}))
+        assert out["x"].dtype == pl.Float32
+        assert messages == []
+
+    def test_a_column_that_is_not_narrowed_is_not_looked_at(self, caplog):
+        df = pl.DataFrame({"key": [1e39], "x": [1.0]})
+        with caplog.at_level("WARNING"):
+            assert columns.cast_f64_to_f32(df, exclude=["key"])["key"].to_list() == [1e39]
+        assert caplog.records == []
+
+
+class TestDecimalColumns:
+    def test_clean_numeric_keeps_the_numbers_of_a_decimal_column(self):
+        """polars has no ``is_finite`` for this type, so the expression raised."""
+        df = pl.DataFrame({"x": [Decimal("1.50"), None]}, schema={"x": pl.Decimal(10, 2)})
+        kept = df.select(columns.clean_numeric(pl.col("x"), nans_filler=-1.0)).to_series().to_list()
+        assert [None if value is None else float(value) for value in kept] == [1.5, None]
+        filled = df.select(columns.clean_numeric(pl.col("x"), nans_filler=-1.0, fill_nulls=True)).to_series().to_list()
+        assert [float(value) for value in filled] == [1.5, -1.0]
 
 
 class TestSingleMatchingColumn:

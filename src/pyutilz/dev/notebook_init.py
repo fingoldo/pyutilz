@@ -8,6 +8,8 @@ from typing import Any, Dict
 
 import psutil
 
+from pyutilz.data._polars_env import set_allocator_defaults
+
 logger = logging.getLogger(__name__)
 
 try:
@@ -51,7 +53,7 @@ def setup_polars_config() -> None:
         print(f"[!] polars is already imported: POLARS_MAX_THREADS={os.environ['POLARS_MAX_THREADS']} will NOT apply to this session; call setup_polars_config() before importing polars")
     else:
         print(f"Using {os.environ['POLARS_MAX_THREADS']} polars threads")
-    os.environ["_RJEM_MALLOC_CONF"] = "muzzy_decay_ms:500"
+    set_allocator_defaults()
 
 def _run_magic(ipython, line: str) -> None:
     """Run one IPython line magic, preferring ``run_line_magic`` over the removed ``magic()``.

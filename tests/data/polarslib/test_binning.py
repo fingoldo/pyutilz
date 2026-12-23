@@ -97,6 +97,14 @@ class TestGroupFreqsDefaults:
     def test_a_single_row_is_a_full_distribution(self):
         assert list(binning._group_freqs(pl.DataFrame({"a": [7]}), "a")) == [1.0]
 
+    @pytest.mark.parametrize("name", ["len", "rows", "key0"])
+    def test_a_column_may_be_called_like_a_column_of_the_computation(self, name):
+        """The counts were kept under the name ``len``, which raised for a column of that name."""
+        df = pl.DataFrame({name: [0, 0, 1, 1], "key1": [0, 0, 1, 1]})
+        entropies = {column: binning.entropy_for_column(df, column) for column in df.columns}
+        assert entropies == {name: pytest.approx(math.log(2)), "key1": pytest.approx(math.log(2))}
+        assert binning.mi_for_column(df, entropies, "key1", name) == pytest.approx(math.log(2))
+
 
 class TestMiDefaultsCountNulls:
     def test_default_mi_uses_the_precomputed_marginals_with_nulls_counted(self):

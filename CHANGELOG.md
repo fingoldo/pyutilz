@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Behaviour change
 
+- `create_ts_features_polars` warns when the processor lacks AVX2 for the polars-ds features and raises when fields are named for them; ARM builds them now.
+- `polarslib.drop_constant_columns` keeps a column with one number among nulls, and every column of a frame with fewer than two rows.
 - `read_config_file` returns None with a warning when the file or the section does not exist; it returned True.
 - `write_config_file` and `read_config_file` keep the case of names; both find a name in any case, but reading without `variables` returns names as written.
 - `cloud.connect_to_s3` returns None with a warning when the settings file lacks a credential; it used to connect with whatever AWS account the machine offers.
@@ -108,6 +110,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `create_ts_features_polars`: sums, products, correlations and polars-ds statistics of narrow integer columns no longer overflow, those of Decimal columns are no longer rounded.
+- `create_ts_features_polars`: time differences shorter than a second are no longer counted as zero.
+- `create_ts_features_polars`: the `xi` correlation and the order of equally large entities are the same in every call; `Enum` columns count as categorical.
+- `check_cpu_flag` no longer reports a flag as missing when one of the probes of py-cpuinfo has failed.
+- Importing `pyutilz.data.polarslib` keeps the allocator settings that the user has in `_RJEM_MALLOC_CONF`.
 - `write_config_file`, `serialize` and `save_tokens_to_file` leave the older file as it was when the write fails.
 - `read_config_file` accepts a space after the comma in `variables`, and a file with a byte order mark.
 - Writing a file that another program has open for a moment on Windows waits instead of failing.

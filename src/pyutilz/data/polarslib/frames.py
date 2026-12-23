@@ -14,7 +14,10 @@ from ._common import (
 
 
 def drop_constant_columns(df: pl.DataFrame, max_log_text_width: int = 300, verbose: bool = False) -> pl.DataFrame:
-    """Drop numeric columns whose min and max are equal (or missing/NaN), i.e. columns with no informative variation.
+    """Drop numeric columns that hold the same in every row: one number, or nothing at all (null, NaN).
+
+    A missing value counts as a value of its own, as in the pandas function: one observation among nulls is a rare event and stays. In a frame of zero or
+    one row nothing can vary, so it is returned as it is.
 
     Unlike ``pandaslib.frames.remove_constant_columns`` (the conceptually equivalent pandas
     function, which mutates its input DataFrame in place and returns None), polars frames are
@@ -39,6 +42,9 @@ def drop_constant_columns(df: pl.DataFrame, max_log_text_width: int = 300, verbo
     stats_expr = [
         all_num_cols.min().name.suffix("_min"),
         all_num_cols.max().name.suffix("_max"),
+        all_num_cols.len().name.suffix("_rows"),
+        all_num_cols.null_count().name.suffix("_nulls"),
+        cs.float().is_nan().sum().name.suffix("_nans"),
     ]
 
     stats_df = df.lazy().select(stats_expr).collect()
@@ -55,11 +61,11 @@ def drop_constant_columns(df: pl.DataFrame, max_log_text_width: int = 300, verbo
 
     dead_columns = []
     for col in cs.expand_selector(df.head(), all_num_cols):
-        min_val, max_val = stats.get(f"{col}_min"), stats.get(f"{col}_max")
+        rows, missing = stats[f"{col}_rows"], stats[f"{col}_nulls"] + (stats.get(f"{col}_nans") or 0)
         # Exact equality, NOT np.allclose: allclose is a RELATIVE test (rtol=1e-5), so it declared
         # "constant" any column whose spread is under 1e-5 of its own magnitude -- large monotone
         # ids, epoch-microsecond timestamps and prices around 1e9 were silently dropped.
-        if (min_val is None or max_val is None) or min_val == max_val:
+        if rows > 1 and (missing == rows or (missing == 0 and stats[f"{col}_min"] == stats[f"{col}_max"])):
             dead_columns.append(col)
     if dead_columns:
         if verbose:

@@ -8,8 +8,9 @@ from pyutilz.core.pythonlib import hardware
 
 
 @pytest.fixture(autouse=True)
-def fresh_cpu_probe():
-    """Forget the CPU flags read so far, and afterwards whatever a mocked probe has left."""
+def fresh_cpu_probe(monkeypatch):
+    """Forget the CPU flags read so far, and afterwards whatever a mocked probe has left. numpy knows no flag, so that py-cpuinfo is asked."""
+    monkeypatch.setattr(hardware, "_numpy_cpu_flags", frozenset, raising=False)
     hardware._cpu_flags.cache_clear()
     yield
     hardware._cpu_flags.cache_clear()

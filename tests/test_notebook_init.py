@@ -62,10 +62,17 @@ class TestPolarsConfig:
         nb.setup_polars_config()
         assert "will NOT apply to this session" in capsys.readouterr().out
 
-    def test_the_jemalloc_decay_setting_is_applied(self, clean_env):
+    def test_the_allocator_setting_is_the_one_of_polarslib(self, clean_env):
+        """The two set different values, and the one that came later won."""
         clean_env.setattr(nb.psutil, "cpu_count", lambda logical=True: 2)
         nb.setup_polars_config()
-        assert nb.os.environ["_RJEM_MALLOC_CONF"] == "muzzy_decay_ms:500"
+        assert nb.os.environ["_RJEM_MALLOC_CONF"] == "muzzy_decay_ms:0"
+
+    def test_an_allocator_setting_of_the_user_is_kept(self, clean_env):
+        clean_env.setattr(nb.psutil, "cpu_count", lambda logical=True: 2)
+        clean_env.setenv("_RJEM_MALLOC_CONF", "background_thread:true")
+        nb.setup_polars_config()
+        assert nb.os.environ["_RJEM_MALLOC_CONF"] == "background_thread:true"
 
 
 class TestRunMagic:

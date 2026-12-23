@@ -55,11 +55,13 @@ def _group_freqs(bins: pl.DataFrame, cols, drop_nulls: bool = False) -> Any:
     emits null as its own group, so missingness contributes real probability mass to the entropy.
     Pass ``drop_nulls=True`` to restrict the estimate to fully-observed rows instead.
     """
+    # Under names of our own: the column with the counts must not meet one of the caller's with the same name.
+    bins = bins.select(pl.col(col).alias(f"key{i}") for i, col in enumerate([cols] if isinstance(cols, str) else cols))
     if drop_nulls:
-        bins = bins.drop_nulls(subset=cols)
+        bins = bins.drop_nulls()
     if len(bins) == 0:
         return np.empty(0, dtype=np.float64)
-    return bins.group_by(cols).agg(pl.len())["len"].to_numpy() / len(bins)
+    return bins.group_by(bins.columns).agg(rows=pl.len())["rows"].to_numpy() / len(bins)
 
 
 def _shannon_entropy(freqs: Any) -> float:
@@ -117,7 +119,7 @@ def _decimal_columns(df: pl.DataFrame) -> set:
     """Names of ``df``'s Decimal columns (empty where the installed polars has no Decimal dtype)."""
     if _DECIMAL_DTYPE is None:
         return set()
-    return {name for name, dtype in df.head().schema.items() if dtype == _DECIMAL_DTYPE}
+    return {name for name, dtype in df.collect_schema().items() if dtype == _DECIMAL_DTYPE}
 
 
 def _float_binning_inputs(col_expr: pl.Expr, min_val: Any, max_val: Any, is_decimal: bool) -> Tuple[pl.Expr, Any, Any]:

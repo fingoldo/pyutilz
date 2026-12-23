@@ -4,7 +4,9 @@ named fields from every group, and a default is used only for a None value. Fram
 
 from __future__ import annotations
 
+import platform
 import sys
+import types
 from datetime import datetime, timedelta
 
 import polars as pl
@@ -85,19 +87,20 @@ class TestApplyExclusions:
 
 
 class TestEngineChecks:
-    def test_polars_ds_is_imported_when_the_cpu_has_avx2(self, monkeypatch):
-        seen = []
+    def test_polars_ds_is_loaded_when_the_cpu_has_avx2(self, monkeypatch):
+        seen, package = [], types.ModuleType("polars_ds")
+        monkeypatch.setattr(platform, "machine", lambda: "AMD64")
         monkeypatch.setattr(aggregations._facade, "check_cpu_flag", lambda flag: seen.append(flag) or True)
-        monkeypatch.setitem(sys.modules, "polars_ds", None)
-        with pytest.raises(ImportError):
-            aggregations._import_polars_ds_for_avx2()
+        monkeypatch.setitem(sys.modules, "polars_ds", package)
+        assert aggregations._load_polars_ds() is package
         assert seen == ["avx2"]
 
-    def test_polars_ds_is_not_imported_without_avx2(self, monkeypatch):
+    def test_polars_ds_is_not_loaded_without_avx2(self, monkeypatch):
         seen = []
+        monkeypatch.setattr(platform, "machine", lambda: "AMD64")
         monkeypatch.setattr(aggregations._facade, "check_cpu_flag", lambda flag: seen.append(flag) or False)
-        monkeypatch.setitem(sys.modules, "polars_ds", None)
-        aggregations._import_polars_ds_for_avx2()
+        monkeypatch.setitem(sys.modules, "polars_ds", None)  # loading it would raise
+        assert aggregations._load_polars_ds() is None
         assert seen == ["avx2"]
 
     def test_a_gpu_engine_without_cuda_warns(self, monkeypatch, caplog):
@@ -159,7 +162,8 @@ class TestWeightedMean:
 
 @pytest.fixture()
 def no_simd(monkeypatch):
-    """Leave out the polars-ds features, so that the test does not need that optional package."""
+    """An x86 processor without AVX2: the polars-ds features are left out, so that the test does not need that optional package."""
+    monkeypatch.setattr(platform, "machine", lambda: "x86_64")
     monkeypatch.setattr(aggregations._facade, "check_cpu_flag", lambda flag="avx2": False)
 
 
@@ -212,12 +216,13 @@ class TestUndefinedStatistics:
 
     def test_every_listed_feature_is_a_column_of_the_result(self):
         pytest.importorskip("polars_ds")
+        if aggregations._load_polars_ds() is None:
+            pytest.skip("polars_ds needs AVX2, which this processor does not have")
         fragile = []
         df = self.CONSTANT.with_columns(flag=pl.Series([True, False] * 3), y=pl.col("price_skew") * 2)
         out = _aggregate(
             df, numerical_fields=["x"], numaggs=["skew"], corr_fields={"x": "y"}, corr_methods=["pearson"], linreg_timestamp_field="ts", fragile_features=fragile
         )
         assert set(fragile) <= set(out.columns)
-        if aggregations._facade.check_cpu_flag("avx2"):
-            expected = {"flag_lziv", "x_peak_max_lziv", "x_skew", "x_cid_ce", "x_c3_stats-1", "corr_x-y-pearson", "x_linreg_k", "x_linregby_ts_b"}
-            assert expected <= set(fragile)
+        expected = {"flag_lziv", "x_peak_max_lziv", "x_skew", "x_cid_ce", "x_c3_stats-1", "corr_x-y-pearson", "x_linreg_k", "x_linregby_ts_b"}
+        assert expected <= set(fragile)

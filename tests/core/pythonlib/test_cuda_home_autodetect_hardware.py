@@ -84,6 +84,7 @@ def test_check_cpu_flag_returns_false_and_logs_on_missing_flags_key(monkeypatch,
 
     from pyutilz.core.pythonlib.hardware import _cpu_flags
 
+    monkeypatch.setattr("pyutilz.core.pythonlib.hardware._numpy_cpu_flags", frozenset, raising=False)  # so that py-cpuinfo is asked
     monkeypatch.setattr(cpuinfo, "get_cpu_info", lambda: {"brand_raw": "fake cpu"})
     _cpu_flags.cache_clear()
     try:

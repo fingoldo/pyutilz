@@ -89,12 +89,19 @@ def clean_numeric(expr: pl.Expr, nans_filler: float = 0.0, fill_nulls: bool = Fa
     then recover. Pass ``fill_nulls=True`` to opt into the old behavior of filling them too.
     """
     filler = pl.lit(float(nans_filler))
+    finite = expr.cast(pl.Float64).is_finite()  # a Decimal, which is always finite, has no is_finite of its own
     if fill_nulls:
-        return pl.when(expr.is_finite()).then(expr).otherwise(filler)
-    return pl.when(expr.is_null()).then(expr).when(expr.is_finite()).then(expr).otherwise(filler)
+        return pl.when(finite).then(expr).otherwise(filler)
+    return pl.when(expr.is_null()).then(expr).when(finite).then(expr).otherwise(filler)
 
 
 _PlFrameT = TypeVar("_PlFrameT", pl.DataFrame, pl.LazyFrame)
+
+
+def _as_float(field: str) -> pl.Expr:
+    """The column as Float64, for sums and products. In the type of the column itself those of integers wrap around without a word, and those of decimals are
+    rounded to the scale of the column."""
+    return pl.col(field).cast(pl.Float64)
 
 
 def polars_castable_int_dtypes() -> list:
@@ -119,6 +126,8 @@ def cast_f64_to_f32(df: _PlFrameT, exclude: Iterable[str] = ()) -> _PlFrameT:
     (pandaslib/dtypes.py), which does the same int->float32 cast for LightGBM compatibility.
     If you need integers preserved exactly, downcast to a smaller *integer* dtype instead.
 
+    A Float64 value beyond the range of Float32 (about 3.4e38) becomes infinite. For a DataFrame both losses are logged with the names of the columns.
+
     The columns named in ``exclude`` (keys to join on, an index) keep their type and values.
     """
     skipped = list(exclude)
@@ -133,7 +142,13 @@ def cast_f64_to_f32(df: _PlFrameT, exclude: Iterable[str] = ()) -> _PlFrameT:
             lossy = [c for c, is_lossy in zip(int_cols, overflow) if is_lossy]
             if lossy:
                 logger.warning("cast_f64_to_f32: integer column(s) %s have values beyond 2**24 -- Float32 cast will lose exact-integer precision.", lossy)
-    return df.with_columns((cs.by_dtype(*int_types, pl.Float64) - cs.by_name(skipped)).cast(pl.Float32))
+    narrowed = df.with_columns((cs.by_dtype(*int_types, pl.Float64) - cs.by_name(skipped)).cast(pl.Float32))
+    if isinstance(df, pl.DataFrame):
+        infinite = [col for col, dtype in df.schema.items() if dtype == pl.Float64 and col not in skipped and narrowed[col].is_infinite().any()]
+        too_large = [col for col in infinite if (df[col].is_finite() & narrowed[col].is_infinite()).any()]
+        if too_large:
+            logger.warning("cast_f64_to_f32: column(s) %s have values beyond the range of Float32, which have become infinite.", too_large)
+    return narrowed
 
 
 def apply_agg_func_safe(expr: pl.Expr, func_name: str, nans_filler: float = 0.0) -> pl.Expr:

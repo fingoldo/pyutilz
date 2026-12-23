@@ -17,9 +17,10 @@ logger = logging.getLogger("pyutilz.data.polarslib")
 # ----------------------------------------------------------------------------------------------------------------------------
 
 # Set jemalloc config early
-import os
+import os  # noqa: F401
+from pyutilz.data._polars_env import set_allocator_defaults
 
-os.environ["_RJEM_MALLOC_CONF"] = "muzzy_decay_ms:0"  # prevents memory leak in polars
+set_allocator_defaults()  # prevents memory leak in polars
 from typing import Any, Dict, Iterable, Literal, Optional, Tuple, TypeVar  # noqa: F401
 
 pl: Any
@@ -53,7 +54,7 @@ POLARS_DEFAULT_QUANTILES: list = [0.1, 0.25, 0.5, 0.75, 0.9]
 # ----------------------------------------------------------------------------------------------------------------------------
 
 # Polars is heading for two behaviour flips in 2.0, and warns on the way there. The declared floor
-# is polars>=0.19, so neither the keyword nor the new `how=` value can be passed unconditionally --
+# is polars>=1.0, so neither the keyword nor the new `how=` value can be passed unconditionally --
 # these probe once at import and keep TODAY's semantics on every supported version.
 
 import inspect as _inspect
@@ -70,6 +71,15 @@ def explode_keeping_empty_as_null(frame: Any, *columns: Any) -> Any:
     if _EXPLODE_TAKES_EMPTY_AS_NULL:
         return frame.explode(*columns, empty_as_null=True)
     return frame.explode(*columns)
+
+
+def list_as_struct(name: str, fields: Iterable[str]) -> Any:
+    """The column ``name``, which holds lists, as a struct with these ``fields``, for ``unnest``. Where a list is shorter, the last fields are null.
+
+    Not ``list.to_struct``: older releases take the number of fields from the first list they meet, and the plan of a lazy frame does not know them, so
+    columns got lost or could not be used in a later step.
+    """
+    return pl.struct([pl.col(name).list.get(i, null_on_oob=True).alias(field) for i, field in enumerate(fields)]).alias(name)
 
 
 def concat_horizontal_ragged(frames: Any, **kwargs: Any) -> Any:
