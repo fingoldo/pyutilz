@@ -70,38 +70,10 @@ class TestPerLoopResources:
         assert asyncio.run(grab()) is sem
         assert asyncio.run(grab()) is sem
 
-    def test_httpx_client_is_cloned_for_a_second_loop(self):
+    def test_each_loop_gets_a_client_with_the_same_settings(self):
+        """The one of the first loop is no use on the second: its connections belong to a loop that is gone."""
         httpx = pytest.importorskip("httpx")
-        seen: list[str] = []
-
-        def handler(request: Any) -> Any:
-            seen.append(request.headers["Authorization"])
-            return httpx.Response(200, json={"ok": True})
-
-        transport = httpx.MockTransport(handler)
-        provider = _Provider()
-        provider._client = httpx.AsyncClient(base_url="https://example.test/v1", headers={"Authorization": "Bearer k"}, transport=transport)
-        original = provider.__dict__["_client"]
-
-        async def call() -> Any:
-            client = provider._client
-            resp = await client.get("/ping")
-            assert resp.json() == {"ok": True}
-            return client
-
-        first = asyncio.run(call())
-        second = asyncio.run(call())
-        assert first is original
-        assert second is not original
-        assert str(second.base_url) == str(original.base_url)
-        assert second._transport is transport  # a socket-free transport is shared, not rebuilt
-        assert seen == ["Bearer k", "Bearer k"]
-        assert base_mod.LLMProvider.__dict__["_client"].all_clients(provider)[0] is original
-
-    def test_network_transport_is_rebuilt_not_shared(self):
-        httpx = pytest.importorskip("httpx")
-        provider = _Provider()
-        provider._client = httpx.AsyncClient(base_url="https://example.test", timeout=httpx.Timeout(12.0, connect=3.0))
+        provider = _compat_provider()
 
         async def grab() -> Any:
             return provider._client
@@ -111,10 +83,10 @@ class TestPerLoopResources:
         assert second is not first
         assert isinstance(second._transport, httpx.AsyncHTTPTransport)
         assert second._transport is not first._transport
-        assert second.timeout == first.timeout
+        assert (second.base_url, second.headers, second.timeout) == (first.base_url, first.headers, first.timeout)
 
-    def test_client_outside_a_loop_and_non_httpx_values_are_untouched(self):
-        provider = _Provider()
+    def test_an_assigned_client_is_used_as_it_is_in_a_loop_and_outside_one(self):
+        provider = _compat_provider()
         sentinel = object()
         provider._client = sentinel
         assert provider._client is sentinel
@@ -202,7 +174,7 @@ class TestBaseSplitKeepsImportPaths:
     def test_descriptors_reexported_from_base(self):
         from pyutilz.llm import _descriptors, base
 
-        for name in ("PerCallAttr", "LazySemaphore", "PerLoopHTTPClient", "_NO_REBIND"):
+        for name in ("PerCallAttr", "LazySemaphore", "PerLoopHTTPClient", "close_clients"):
             assert getattr(base, name) is getattr(_descriptors, name)
 
     def test_base_is_under_the_size_limit(self):
@@ -236,23 +208,23 @@ class TestPerCallAttrPrunes:
 
 
 class TestCompatCloseClosesEveryLoopClient:
-    def test_close_reaches_per_loop_clones(self):
-        httpx = pytest.importorskip("httpx")
+    def test_close_reaches_the_client_of_every_loop(self):
+        pytest.importorskip("httpx")
         p = _compat_provider()
-        p._client = httpx.AsyncClient(base_url="https://example.test", transport=httpx.MockTransport(lambda r: httpx.Response(200)))
 
         async def grab() -> Any:
             return p._client
 
-        original = asyncio.run(grab())
-        loop = asyncio.new_event_loop()
+        idle, closing = asyncio.new_event_loop(), asyncio.new_event_loop()
         try:
-            clone = loop.run_until_complete(grab())
-            assert clone is not original
-            loop.run_until_complete(p._close())
+            other = idle.run_until_complete(grab())
+            own = closing.run_until_complete(grab())
+            assert other is not own
+            closing.run_until_complete(p._close())
         finally:
-            loop.close()
-        assert clone.is_closed and original.is_closed
+            idle.close()
+            closing.close()
+        assert other.is_closed and own.is_closed
 
 
 class TestBaseGenerateJsonSchema:

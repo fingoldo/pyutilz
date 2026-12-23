@@ -312,9 +312,13 @@ class TestUnsupportedEndpoints:
             await p.check_account_limits()
 
     @pytest.mark.asyncio
-    async def test_close_is_a_noop(self):
+    async def test_close_closes_both_halves_of_the_sdk_client(self):
         p = _make_provider()
+        sdk_client = p.client
+        sdk_client.aio.aclose = AsyncMock()
         assert await p._close() is None
+        sdk_client.close.assert_called_once_with()
+        sdk_client.aio.aclose.assert_awaited_once_with()
 
 
 def test_missing_api_key_error_names_pass_api_key_fallback():

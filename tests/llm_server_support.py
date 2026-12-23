@@ -1,9 +1,15 @@
-"""A scripted HTTP server for the LLM providers: the real httpx client and the real retry policy, without a network and without waiting."""
+"""Servers for the tests of the LLM providers. No test that uses them needs a network.
+
+:class:`Server` answers inside the process, below the real httpx client and the real retry policy. :class:`LoopbackServer` is a real one on the loopback
+address, for what depends on connections: who keeps them, who closes them, and which proxy they go through.
+"""
 
 from __future__ import annotations
 
 import asyncio
+import http.server
 import math
+import threading
 from typing import Any, Callable
 
 import pytest
@@ -117,6 +123,86 @@ async def ask(provider: Any, stream: bool, prompt: str = "q", **kwargs: Any) -> 
     if not stream:
         return str(await provider.generate(prompt, **kwargs))
     return "".join([piece async for piece in provider.generate_stream(prompt, **kwargs)])
+
+
+#: What :class:`LoopbackServer` answers, by a part of the address.
+_LOOPBACK_ANSWERS: dict[str, dict[str, Any]] = {
+    "/chat/completions": {"id": "gen-1", "choices": [{"index": 0, "message": {"content": "ok"}, "finish_reason": "stop"}], "usage": USAGE},
+    "/messages": {
+        "id": "msg_1", "type": "message", "role": "assistant", "model": "claude-sonnet-5", "content": [{"type": "text", "text": "ok"}],
+        "stop_reason": "end_turn", "stop_sequence": None, "usage": {"input_tokens": 10, "output_tokens": 5},
+    },
+    ":generateContent": {
+        "candidates": [{"index": 0, "content": {"role": "model", "parts": [{"text": "ok"}]}, "finishReason": "STOP"}],
+        "usageMetadata": {"promptTokenCount": 10, "candidatesTokenCount": 5, "totalTokenCount": 15},
+    },
+    "/decisions": {"id": "gen-1", "answers": {"q": {"type": "noul", "noul": 0.5}}, "usage": {"input_tokens": 1, "output_tokens": 1, "cost": 0.0}},
+}
+
+
+class _KeepsConnections(http.server.BaseHTTPRequestHandler):
+    """Answers every POST on a connection until the client closes it."""
+
+    protocol_version = "HTTP/1.1"
+    server: LoopbackServer
+
+    def setup(self) -> None:
+        super().setup()
+        self.server.count_connection(1)
+
+    def finish(self) -> None:
+        try:
+            super().finish()
+        finally:
+            self.server.count_connection(-1)
+
+    def do_POST(self) -> None:
+        self.rfile.read(int(self.headers["content-length"]))
+        self.server.targets.append(self.path)
+        body = jsonlib.dumps_bytes(next(found for part, found in _LOOPBACK_ANSWERS.items() if part in self.path))
+        self.send_response(200)
+        self.send_header("content-type", "application/json")
+        self.send_header("content-length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *_args: Any) -> None:
+        """Nothing: the output of a test is no access log."""
+
+
+class LoopbackServer(http.server.ThreadingHTTPServer):
+    """A server that keeps connections alive and knows how many are open. ``targets`` holds what was asked for, a whole address from a client that takes it for a proxy."""
+
+    daemon_threads = True
+
+    def __init__(self) -> None:
+        super().__init__(("127.0.0.1", 0), _KeepsConnections)
+        self.url = f"http://127.0.0.1:{self.server_address[1]}"
+        self.targets: list[str] = []
+        self._open = 0
+        self._changed = threading.Condition()
+
+    def __enter__(self) -> LoopbackServer:
+        threading.Thread(target=self.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.shutdown()
+        self.server_close()
+
+    def count_connection(self, change: int) -> None:
+        """One connection more, or one less."""
+        with self._changed:
+            self._open += change
+            self._changed.notify_all()
+
+    def all_closed(self, seconds: float = 10.0) -> bool:
+        """Whether the clients close all their connections within ``seconds``."""
+        with self._changed:
+            return self._changed.wait_for(lambda: self._open == 0, seconds)
+
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        """Nothing: a client that breaks its connection off is no news."""
 
 
 class VirtualTime:

@@ -11,7 +11,8 @@ from pyutilz.llm.config import get_llm_settings, resolve_api_key
 from pyutilz.llm._messages import build_anthropic_content
 from pyutilz.llm._retry import infinite_retry_kwargs, lazy_retry
 from pyutilz.llm._pricing import CACHE_WRITE_1H_MULT, CACHE_WRITE_5M_MULT, Pricing, price_call
-from pyutilz.llm.base import LLMProvider, PerCallAttr, normalize_thinking
+from pyutilz.llm._tls import tls_context
+from pyutilz.llm.base import LLMProvider, PerCallAttr, PerLoopHTTPClient, normalize_thinking
 from pyutilz.llm._thinking import MIN_THINKING_BUDGET, THINKING_BUDGETS  # re-exported: callers import them from here
 from pyutilz.llm._thinking import CLAUDE_EFFORTS, claude_effort
 from pyutilz.llm._claude_models import CLAUDE_MODELS, UNKNOWN_CLAUDE_MODEL, ClaudeModelSpec, claude_model_spec
@@ -192,6 +193,11 @@ def _generate_retry_policy() -> dict[str, Any]:
     }
 
 
+async def _close_sdk_client(client: Any) -> None:
+    """Close an ``anthropic.AsyncAnthropic``."""
+    await client.close()
+
+
 class AnthropicProvider(LLMProvider):
     """Anthropic Claude provider with async support and retry logic.
 
@@ -206,6 +212,7 @@ class AnthropicProvider(LLMProvider):
     """
 
     _provider_name = "Anthropic"
+    client = PerLoopHTTPClient(close=_close_sdk_client)
 
     # Explicit per-request timeout, mirroring OpenAICompatibleProvider._get_timeout's default, so
     # the effective ceiling is one this package controls rather than the SDK's own default. With a
@@ -259,13 +266,7 @@ class AnthropicProvider(LLMProvider):
 
         self.model = model
         self.cache_ttl = cache_ttl
-        # max_retries=0: _retry.py's tenacity policy is the single retry authority here. The SDK
-        # default (2 internal retries) multiplied every tenacity attempt, so a sustained 529
-        # produced several times the upstream calls PYUTILZ_LLM_MAX_RETRIES documents. An explicit
-        # timeout replaces the SDK default, matching every other provider's pinned timeout.
-        import anthropic
-
-        self.client = anthropic.AsyncAnthropic(api_key=self.api_key, max_retries=0, timeout=self._request_timeout_seconds)
+        _ = self.client  # makes the first one, so that a missing package is reported here
         self._max_concurrent = max_concurrent
         # Cumulative session accounting (mirrors OpenAICompatibleProvider).
         # ``get_session_cost`` reports these across ALL calls in the session;
@@ -286,6 +287,17 @@ class AnthropicProvider(LLMProvider):
         # (declared above __init__) provide the defaults; nothing to initialize here.
         # ``last_rate_limits`` / ``last_organization_id`` are PerCallAttr descriptors declared
         # above, captured from each response's headers; nothing to initialize here.
+
+    def _new_client(self) -> Any:
+        """An SDK client for this provider; each event loop gets one (see ``PerLoopHTTPClient``)."""
+        import anthropic
+
+        # max_retries=0: _retry.py's tenacity policy is the single retry authority here. The SDK
+        # default (2 internal retries) multiplied every tenacity attempt, so a sustained 529
+        # produced several times the upstream calls PYUTILZ_LLM_MAX_RETRIES documents. An explicit
+        # timeout replaces the SDK default, matching every other provider's pinned timeout.
+        http_client = anthropic.DefaultAsyncHttpxClient(verify=tls_context())
+        return anthropic.AsyncAnthropic(api_key=self.api_key, max_retries=0, timeout=self._request_timeout_seconds, http_client=http_client)
 
     # Kept as class attributes for subclasses and tests that read them; the table itself lives at module level
     # beside anthropic_thinking_field, which is where the rule is implemented.

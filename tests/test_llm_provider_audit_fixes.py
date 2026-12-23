@@ -269,12 +269,11 @@ class TestGeminiBatchIsolation:
 
 class TestGeminiClose:
     @pytest.mark.asyncio
-    async def test_close_is_a_noop(self):
+    async def test_close_without_a_client_does_nothing(self):
         # Regression test (2026-07-21 audit): generate()/count_tokens() now use google-genai's
         # native async client (self.client.aio) instead of a dedicated ThreadPoolExecutor, so
-        # GeminiProvider no longer has per-provider worker threads to release. _close() is kept
-        # as a no-op hook only so factory.py's atexit handler (which awaits _close() on every
-        # cached provider that exposes it) still has something to call.
+        # GeminiProvider no longer has per-provider worker threads to release. _close() closes the
+        # SDK's clients; factory.py's atexit handler awaits it on every cached provider.
         p = _make_gemini()
         assert not hasattr(p, "_executor")
         assert hasattr(p, "_close")

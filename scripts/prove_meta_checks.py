@@ -340,6 +340,20 @@ def prove_prose_checks(root: Path, tmp: Path) -> None:
     record("MT-6 rule (b, warn)", "05/F16 a shipped subpackage appears in no documentation", "pyutilz.brandnew" in undocumented, str(undocumented))
 
 
+def prove_source_checks(root: Path) -> None:
+    """The checks of the package's own code that have the defect of an earlier state as their reason."""
+    import test_per_loop_clients as per_loop
+
+    llm = root / "src" / "pyutilz" / "llm"
+    for finding, name, made, kept in (
+        ("LLMA-24 one Anthropic client for all event loops", "anthropic_provider.py", "return anthropic.AsyncAnthropic(", "self.client = anthropic.AsyncAnthropic("),
+        ("OLDB-7 one Gemini client for all event loops", "gemini_provider.py", "return genai.Client(", "self.client = genai.Client("),
+        ("LLMC-22 one decisions client for all event loops", "openrouter_decisions.py", "return httpx.AsyncClient(", "self._aclient = httpx.AsyncClient("),
+    ):
+        path = llm / name
+        prove("clients per loop", finding, [path], re.escape(made), kept, lambda path=path: per_loop.find_kept_async_clients(path.read_text(encoding="utf-8")))
+
+
 def main() -> int:
     """Run every case on a copy of the repository and print the outcomes; the exit code is 1 when a defect was missed or could not be planted."""
     sys.path.insert(0, str(REPO / "tests" / "test_meta"))
@@ -349,6 +363,7 @@ def main() -> int:
         root = copy_repo_shell(tmp)
         prove_workflow_checks(root)
         prove_prose_checks(root, tmp)
+        prove_source_checks(root)
 
     width = max(len(check) for check, _, _, _ in results)
     for check, finding, status, detail in results:

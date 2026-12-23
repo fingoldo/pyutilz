@@ -144,6 +144,10 @@ print(p.last_call_summary())
 #  'native_finish_reason': 'end_turn', 'is_byok': False, ...}
 ```
 
+The summary and the `last_*` attributes belong to the task that awaited the call,
+so read them in the same coroutine. After `asyncio.run(p.generate(...))` or
+`gather` the values of the summary are `None`, and a warning says why.
+
 Streaming preserves token-usage tracking. `get_account_credits()` works
 natively for OpenRouter and DeepSeek only; other providers raise
 `NotImplementedError`. `check_account_limits()` asks an endpoint of
@@ -234,8 +238,8 @@ the call at once, with the reason that the server gave. `generate_json(..., json
 the provider supports it, and `generate_batch` forwards each request's `images`, `thinking`, `json_mode` and
 `json_schema`. `provider.route_fingerprint()` is a SHA-256 over the provider, model and (on OpenRouter) every routing
 and request-shaping option, for keying response caches and benchmark results: equal configurations give equal keys,
-and credentials never enter it. A factory-cached provider can be used from successive `asyncio.run` calls; its
-semaphore and HTTP client are per event loop.
+and credentials never enter it. A provider can be used from successive `asyncio.run` calls: each event loop gets a
+semaphore and an HTTP client of its own, with the same proxy, certificates and headers, and its end closes the client.
 
 **Statistical proxy health tracking** — bans a port only when its
 error rate is `ban_rate_multiplier` × the cohort average (computed
@@ -381,6 +385,7 @@ All of them are optional. Set them before Python starts: some are read only once
 | `PYUTILZ_LLM_MAX_CONSECUTIVE_TIMEOUTS` | 3 | A call gives up after this many read timeouts in a row; 0 sets no limit. |
 | `PYUTILZ_LLM_BILLING_GRACE_SECONDS` | 300 | How long a call is repeated while the account has no credit (HTTP 402). |
 | `PYUTILZ_LLM_PROVIDER_CACHE_MAX_SIZE` | 128 | How many providers `get_llm_provider` keeps for reuse. |
+| `SSL_CERT_FILE`, `SSL_CERT_DIR` | | Certificates that the HTTP clients of the LLM providers trust instead of those of certifi. |
 | `PYUTILZ_OR_CATALOGUE_TTL_SECONDS` | 300 | How long the model catalogue of OpenRouter is used before it is fetched again. |
 | `PYUTILZ_TOKEN_ENCODING_CACHE_MAX_SIZE` | 256 | How many models the token counter remembers the encoding of. |
 | `PYUTILZ_ALLOW_UNVERIFIED_PICKLE` | off | Loads a pickle that has no `.sha256` file beside it; read on each load. See the [safe pickle guide](docs/guides/safe_pickle.md). |

@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Behaviour change
 
+- `OpenRouterProvider.last_call_summary()` read outside the task that awaited the call returns None values and warns; it returned zeros, as if the call were free.
 - An LLM call that fails for good raises an `LLMProviderError` that is also the `httpx` or SDK error, so `except` for either class catches it.
 - OpenAI-compatible LLM providers raise for an answer that broke off, was filtered or refused, instead of returning the fragment or an empty text.
 - OpenAI-compatible LLM providers repeat only HTTP 402, 408, 409, 425, 429 and 5xx; a 413, a redirect and the like now fail at once.
@@ -133,6 +134,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- LLM requests after the first `asyncio.run` go through the proxy from `HTTP_PROXY`/`HTTPS_PROXY`; they went out directly.
+- `GeminiProvider`, `AnthropicProvider` and `OpenRouterDecisionsClient` work in every further `asyncio.run`; requests failed with "Event loop is closed".
+- LLM providers close their connections when an event loop ends; every `asyncio.run` used to leave one open until the program ended.
 - `generate_stream` no longer loses the text of a chunk that contains U+2028, U+2029 or U+0085.
 - A stream chunk that cannot be read ends `generate_stream` with an error; its text was missing from the answer without a word.
 - A reply cut at `max_tokens` inside a tool call raises `LLMTruncationError`; it returned an empty text and the broken call.
@@ -228,7 +232,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `KernelTuningCache`: when a tuning file cannot be written (the rename fails three times), the warning now names the path and the `OSError`. Before, this was logged at debug level, so an offline `ensure` run reported a sweep that "persisted 0 regions" with no cause shown.
 - `kernel_tuning`: offline tuning (`tune_spec` / `retune_all` / the `refresh` CLIs) no longer dies with `TypeError: fallback() missing ... 'n_samples'` when a sweep persists nothing. `_run_spec_tuning` handed the spec's fallback - a callable OF the dims - to `get_or_tune` with `dims={}` and ignored its value, so any empty sweep called it bare. It now passes no fallback. And a sweep that RAISES is reported at WARNING (`the sweep for <kernel> raised <Type>: <msg>`): it was swallowed at DEBUG, which made it indistinguishable from a sweep that found nothing - both persisted zero regions with no explanation. The old tests used a dict fallback and so never exercised the callable one.
 - `kernel_tuning.registry._group_gpus_by_model` (and so `retune_all` / `mlframe-tune-kernels refresh-all`) read `GPUtil.GPU.compute_capability`, an attribute GPUtil never had, so the call raised `AttributeError` on any real host; the old test hid it by giving its fake GPU objects that attribute. The capability now comes from CUDA (`_gpu_compute_capability`: cupy, then numba), and the tests use fakes with only the attributes `GPUtil.GPU` really has.
-- `[llm]` requires `google-genai>=1.51` (Python 3.10+): the Gemini provider sends `ThinkingConfig.thinking_level`, which
+- `[llm]` requires `google-genai>=1.52` (Python 3.10+): the Gemini provider sends `ThinkingConfig.thinking_level`, which
   older versions reject as an extra input, so the declared `>=1.0` floor installed a version that failed every Gemini 3 request.
 
 ## [1.1.0] - 2026-09-26

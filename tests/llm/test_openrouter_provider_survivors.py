@@ -521,7 +521,10 @@ def test_the_call_summary_reports_the_web_search_citations_under_their_key():
 
 
 def test_a_call_summary_with_no_usage_reports_zero_token_counts():
-    summary = OpenRouterProvider(api_key="k").last_call_summary()
+    p = OpenRouterProvider(api_key="k")
+    p._track_provider_specific_response({"id": "gen-1"})
+    summary = p.last_call_summary()
+    assert summary["generation_id"] == "gen-1"
     assert (summary["input_tokens"], summary["output_tokens"], summary["reasoning_tokens"], summary["audio_tokens"]) == (0, 0, 0, 0)
 
 

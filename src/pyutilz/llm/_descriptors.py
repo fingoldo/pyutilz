@@ -1,19 +1,20 @@
 """Descriptors that keep a shared, factory-cached provider safe across tasks, threads and event loops.
 
 ``PerCallAttr`` (per-call state isolated per asyncio Task), ``LazySemaphore`` (one concurrency semaphore per
-event loop) and ``PerLoopHTTPClient`` (one ``httpx.AsyncClient`` per event loop). Split out of ``base.py`` for
-the 1,000-line module limit, moved verbatim (``pyutilz.dev.freevar_analysis.split_out_module``); ``base``
-re-exports every name, so ``from pyutilz.llm.base import PerCallAttr`` keeps working.
+event loop) and ``PerLoopHTTPClient`` (one HTTP or SDK client per event loop). Split out of ``base.py`` for
+the 1,000-line module limit; ``base`` re-exports the names, so ``from pyutilz.llm.base import PerCallAttr``
+keeps working.
 """
 
 from __future__ import annotations
-import logging
 
 import asyncio
+import contextlib
 import contextvars
-import sys
+import logging
+import threading
 import weakref
-from typing import Any, Callable
+from typing import Any, AsyncGenerator, Callable, Coroutine
 
 logger = logging.getLogger(__name__)
 
@@ -75,14 +76,16 @@ class PerCallAttr:
         """Return a freshly built default value for this attribute (used by ``_reset_per_call_state``)."""
         return self._default_factory()
 
+    def is_set(self, instance: Any) -> bool:
+        """Whether a call of ``instance`` has written this attribute in the context of the reader; without one it reads as its default."""
+        entry = self._var.get({}).get(id(instance))
+        return entry is not None and entry[0]() is instance
+
     def __get__(self, instance: Any, owner: type | None = None) -> Any:
         if instance is None:
             return self
-        entry = self._var.get({}).get(id(instance))
-        if entry is not None:
-            ref, value = entry
-            if ref() is instance:
-                return value
+        if self.is_set(instance):
+            return self._var.get()[id(instance)][1]
         return self._default_factory()
 
     def __set__(self, instance: Any, value: Any) -> None:
@@ -116,9 +119,29 @@ class _NoLoop:
 
 _NO_LOOP = _NoLoop()
 
-#: Set while shutting providers down (``llm.factory``'s atexit handler). ``PerLoopHTTPClient`` then returns the
-#: client it already has instead of cloning one for the shutdown loop only to close the clone.
-_NO_REBIND: contextvars.ContextVar[bool] = contextvars.ContextVar("pyutilz_llm_no_client_rebind", default=False)
+
+def _loop_key() -> Any:
+    """The running event loop, or ``_NO_LOOP`` outside one."""
+    loop = _running_loop()
+    return _NO_LOOP if loop is None else loop
+
+
+#: Guards the maps from event loop to value below: threads that share a provider run a loop each. Reentrant, because dropping a value can run
+#: the finalizer of any other object in the same thread.
+_PER_LOOP_LOCK = threading.RLock()
+
+
+def _values_per_loop(instance: Any, key: str) -> weakref.WeakKeyDictionary[Any, Any]:
+    """What ``instance`` keeps under ``key`` for each event loop, without the loops that are closed. The caller holds the lock.
+
+    The weak keys alone do not let go of a finished loop: a value refers to its loop, a client as long as it has a connection, and a
+    semaphore once somebody had to wait for it.
+    """
+    values: weakref.WeakKeyDictionary[Any, Any] = instance.__dict__.setdefault(key, weakref.WeakKeyDictionary())
+    for loop in list(values):
+        if loop is not _NO_LOOP and loop.is_closed():
+            del values[loop]
+    return values
 
 
 class LazySemaphore:
@@ -130,8 +153,8 @@ class LazySemaphore:
 
     Per LOOP because the factory caches providers process-wide while a script, notebook or test suite may call
     ``asyncio.run`` many times. A single semaphore bound to the first loop raised ``RuntimeError: ... is bound to a
-    different event loop`` on the second one, and only under contention, so it looked flaky. The per-loop map is
-    weak, so a finished loop's semaphore goes with it.
+    different event loop`` on the second one, and only under contention, so it looked flaky. The semaphore of a closed
+    loop goes when the next loop asks for one.
 
     An explicitly assigned semaphore (``provider.semaphore = asyncio.Semaphore(1)``) is the caller's choice and is
     returned as-is on every loop.
@@ -147,140 +170,131 @@ class LazySemaphore:
         explicit = instance.__dict__.get(self._name)
         if explicit is not None:
             return explicit
-        per_loop: weakref.WeakKeyDictionary[Any, asyncio.Semaphore] | None = instance.__dict__.get(self._per_loop_key)
-        if per_loop is None:
-            per_loop = weakref.WeakKeyDictionary()
-            instance.__dict__[self._per_loop_key] = per_loop
-        loop = _running_loop()
-        key: Any = loop if loop is not None else _NO_LOOP
-        value = per_loop.get(key)
-        if value is None:
-            value = asyncio.Semaphore(instance._max_concurrent)
-            # Stored through the instance so every later __get__ on this loop returns this same object.
-            instance.__dict__[self._per_loop_key][key] = value
+        key = _loop_key()
+        with _PER_LOOP_LOCK:
+            per_loop = _values_per_loop(instance, self._per_loop_key)
+            value = per_loop.get(key)
+            if value is None:
+                # Stored, so every later __get__ on this loop returns this same object.
+                value = per_loop[key] = asyncio.Semaphore(instance._max_concurrent)
         return value
 
     def __set__(self, instance: Any, value: Any) -> None:
         instance.__dict__[self._name] = value
 
 
-def _is_async_httpx_client(value: Any) -> bool:
-    """True for an ``httpx.AsyncClient``, without importing httpx into a process that never did."""
-    httpx = sys.modules.get("httpx")
-    return httpx is not None and isinstance(value, httpx.AsyncClient)
+#: How long closing a client on the loop of another thread may take.
+_CLOSE_SECONDS = 10.0
 
 
-def _clone_async_client(client: Any) -> Any:
-    """A fresh ``httpx.AsyncClient`` configured like ``client``, whose connection pool no loop owns yet.
+async def _aclose(client: Any) -> None:
+    """Close an ``httpx.AsyncClient`` that is still open."""
+    if not getattr(client, "is_closed", False):
+        await client.aclose()
 
-    A non-network transport (a test's ``MockTransport``) holds no sockets and is shared. A network transport is
-    rebuilt from its pool settings, read with ``getattr`` defaults because they are httpcore internals.
+
+async def _open_until_the_loop_ends(client: Any, close: Callable[[Any], Coroutine[Any, Any, None]]) -> AsyncGenerator[None, None]:
+    """Closes ``client`` when the event loop on which it was started ends: ``asyncio.run`` lets a loop finish the generators that are still open.
+
+    It must not refer to the provider: when a provider goes away while the loop runs, so does this generator, and the loop then finishes it too.
     """
-    import httpx
-
-    transport = getattr(client, "_transport", None)
-    new_transport: Any
-    if transport is not None and not isinstance(transport, httpx.AsyncHTTPTransport):
-        new_transport = transport
-    else:
-        pool = getattr(transport, "_pool", None)
-        kwargs: dict[str, Any] = {}
-        ssl_context = getattr(pool, "_ssl_context", None)
-        if ssl_context is not None:
-            kwargs["verify"] = ssl_context
-        for attr, name in (("_http1", "http1"), ("_http2", "http2")):
-            flag = getattr(pool, attr, None)
-            if isinstance(flag, bool):
-                kwargs[name] = flag
-        if pool is not None and hasattr(pool, "_max_connections"):
-            kwargs["limits"] = httpx.Limits(
-                max_connections=getattr(pool, "_max_connections", None),
-                max_keepalive_connections=getattr(pool, "_max_keepalive_connections", None),
-                keepalive_expiry=getattr(pool, "_keepalive_expiry", 5.0),
-            )
-        retries = getattr(pool, "_retries", None)
-        if isinstance(retries, int):
-            kwargs["retries"] = retries
-        new_transport = httpx.AsyncHTTPTransport(**kwargs)
-    return httpx.AsyncClient(
-        base_url=client.base_url,
-        headers=client.headers,
-        params=client.params,
-        cookies=client.cookies,
-        auth=client.auth,
-        timeout=client.timeout,
-        follow_redirects=client.follow_redirects,
-        max_redirects=client.max_redirects,
-        event_hooks=client.event_hooks,
-        trust_env=client.trust_env,
-        transport=new_transport,
-    )
+    try:
+        yield
+    finally:
+        try:
+            await close(client)
+        except Exception as exc:
+            logger.debug("Closing a client at the end of its event loop failed: %s: %s", type(exc).__name__, exc)
 
 
 class PerLoopHTTPClient:
-    """Descriptor that gives each event loop its own copy of a provider's ``httpx.AsyncClient``.
+    """Descriptor for the HTTP or SDK client of a provider: each event loop gets one of its own, which is closed when the loop ends.
 
-    The factory caches providers process-wide, and an ``httpx.AsyncClient``'s pooled sockets belong to the loop
-    that opened them: after one ``asyncio.run`` returned, the next reused sockets of a closed loop. The client
-    assigned in ``__init__`` serves the first loop that uses it; every other loop gets a clone with the same
-    configuration (``_clone_async_client``), held weakly by loop. Anything that is not an ``httpx.AsyncClient``
-    (an SDK client, a test double) is returned unchanged, and so is any client outside a running loop.
+    The factory caches providers process-wide, and the connections in the pool of a client belong to the loop that opened them: after one
+    ``asyncio.run`` returned, the next reused connections of a closed loop. Every client comes from the method ``build`` of the instance,
+    so all of them have what its constructor and the environment say (headers, limits, proxies, certificates).
+
+    Outside a loop the attribute is a client that no loop has used yet, and the first loop that asks takes it over. A constructor reads the
+    attribute once, so that a setting that makes no client is reported there and not by the first request.
+
+    A client that somebody assigns is that caller's choice: every loop gets it as it is. ``None`` brings back the ones made here.
+
+    Args:
+        build: name of the method that makes a client.
+        close: closes one; the default does it for an ``httpx.AsyncClient``.
     """
+
+    def __init__(self, build: str = "_new_client", close: Callable[[Any], Coroutine[Any, Any, None]] = _aclose) -> None:
+        self._build = build
+        self._close = close
 
     def __set_name__(self, owner: type, name: str) -> None:
         self._name = name
         self._per_loop_key = f"_{name}_per_loop"
-        self._home_key = f"_{name}_home_loop"
 
     def __get__(self, instance: Any, owner: type | None = None) -> Any:
         if instance is None:
             return self
-        try:
-            original = instance.__dict__[self._name]
-        except KeyError:
-            raise AttributeError(self._name) from None
-        if not _is_async_httpx_client(original):
-            return original
-        loop = _running_loop()
-        if loop is None or _NO_REBIND.get():
-            return original
-        home = instance.__dict__.get(self._home_key)
-        if home is None:
-            instance.__dict__[self._home_key] = weakref.ref(loop)
-            return original
-        if home() is loop:
-            return original
-        per_loop: weakref.WeakKeyDictionary[Any, Any] = instance.__dict__.setdefault(self._per_loop_key, weakref.WeakKeyDictionary())
-        clone = per_loop.get(loop)
-        if clone is None:
-            clone = _clone_async_client(original)
-            per_loop[loop] = clone
-        return clone
+        assigned = instance.__dict__.get(self._name)
+        if assigned is not None:
+            return assigned
+        key = _loop_key()
+        with _PER_LOOP_LOCK:
+            clients = _values_per_loop(instance, self._per_loop_key)
+            held = clients.get(key)
+            unused = clients.pop(_NO_LOOP, None) if held is None else None
+        if held is not None:
+            return held[0]
+        # Not under the lock: another thread need not wait for the client of this one, and nobody else makes one for this loop.
+        client = getattr(instance, self._build)() if unused is None else unused[0]
+        guard = None
+        if key is not _NO_LOOP:
+            guard = _open_until_the_loop_ends(client, self._close)
+            with contextlib.suppress(StopIteration):
+                guard.__anext__().send(None)  # runs it up to its yield, which is how the loop gets to know it
+        with _PER_LOOP_LOCK:
+            _values_per_loop(instance, self._per_loop_key)[key] = (client, guard)
+        return client
 
     def __set__(self, instance: Any, value: Any) -> None:
         instance.__dict__[self._name] = value
-        instance.__dict__.pop(self._home_key, None)
         instance.__dict__.pop(self._per_loop_key, None)
 
-    def all_clients(self, instance: Any) -> list[Any]:
-        """Every client ``instance`` holds: the assigned one, then each live per-loop clone."""
-        out: list[Any] = []
-        if self._name in instance.__dict__:
-            out.append(instance.__dict__[self._name])
-        per_loop = instance.__dict__.get(self._per_loop_key)
-        if per_loop is not None:
-            out.extend(per_loop.values())
-        return out
+    def clients(self, instance: Any) -> dict[Any, Any]:
+        """Every client that ``instance`` holds now, by its event loop; one that was assigned, or that no loop has used, has another key."""
+        with _PER_LOOP_LOCK:
+            held = {loop: client for loop, (client, _guard) in _values_per_loop(instance, self._per_loop_key).items()}
+        assigned = instance.__dict__.get(self._name)
+        return held if assigned is None else {_NO_LOOP: assigned}
 
-    def home_loop(self, instance: Any) -> asyncio.AbstractEventLoop | None:
-        """The loop that first used the assigned client, while that loop object is alive."""
-        home = instance.__dict__.get(self._home_key)
-        return home() if home is not None else None
+    async def aclose(self, instance: Any) -> None:
+        """Close every client that ``instance`` holds, each on its own loop while that one runs.
 
-    def home_loop_gone(self, instance: Any) -> bool:
-        """True when the assigned client was used on a loop that is now closed or garbage-collected."""
-        home = instance.__dict__.get(self._home_key)
-        if home is None:
-            return False
-        loop = home()
-        return loop is None or loop.is_closed()
+        An error of another loop's client is logged. That of the client which the caller itself would use is raised, after the others are closed.
+        """
+        clients = self.clients(instance)
+        here = asyncio.get_running_loop()
+        own = clients.pop(here if here in clients else _NO_LOOP, None)
+        for loop, client in clients.items():
+            await self._close_elsewhere(client, loop)
+        if own is not None:
+            await self._close(own)
+
+    async def _close_elsewhere(self, client: Any, loop: Any) -> None:
+        """Close the client of another event loop: there while it runs in its thread, else here."""
+        try:
+            if loop is not _NO_LOOP and loop.is_running():
+                closing = asyncio.run_coroutine_threadsafe(self._close(client), loop)
+                await asyncio.wait_for(asyncio.wrap_future(closing), _CLOSE_SECONDS)
+            else:
+                await self._close(client)
+        except Exception as exc:
+            logger.debug("Closing the client of another event loop failed: %s: %s", type(exc).__name__, exc)
+
+
+async def close_clients(owner: Any) -> None:
+    """Close every client that ``owner`` holds in a :class:`PerLoopHTTPClient`."""
+    for cls in type(owner).__mro__:
+        for value in vars(cls).values():
+            if isinstance(value, PerLoopHTTPClient):
+                await value.aclose(owner)

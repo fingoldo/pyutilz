@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from pyutilz.llm.exceptions import LLMProviderError
 from pyutilz.llm.openai_compat import OpenAICompatibleProvider
-from tests.openai_compat_support import _MockStreamResponse, _TestProvider, _content_line, _make_provider, _mock_response
+from tests.openai_compat_support import _MockStreamResponse, _TestProvider, _clients_of_loops, _content_line, _make_provider, _mock_response
 httpx = pytest.importorskip("httpx")
 
 
@@ -478,48 +478,41 @@ class TestStreamMetadataHookSurvivors:
         p._track_provider_specific_response.assert_not_called()
 
 class TestPerLoopClientCloseSurvivors:
-    """_close also closes the copies made for other event loops: open ones are closed, closed ones skipped without
-    stopping the loop, and a copy that fails to close is logged at debug and does not raise (openai_compat.py 325-335)."""
+    """_close also closes the clients of other event loops: open ones are closed, closed ones skipped without
+    stopping there, and one that fails to close is logged at debug and does not raise."""
 
-    @staticmethod
-    def _provider_with_loop_copies(monkeypatch, current, others):
-        from pyutilz.llm.base import PerLoopHTTPClient
+    def test_open_clients_of_other_loops_are_closed(self):
+        import asyncio
 
-        monkeypatch.setattr(PerLoopHTTPClient, "all_clients", lambda descriptor, owner: [current, *others])
+        first = AsyncMock(is_closed=False)
+        second = AsyncMock(is_closed=False)
         p = _make_provider()
-        p._client = current
-        return p
+        with _clients_of_loops(p, first, second):
+            asyncio.run(p._close())
+        first.aclose.assert_awaited_once()
+        second.aclose.assert_awaited_once()
 
-    @pytest.mark.asyncio
-    async def test_open_copies_for_other_loops_are_closed(self, monkeypatch):
-        current = AsyncMock(is_closed=False)
-        other = AsyncMock(is_closed=False)
-        p = self._provider_with_loop_copies(monkeypatch, current, [other])
-        await p._close()
-        other.aclose.assert_awaited_once()
-        current.aclose.assert_awaited_once()
+    def test_a_closed_client_is_skipped_and_the_next_one_is_closed(self):
+        import asyncio
 
-    @pytest.mark.asyncio
-    async def test_a_closed_copy_is_skipped_and_the_loop_goes_on(self, monkeypatch):
-        current = AsyncMock(is_closed=True)
-        closed_copy = AsyncMock(is_closed=True)
-        open_copy = AsyncMock(is_closed=False)
-        p = self._provider_with_loop_copies(monkeypatch, current, [closed_copy, open_copy])
-        await p._close()
-        closed_copy.aclose.assert_not_awaited()
-        open_copy.aclose.assert_awaited_once()
+        closed_one = AsyncMock(is_closed=True)
+        open_one = AsyncMock(is_closed=False)
+        p = _make_provider()
+        with _clients_of_loops(p, closed_one, open_one):
+            asyncio.run(p._close())
+        closed_one.aclose.assert_not_awaited()
+        open_one.aclose.assert_awaited_once()
 
-    @pytest.mark.asyncio
-    async def test_a_copy_that_fails_to_close_is_logged_and_not_raised(self, monkeypatch, caplog):
+    def test_a_client_that_fails_to_close_is_logged_and_not_raised(self, caplog):
+        import asyncio
         import logging
 
-        current = AsyncMock(is_closed=True)
         failing = AsyncMock(is_closed=False)
         failing.aclose.side_effect = RuntimeError("loop is gone")
-        p = self._provider_with_loop_copies(monkeypatch, current, [failing])
-        with caplog.at_level(logging.DEBUG, logger="pyutilz.llm.openai_compat"):
-            await p._close()
-        assert "Closing a per-loop HTTP client failed: loop is gone" in caplog.text
+        p = _make_provider()
+        with _clients_of_loops(p, failing), caplog.at_level(logging.DEBUG, logger="pyutilz.llm._descriptors"):
+            asyncio.run(p._close())
+        assert "Closing the client of another event loop failed: RuntimeError: loop is gone" in caplog.text
 
 class TestLoggedDetailLengthSurvivors:
     """Error detail in the retry log is cut to 200 characters and in the repair log to 160 (openai_compat.py 526, 812)."""

@@ -42,6 +42,7 @@ try:
 except ImportError:  # optional extra 'llm': absent in a core-only install
     httpx = None
 
+from pyutilz.dev.logginglib import ONCE, log_throttle
 from pyutilz.llm.exceptions import LLMProviderError
 from pyutilz.llm.base import PerCallAttr
 from pyutilz.llm.config import resolve_api_key
@@ -194,12 +195,10 @@ class OpenRouterProvider(OpenRouterAccountingMixin, OpenRouterEndpointsMixin, Op
         # Captured first, before any other local exists: the inputs route_fingerprint() digests (see _route.py).
         self._route_kwargs = {name: value for name, value in locals().items() if name in _ROUTE_FINGERPRINT_ATTRS}
         resolved_key = resolve_api_key("OpenRouter", "OPENROUTER_API_KEY", api_key, _pkg().get_llm_settings().openrouter_api_key)
+        # Before the base class makes the first HTTP client, see `_client_headers`.
+        self._app_name = app_name
+        self._site_url = site_url
         super().__init__(api_key=resolved_key, model=model, max_concurrent=max_concurrent)
-
-        if app_name:
-            self._client.headers["X-Title"] = app_name
-        if site_url:
-            self._client.headers["HTTP-Referer"] = site_url
 
         self._provider_order = provider_order
         self._provider_ignore = provider_ignore
@@ -276,6 +275,15 @@ class OpenRouterProvider(OpenRouterAccountingMixin, OpenRouterEndpointsMixin, Op
         self._retry_routing_404 = retry_routing_404
         self._routing_404_max_attempts = max(1, int(routing_404_max_attempts))
         self._routing_404_pause_sec = max(0.0, float(routing_404_pause_sec))
+
+    def _client_headers(self) -> dict[str, str]:
+        """The headers of every request, with the names under which OpenRouter lists the app."""
+        headers = super()._client_headers()
+        if self._app_name:
+            headers["X-Title"] = self._app_name
+        if self._site_url:
+            headers["HTTP-Referer"] = self._site_url
+        return headers
 
     # No ``_reset_per_call_state`` override: LLMProvider's derives the reset from
     # ``_PERCALL_METADATA_ATTRS`` (extended above with every OR-specific attribute), so the
@@ -781,12 +789,13 @@ class OpenRouterProvider(OpenRouterAccountingMixin, OpenRouterEndpointsMixin, Op
         return base
 
     def last_call_summary(self) -> dict[str, Any]:
-        """Snapshot of every metric captured for the most recent ``generate()``.
+        """Snapshot of every metric captured for the last call that the running task has awaited.
 
-        Every field is backed by a ``PerCallAttr``, so this is the calling context's own last
-        call. After ``generate_batch()`` the outer caller's context never ran a call and the whole
-        dict reads as defaults, rather than mixing one request's real cost with another's tokens
-        -- read the per-request values off the yielded batch dict instead.
+        Every field is backed by a ``PerCallAttr``, so calls that run side by side cannot mix one request's cost with
+        another's tokens. The other side of that: ``asyncio.run``, ``gather``, ``create_task`` and, before Python 3.12,
+        ``wait_for`` run a call in a task of its own, and only that task can read its values. Read them in the coroutine that
+        awaits the call. Elsewhere every value is None, with a warning, because a zero would book the call as free. After
+        ``generate_batch()`` take them from the yielded dict.
 
         Convenience for ad-hoc inspection / logging — pulls every ``last_*``
         attribute into one dict so you don't fish for them individually:
@@ -810,7 +819,7 @@ class OpenRouterProvider(OpenRouterAccountingMixin, OpenRouterEndpointsMixin, Op
                 'audio_tokens': 0,
             }
         """
-        return {
+        summary = {
             "generation_id": self.last_generation_id,
             "upstream_provider": self.last_upstream_provider,
             "upstream_model": self.last_upstream_model,
@@ -830,3 +839,10 @@ class OpenRouterProvider(OpenRouterAccountingMixin, OpenRouterEndpointsMixin, Op
             "audio_tokens": self.last_audio_tokens,
             "web_search_citations": self.last_web_search_citations,
         }
+        if self._called_in_this_task():
+            return summary
+        if log_throttle("llm.openrouter.summary_without_a_call", ONCE):
+            logger.warning(
+                "last_call_summary(): no call of this provider was awaited in this task, so its values are unknown. Read them in the coroutine that awaits the call."
+            )
+        return {**dict.fromkeys(summary), "requested_model": self.model_name}

@@ -26,11 +26,9 @@ from ._descriptors import (
     PerCallAttr as PerCallAttr,
     PerLoopHTTPClient as PerLoopHTTPClient,
     _NO_LOOP as _NO_LOOP,
-    _NO_REBIND as _NO_REBIND,
     _NoLoop as _NoLoop,
-    _clone_async_client as _clone_async_client,
-    _is_async_httpx_client as _is_async_httpx_client,
     _running_loop as _running_loop,
+    close_clients as close_clients,
 )
 
 def _warn_pricing_once(provider_label: str, model: str, kind: str, message: str, *args: Any) -> None:
@@ -319,7 +317,10 @@ class LLMProvider(ABC):
     """Abstract base class for LLM providers."""
 
     semaphore = LazySemaphore()
-    _client = PerLoopHTTPClient()
+
+    async def _close(self) -> None:
+        """Close the HTTP or SDK clients of every event loop (see :class:`PerLoopHTTPClient`). The factory calls it for a provider that leaves its cache."""
+        await close_clients(self)
 
     @property
     def max_output_tokens(self) -> int | None:
@@ -627,6 +628,11 @@ class LLMProvider(ABC):
                     seen.add(name)
                     names.append(name)
         cls._PERCALL_METADATA_ATTRS = tuple(names)
+
+    def _called_in_this_task(self) -> bool:
+        """Whether the running task has awaited a call of this provider. If not, every ``last_*`` attribute reads as its default, which says nothing."""
+        cls = type(self)
+        return any(isinstance(own, PerCallAttr) and own.is_set(self) for own in (getattr(cls, name, None) for name in self._PERCALL_METADATA_ATTRS))
 
     def _reset_per_call_state(self) -> None:
         """Reset every ``PerCallAttr`` this class declares to its default, at the START of every

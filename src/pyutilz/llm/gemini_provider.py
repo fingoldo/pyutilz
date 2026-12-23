@@ -11,7 +11,8 @@ from pyutilz.llm.exceptions import LLMSafetyBlockError, LLMTruncationError
 from pyutilz.llm._retry import infinite_retry_kwargs, lazy_retry
 from pyutilz.llm._messages import build_gemini_parts
 from pyutilz.llm._pricing import LongContextTier, Pricing, long_context_surcharge, price_call
-from pyutilz.llm.base import LLMProvider, PerCallAttr, longest_prefix_lookup
+from pyutilz.llm._tls import tls_context
+from pyutilz.llm.base import LLMProvider, PerCallAttr, PerLoopHTTPClient, longest_prefix_lookup
 from pyutilz.llm._thinking import gemini_thinking_budget  # noqa: F401 -- re-exported: callers import it from here
 from pyutilz.llm._thinking import gemini_thinking_config
 
@@ -88,10 +89,17 @@ def _generate_retry_policy() -> dict[str, Any]:
     }
 
 
+async def _close_sdk_client(client: Any) -> None:
+    """Close a ``genai.Client``, whose synchronous half has connections of its own."""
+    client.close()
+    await client.aio.aclose()
+
+
 class GeminiProvider(LLMProvider):
     """Google Gemini provider using the new google.genai SDK."""
 
     _provider_name = "Gemini"
+    client = PerLoopHTTPClient(close=_close_sdk_client)
 
     # Pricing per 1M tokens: (input, output)
     # Source: https://ai.google.dev/gemini-api/docs/pricing
@@ -183,8 +191,7 @@ class GeminiProvider(LLMProvider):
 
         self.api_key = resolve_api_key("Gemini", "GEMINI_API_KEY", api_key, get_llm_settings().gemini_api_key)
 
-        # HttpOptions.timeout is in MILLISECONDS.
-        self.client = genai.Client(api_key=self.api_key, http_options=types.HttpOptions(timeout=int(self._request_timeout_seconds * 1000)))
+        _ = self.client  # makes the first one, so that settings which the SDK refuses are reported here
         self.model_name = model
         self._max_concurrent = max_concurrent
         # Per-call usage/safety/grounding/citation/function-call/candidate metadata:
@@ -210,6 +217,17 @@ class GeminiProvider(LLMProvider):
         # surfaces the saving in ``last_cached_content_tokens``.
         self._candidate_count = max(1, int(candidate_count))
         self._cached_content = cached_content
+
+    def _new_client(self) -> Any:
+        """An SDK client for this provider; each event loop gets one (see ``PerLoopHTTPClient``)."""
+        tls = tls_context()
+        options = types.HttpOptions(
+            timeout=int(self._request_timeout_seconds * 1000),  # MILLISECONDS
+            # Without them the SDK reads the certificates three times per client. httpx looks for "verify", aiohttp and websockets look for "ssl".
+            client_args={"verify": tls},
+            async_client_args={"verify": tls, "ssl": tls},
+        )
+        return genai.Client(api_key=self.api_key, http_options=options)
 
     def _family_limit(self, limits: "tuple[tuple[str, int], ...]", default: int | None) -> int | None:
         """The limit of the first model-name prefix in ``limits`` that the configured model matches, else ``default``."""
@@ -636,11 +654,3 @@ class GeminiProvider(LLMProvider):
     async def check_account_limits(self) -> dict:
         """Not supported for Gemini: always raises NotImplementedError since per-key rate limits are managed via GCP quotas, not exposed by the API."""
         raise NotImplementedError("Gemini does not expose per-key rate limits via API. " "Quotas are GCP-side at console.cloud.google.com/iam-admin/quotas.")
-
-    async def _close(self) -> None:
-        """No-op: ``generate()``/``count_tokens()`` now use google-genai's native async client
-        (``self.client.aio``) rather than a dedicated ThreadPoolExecutor, so there are no
-        per-provider worker threads left to release. Kept as a hook for factory.py's
-        ``_close_cached_providers``, which awaits ``_close`` on every cached provider that
-        exposes it."""
-        return None

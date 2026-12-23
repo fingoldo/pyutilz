@@ -20,6 +20,8 @@ print(p.last_call_summary())
 #  'native_finish_reason': 'end_turn', 'is_byok': False, ...}
 ```
 
+The summary and the `last_*` attributes belong to the task that awaited the call: calls that run side by side cannot mix one request's cost with another's tokens. Read them in the coroutine that awaits the call. `asyncio.run(p.generate(...))`, `gather`, `create_task` and, before Python 3.12, `wait_for` run the call in a task of its own; read from outside, every value of the summary is `None`, with a warning that says why, and each `last_*` attribute has its default. `generate_batch()` yields the values with each answer.
+
 Every provider exposes the same core surface:
 
 - `generate(prompt, system=None, **kwargs)` — a single completion.
@@ -32,6 +34,8 @@ Every provider exposes the same core surface:
 ## Instance caching
 
 `get_llm_provider()` caches instances by `(canonical_name, kwargs_key)` (see `_provider_cache` in `factory.py`) so repeated calls with the same provider+model don't pay for client re-initialisation (SSL context setup, SDK client construction). Providers constructed with unhashable kwargs bypass the cache but are still tracked in a `WeakSet` so an `atexit` handler can close their HTTP clients — no leaked connections even for uncached instances.
+
+A provider can be used from successive `asyncio.run` calls. Connections belong to the event loop that opened them, so each loop gets a client of its own (`PerLoopHTTPClient` in `_descriptors.py`), made with the same proxy, certificates and headers, and the end of the loop closes it. One `asyncio.run` around the whole job is still faster than one per item, because each loop opens its connections anew.
 
 ## OpenRouter health-aware model selection
 

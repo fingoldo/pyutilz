@@ -518,15 +518,12 @@ class TestLastCallSummary:
         assert summary["output_tokens"] == 56
         assert summary["cache_hit_tokens"] == 800
 
-    def test_summary_pre_generate_returns_none_defaults(self):
-        # Calling .last_call_summary() before any generate() should not crash —
-        # it should return a fully-populated dict with sensible defaults.
+    def test_summary_pre_generate_has_every_key_and_no_value(self):
+        # Before any generate() it should not crash. A zero for the cost or the tokens would say that a call was free.
         p = _provider()
         s = p.last_call_summary()
-        assert s["generation_id"] is None
-        assert s["upstream_provider"] is None
-        assert s["cost_usd"] == 0.0
-        assert s["input_tokens"] == 0
+        assert {"generation_id", "upstream_provider", "cost_usd", "input_tokens"} <= s.keys()
+        assert {name: value for name, value in s.items() if value is not None} == {"requested_model": p.model_name}
 
 
 class TestGenerationLookup:

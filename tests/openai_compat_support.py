@@ -1,6 +1,9 @@
 """Shared fixtures and fakes for the OpenAI-compatible provider tests (split out of test_openai_compat.py)."""
 
 from __future__ import annotations
+import asyncio
+import contextlib
+from typing import Any, Iterator
 from pyutilz.core import jsonlib
 import pytest
 from pyutilz.llm.openai_compat import OpenAICompatibleProvider
@@ -25,6 +28,25 @@ class _TestProvider(OpenAICompatibleProvider):
 
 def _make_provider(model: str = "test-model") -> _TestProvider:
     return _TestProvider(api_key="test-key", model=model)  # pragma: allowlist secret
+
+
+@contextlib.contextmanager
+def _clients_of_loops(provider: Any, *clients: Any) -> Iterator[None]:
+    """Each of ``clients`` belongs to an event loop of its own, which is open and does not run, as if a request had been made there."""
+    made = iter(clients)
+    provider._new_client = lambda: next(made)
+    provider._client = None  # not the one that the constructor made
+
+    async def ask() -> Any:
+        return provider._client
+
+    loops = [asyncio.new_event_loop() for _ in clients]
+    try:
+        assert [loop.run_until_complete(ask()) for loop in loops] == list(clients)
+        yield
+    finally:
+        for loop in loops:
+            loop.close()
 
 
 def _mock_response(status_code: int = 200, body: dict | None = None, text: str = "") -> httpx.Response:

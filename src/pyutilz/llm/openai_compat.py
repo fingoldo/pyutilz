@@ -24,8 +24,9 @@ from pyutilz.llm.exceptions import LLMProviderError, LLMRefusalError, LLMTruncat
 from pyutilz.llm._retry import lazy_retry
 from pyutilz.llm._thinking import ThinkingControlMixin
 from pyutilz.llm._timeouts import DerivedTimeoutMixin
+from pyutilz.llm._tls import tls_context
 from pyutilz.llm import _reasoning
-from pyutilz.llm.base import LLMProvider, PerCallAttr
+from pyutilz.llm.base import LLMProvider, PerCallAttr, PerLoopHTTPClient
 from pyutilz.llm._openai_compat_http import (  # noqa: F401 -- re-exported: this module stays the public facade for these helpers
     _JSONDecodeError,
     LLMStreamInterruptedError,
@@ -75,6 +76,7 @@ class OpenAICompatibleProvider(RequestBodyMixin, _reasoning.ReasoningCaptureMixi
     # ── subclass configuration (override in subclass) ────────────────
     _base_url: str
     _provider_name: str
+    _client = PerLoopHTTPClient()
     _max_tokens_map: dict[str, int] = {}  # noqa: RUF012 -- intentional shared class-level lookup table (subclasses override with their own), not a per-instance mutable-default bug
     _default_max_tokens: int | None = None  # None: no catalogue ceiling known, so max_tokens is omitted from the request
 
@@ -120,15 +122,7 @@ class OpenAICompatibleProvider(RequestBodyMixin, _reasoning.ReasoningCaptureMixi
         self.model_name = model
         self._max_concurrent = max_concurrent
 
-        timeout_s = self._get_timeout(model)
-        self._client = httpx.AsyncClient(
-            base_url=self._base_url,
-            headers={
-                "Authorization": f"Bearer {self.api_key}",
-                "Content-Type": "application/json",
-            },
-            timeout=httpx.Timeout(timeout_s, connect=10.0),
-        )
+        _ = self._client  # makes the first one, so that a proxy setting that httpx refuses is reported here
 
         # Cumulative token counters
         self.total_prompt_tokens = 0
@@ -150,6 +144,15 @@ class OpenAICompatibleProvider(RequestBodyMixin, _reasoning.ReasoningCaptureMixi
         # read from ``check_account_limits()``. Nothing to initialize here.
 
     # ── hooks for subclasses ─────────────────────────────────────────
+
+    def _client_headers(self) -> dict[str, str]:
+        """The headers of every request."""
+        return {"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"}
+
+    def _new_client(self) -> httpx.AsyncClient:
+        """An HTTP client for this provider; each event loop gets one (see ``PerLoopHTTPClient``)."""
+        timeout = httpx.Timeout(self._get_timeout(self.model_name), connect=10.0)
+        return httpx.AsyncClient(base_url=self._base_url, headers=self._client_headers(), timeout=timeout, verify=tls_context())
 
     def _get_timeout(self, model: str) -> float:  # unused-ok: Base-class hook returning a flat 120s default; per-model timeouts are an override's job (OpenRouter keys off model).
         """Return request timeout in seconds. Override for model-specific."""
@@ -321,28 +324,6 @@ class OpenAICompatibleProvider(RequestBodyMixin, _reasoning.ReasoningCaptureMixi
         Exact lookup, for the same reason as :attr:`max_output_tokens`.
         """
         return self._context_window_map.get(self.model_name, self._default_context_window)
-
-    async def _close(self):
-        """Close the underlying httpx client and every per-event-loop copy of it (see ``base.PerLoopHTTPClient``).
-
-        Only the current loop's client is reachable as ``self._client``; the copies made for other loops are
-        closed here too. Closing the current one fails loudly as before; a copy whose loop is already gone can
-        fail to close its sockets from this loop, which is logged rather than raised.
-        """
-        from pyutilz.llm.base import PerLoopHTTPClient
-
-        current = self._client
-        if not getattr(current, "is_closed", False):
-            await current.aclose()
-        descriptor = LLMProvider.__dict__.get("_client")
-        others = descriptor.all_clients(self) if isinstance(descriptor, PerLoopHTTPClient) else []
-        for client in others:
-            if client is current or getattr(client, "is_closed", False):
-                continue
-            try:
-                await client.aclose()
-            except Exception as exc:
-                logger.debug("Closing a per-loop HTTP client failed: %s", exc)
 
     def _record_usage(self, usage: dict[str, Any]) -> None:
         """Shared token-usage accounting for both ``generate()`` and

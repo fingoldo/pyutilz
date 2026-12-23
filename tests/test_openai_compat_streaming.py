@@ -14,6 +14,7 @@ from tests.openai_compat_support import (
     _StatusStreamResponse,
     _WarnLog,
     _WarnRecorder,
+    _clients_of_loops,
     _collect_stream,
     _content_line,
     _drain_stream,
@@ -155,33 +156,7 @@ class TestStreamRetryBackoff:
 
 
 class TestCloseClosesEveryPerLoopClient:
-    """_close closes the current client and each live per-loop copy, skipping closed ones, and logs a failed copy (openai_compat 325-335)."""
-
-    @pytest.fixture
-    def recorder(self, monkeypatch):
-        import pyutilz.llm.openai_compat as oc_module
-
-        class _DebugLog:
-            def __init__(self):
-                self.calls: list = []
-
-            def debug(self, msg, *args, **kwargs):
-                self.calls.append((msg, args))
-
-        log = _DebugLog()
-        monkeypatch.setattr(oc_module, "logger", log)
-        return log
-
-    def _with_clones(self, provider, *clones):
-        import asyncio
-        import weakref
-
-        loops = [asyncio.new_event_loop() for _ in clones]
-        per_loop = weakref.WeakKeyDictionary()
-        for loop, client in zip(loops, clones):
-            per_loop[loop] = client
-        provider.__dict__["__client_per_loop"] = per_loop
-        return loops
+    """_close closes the client of every event loop, skips the closed ones, and logs one that fails."""
 
     def test_an_open_current_client_is_closed(self):
         import asyncio
@@ -201,46 +176,35 @@ class TestCloseClosesEveryPerLoopClient:
         asyncio.run(provider._close())
         assert current.close_calls == 0
 
-    def test_an_open_per_loop_copy_is_closed_too(self):
+    def test_the_open_client_of_another_loop_is_closed_too(self):
         import asyncio
 
         provider = _make_provider()
-        provider._client = _FakeHttpClient()
-        copy = _FakeHttpClient()
-        loops = self._with_clones(provider, copy)
-        asyncio.run(provider._close())
-        assert copy.close_calls == 1
-        for loop in loops:
-            loop.close()
+        other = _FakeHttpClient()
+        with _clients_of_loops(provider, other):
+            asyncio.run(provider._close())
+        assert other.close_calls == 1
 
-    def test_a_closed_per_loop_copy_is_skipped(self):
+    def test_the_closed_client_of_another_loop_is_skipped(self):
         import asyncio
 
         provider = _make_provider()
-        provider._client = _FakeHttpClient()
-        copy = _FakeHttpClient(closed=True)
-        loops = self._with_clones(provider, copy)
-        asyncio.run(provider._close())
-        assert copy.close_calls == 0
-        for loop in loops:
-            loop.close()
+        other = _FakeHttpClient(closed=True)
+        with _clients_of_loops(provider, other):
+            asyncio.run(provider._close())
+        assert other.close_calls == 0
 
-    def test_a_failing_copy_is_logged_and_the_rest_are_still_closed(self, recorder):
+    def test_a_failing_client_is_logged_and_the_rest_are_still_closed(self, caplog):
         import asyncio
 
         provider = _make_provider()
-        provider._client = _FakeHttpClient()
         broken = _FakeHttpClient(fail=True)
         healthy = _FakeHttpClient()
-        loops = self._with_clones(provider, broken, healthy)
-        asyncio.run(provider._close())
+        with _clients_of_loops(provider, broken, healthy), caplog.at_level("DEBUG", logger="pyutilz.llm._descriptors"):
+            asyncio.run(provider._close())
         assert healthy.close_calls == 1
-        assert len(recorder.calls) == 1
-        msg, args = recorder.calls[0]
-        assert msg == "Closing a per-loop HTTP client failed: %s"
-        assert isinstance(args[0], RuntimeError)
-        for loop in loops:
-            loop.close()
+        failures = [record.getMessage() for record in caplog.records if "failed" in record.getMessage()]
+        assert failures == ["Closing the client of another event loop failed: RuntimeError: socket already gone"]
 
 
 class TestDefaultContextWindow:

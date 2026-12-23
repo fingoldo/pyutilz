@@ -39,9 +39,11 @@ except ImportError:  # optional extra 'llm': absent in a core-only install
 
 from pyutilz.llm.config import resolve_api_key
 from pyutilz.llm.exceptions import LLMProviderError
+from pyutilz.llm._descriptors import PerLoopHTTPClient, close_clients
 from pyutilz.llm._retry import log_retry
 from pyutilz.llm._retry import retry_wait as _shared_retry_wait
 from pyutilz.llm._openai_compat_http import parse_retry_after
+from pyutilz.llm._tls import tls_context
 
 logger = logging.getLogger(__name__)
 
@@ -393,6 +395,8 @@ class OpenRouterDecisionsClient:
         retry_wait: tenacity wait strategy between retries; defaults to the shared LLM backoff.
     """
 
+    _aclient = PerLoopHTTPClient(build="_new_async_client")
+
     def __init__(
         self,
         api_key: Optional[str] = None,
@@ -408,9 +412,8 @@ class OpenRouterDecisionsClient:
         if max_attempts < 1:
             raise ValueError("max_attempts must be >= 1")
         headers = {"Authorization": f"Bearer {key}"}
-        self._client = httpx.Client(base_url=base_url, transport=transport, timeout=timeout, headers=headers)
-        self._aclient_kwargs: Dict[str, Any] = dict(base_url=base_url, transport=async_transport, timeout=timeout, headers=headers)
-        self._aclient: Optional[httpx.AsyncClient] = None
+        self._client = httpx.Client(base_url=base_url, transport=transport, timeout=timeout, headers=headers, verify=tls_context())
+        self._aclient_kwargs: Dict[str, Any] = dict(base_url=base_url, transport=async_transport, timeout=timeout, headers=headers, verify=tls_context())
         from tenacity import retry_if_exception, stop_after_attempt
 
         self._retry_kwargs: Dict[str, Any] = dict(
@@ -424,23 +427,20 @@ class OpenRouterDecisionsClient:
         self.unreported_cost_calls = 0
         self.calls = 0
 
-    def _async_client(self) -> httpx.AsyncClient:
-        """The async HTTP client, created on first async use so a sync-only caller never holds an unclosed one."""
-        if self._aclient is None:
-            self._aclient = httpx.AsyncClient(**self._aclient_kwargs)
-        return self._aclient
+    def _new_async_client(self) -> httpx.AsyncClient:
+        """An async HTTP client; each event loop gets one on its first ``adecide``, so a sync-only caller never holds one."""
+        return httpx.AsyncClient(**self._aclient_kwargs)
 
     def close(self) -> None:
-        """Close the sync HTTP client; an async client opened by ``adecide`` needs ``aclose``, and a warning says so."""
+        """Close the sync HTTP client; the async client of an event loop that still runs needs ``aclose``, and a warning says so."""
         self._client.close()
-        if self._aclient is not None and not self._aclient.is_closed:
+        if any(not client.is_closed for client in type(self)._aclient.clients(self).values()):
             logger.warning("OpenRouterDecisionsClient.close() cannot close the async client; await aclose() instead")
 
     async def aclose(self) -> None:
-        """Close both HTTP clients."""
+        """Close the sync HTTP client and the async one of every event loop."""
         self._client.close()
-        if self._aclient is not None:
-            await self._aclient.aclose()
+        await close_clients(self)
 
     def __enter__(self) -> OpenRouterDecisionsClient:
         """Return self for ``with`` use."""
@@ -502,5 +502,5 @@ class OpenRouterDecisionsClient:
         async for attempt in AsyncRetrying(**self._retry_kwargs):
             with attempt:
                 t0 = time.perf_counter()
-                result = _result_of(await self._async_client().post("/decisions", json=payload), questions, t0)
+                result = _result_of(await self._aclient.post("/decisions", json=payload), questions, t0)
         return self._account(result)

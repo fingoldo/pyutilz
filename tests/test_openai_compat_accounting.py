@@ -19,6 +19,7 @@ from tests.openai_compat_support import (
     _StatusStreamResponse,
     _Tier,
     _WarnRecorder,
+    _clients_of_loops,
     _collect_stream,
     _content_line,
     _drain_with_box,
@@ -431,7 +432,7 @@ class TestClientSetupAndAccumulatedUsage:
 
 
 class TestCloseWithoutAnOpenFlag:
-    """A client that does not report is_closed counts as open for both the current client and the per-loop copies (openai_compat 325, 330)."""
+    """A client that does not report is_closed counts as open, the current one and that of another event loop."""
 
     def test_a_current_client_without_the_flag_is_closed(self):
         import asyncio
@@ -442,20 +443,14 @@ class TestCloseWithoutAnOpenFlag:
         asyncio.run(provider._close())
         assert current.close_calls == 1
 
-    def test_a_per_loop_copy_without_the_flag_is_closed(self):
+    def test_the_client_of_another_loop_without_the_flag_is_closed(self):
         import asyncio
-        import weakref
 
         provider = _make_provider()
-        provider._client = _BareCloseClient()
-        copy = _BareCloseClient()
-        loop = asyncio.new_event_loop()
-        per_loop = weakref.WeakKeyDictionary()
-        per_loop[loop] = copy
-        provider.__dict__["__client_per_loop"] = per_loop
-        asyncio.run(provider._close())
-        loop.close()
-        assert copy.close_calls == 1
+        other = _BareCloseClient()
+        with _clients_of_loops(provider, other):
+            asyncio.run(provider._close())
+        assert other.close_calls == 1
 
 
 class TestFirstChunkTrackedBeforeAnInterruption:
