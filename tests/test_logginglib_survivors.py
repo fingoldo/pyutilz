@@ -900,7 +900,7 @@ class TestRedisHandler:
         monkeypatch.setattr(ll, "random", lambda: 0.0)
         h = ll.RedisHandler(rc, LOG_DEST="jobs", LOG_SIZE=7)
         h.emit(_record())
-        assert rc.trimmed == [("jobs", 0, 7)]
+        assert rc.trimmed == [("jobs", 0, 6)]
 
     def test_no_trim_happens_off_the_sampled_path(self, monkeypatch):
         rc = _FakeRedis()

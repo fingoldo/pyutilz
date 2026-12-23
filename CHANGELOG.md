@@ -67,6 +67,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `redact_secrets` left passphrases, private and access keys, cookies, values with escaped quotes, many API tokens and cut-off private keys readable.
+- `redact_secrets` masked ordinary words and numbers, such as `author: ...`, `Basic usage` and `max_tokens=4096`.
+- `logged` and `initialize_function_log` stored passwords in clear text when they were passed as positional arguments or read from the frame.
+- `logged` on an `async def` function recorded a zero duration and no error.
+- `RedisHandler` raised into the calling code when the arguments of a record did not fit its message.
+- `log_activity` timed only the first run of a repeated activity; `duration` is now the total of all runs.
 - `hash_object`, `hash_array_summary` and `compose_key` read all of a table and of nested, masked and structured arrays; `DiskCache` could return a result computed for other data.
 - `DiskCache` no longer evicts or clears files it did not write; keys that differ only in case no longer share a file on Windows.
 - `DiskCache.get` returns a miss, not an exception, for an entry whose class can no longer be imported.

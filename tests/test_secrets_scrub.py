@@ -101,19 +101,19 @@ class TestSecondRoundPatterns:
         block = "-----BEGIN RSA PRIVATE KEY-----\nMIIBOgIBAAJBAKj\n-----END RSA PRIVATE KEY-----"  # pragma: allowlist secret
         assert redact_secrets("before " + block + " after") == "before <private-key-redacted> after"
 
-    def test_a_pem_block_without_its_footer_is_not_matched(self):
+    def test_a_pem_block_without_its_footer_is_masked_too(self):
         text = "-----BEGIN PRIVATE KEY-----\nMIIB"  # pragma: allowlist secret
-        assert redact_secrets(text) == text
+        assert redact_secrets("cut off: " + text) == "cut off: <private-key-redacted>"
 
     def test_a_key_value_secret_keeps_its_key_and_masks_the_value(self):
         assert redact_secrets("AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI") == "AWS_SECRET_ACCESS_KEY=***"
 
-    def test_a_credential_name_matches_as_a_whole_word_only(self):
+    def test_a_credential_name_matches_inside_a_longer_name_too(self):
         from pyutilz.text.secrets_scrub import CREDENTIAL_NAME_RE
 
         assert CREDENTIAL_NAME_RE.search("db_password")
         assert CREDENTIAL_NAME_RE.search("password")
         assert CREDENTIAL_NAME_RE.search("api_key")
-        assert not CREDENTIAL_NAME_RE.search("mypassword")
-        assert not CREDENTIAL_NAME_RE.search("passwords")
+        assert CREDENTIAL_NAME_RE.search("mypassword")
+        assert CREDENTIAL_NAME_RE.search("passwords")
         assert not CREDENTIAL_NAME_RE.search("username")

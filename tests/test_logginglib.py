@@ -70,8 +70,9 @@ class TestFunctionLog:
 
         result = finalize_function_log(log, db_path=None, verbose=False)
 
-        assert isinstance(result, dict)
-        assert "elapsed_time" in result or "duration" in result or result is not None
+        assert result is log
+        assert result["test"] == "data"
+        assert set(result["results"]["timing"]) == {"started_at", "finished_at", "duration"}
 
 
 class TestLoggingActivities:

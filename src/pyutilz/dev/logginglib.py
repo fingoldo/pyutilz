@@ -9,7 +9,7 @@
 # Normal Imports
 # ----------------------------------------------------------------------------------------------------------------------------
 
-from typing import Any, Callable, Dict, List, Optional, Sized
+from typing import Any, Callable, Dict, List, Optional, Sized, Tuple
 
 from datetime import datetime, timezone
 from os.path import sep, basename
@@ -40,6 +40,7 @@ from pyutilz.text.secrets_scrub import redact_secrets as _redact_secrets
 
 EXTERNAL_IP = None
 _EXTERNAL_IP_RESOLVED = False
+_external_ip_lock = threading.Lock()
 
 
 def get_node_external_ip() -> Optional[str]:
@@ -48,18 +49,24 @@ def get_node_external_ip() -> Optional[str]:
     ``EXTERNAL_IP`` was declared and read but never assigned -- its only assignment was commented out
     in ``init_logging`` -- so the default-on ``include_node_ip`` field recorded ``{"ip": None}`` in
     every log row ever written. Resolution is lazy rather than at import/init time so a process that
-    never logs a node IP never makes the network call.
+    never logs a node IP never makes the network call. Callers that arrive while the first one is still
+    looking wait for its answer: they used to get ``None``, as if the lookup had failed.
     """
     global EXTERNAL_IP, _EXTERNAL_IP_RESOLVED
     if not _EXTERNAL_IP_RESOLVED:
-        _EXTERNAL_IP_RESOLVED = True
-        try:
-            from pyutilz.web import get_external_ip
+        with _external_ip_lock:
+            if not _EXTERNAL_IP_RESOLVED:
+                try:
+                    from pyutilz.web import get_external_ip
 
-            EXTERNAL_IP = get_external_ip()
-        except Exception as e:
-            logger.warning("Could not resolve this node's external IP for logging: %s", e)
+                    EXTERNAL_IP = get_external_ip()
+                except Exception as e:
+                    logger.warning("Could not resolve this node's external IP for logging: %s", e)
+                finally:
+                    _EXTERNAL_IP_RESOLVED = True
     return EXTERNAL_IP
+
+
 # Sane default so calling log_loaded_rows()/_message() before init_logging()
 # doesn't crash with 'NoneType' object has no attribute 'info'; init_logging()
 # still reassigns this to a caller-named logger when called.
@@ -164,7 +171,7 @@ def initialize_function_log(explicit_only: bool = False, allowed_types: tuple = 
     """
     Used to log execution of the parent function.
     Creates a "starting frame", where (non-default) arguments of the parent function are saved in a dict,
-    and starting timestamp is added.
+    and starting timestamp is added. Credentials among the arguments are masked, as :func:`logged` does.
     """
 
     function_name = None
@@ -204,7 +211,8 @@ def initialize_function_log(explicit_only: bool = False, allowed_types: tuple = 
     results_log: Dict[str, Any] = {}
     results_log["module"] = basename(module_name) if module_name else ""
     results_log["function"] = function_name
-    results_log["parameters"] = params
+    results_log["parameters"] = _redact_parameters({key: value for key, value in params.items() if key not in _SESSION_VARS})
+    _record_session(results_log, params)
 
     results_log["results"] = {"timing": {}}
 
@@ -248,7 +256,9 @@ def _close_opened_activities(activities: dict) -> Optional[float]:
     last_activity_duration = None
     for activity in activities.values():
         if not activity.get("finished_at"):
+            earlier_runs = activity.get("duration", 0.0)
             last_activity_duration = _stop_clocks(activity)
+            activity["duration"] += earlier_runs
     return last_activity_duration
 
 
@@ -297,6 +307,9 @@ def log_results(results_log: dict, results: dict, verbose: bool = True) -> None:
 def log_activity(results_log: dict, activity_name: str, verbose: bool = True) -> Optional[float]:
     """Close any currently-open activity and start timing a new one named ``activity_name``.
 
+    An activity can be started again under the same name, as in a loop over batches: its entry then holds the start and the finish of the last run, the
+    total ``duration`` of all of them and their number in ``runs``.
+
     Returns the duration of the previously open activity that got closed, if any.
     """
     ensure_dict_elem(obj=results_log["results"], name="activities", value={})
@@ -305,7 +318,10 @@ def log_activity(results_log: dict, activity_name: str, verbose: bool = True) ->
 
     if activity_name:
         ensure_dict_elem(obj=activities, name=activity_name, value={})
-        activities[activity_name]["started_at"] = datetime.now(timezone.utc)
+        activity = activities[activity_name]
+        if activity.pop("finished_at", None):
+            activity["runs"] = activity.get("runs", 1) + 1
+        activity["started_at"] = datetime.now(timezone.utc)
 
         if verbose:
             _message(activity_name)
@@ -389,19 +405,23 @@ def _redact_credential_shaped_value(value: Any) -> str:
 # as ``url=``) is caught too. The vocabulary itself lives in ``pyutilz.text.secrets_scrub`` -- a
 # second copy here is precisely the drift that module was extracted to end.
 
-def _redact_parameters(params: dict) -> dict:
+
+def _redact_parameters(params: dict, names: Optional[Dict[int, str]] = None) -> dict:
     """Redact ``results_log["parameters"]`` before it is persisted to ``db_path`` and/or printed.
 
     Two layers, because either one alone leaks: a NAME match (``password=``, ``api_key=``, ``token=``)
     masks the value whatever it looks like, and every remaining string value is run through
     :func:`pyutilz.text.secrets_scrub.redact_secrets` so a credential embedded in an ordinarily-named
     argument (a DSN in ``url=``, an ``Authorization:`` header in a ``headers=`` repr) is caught too.
+    A positional argument is kept under its index, and ``names`` tells the name it has in the signature:
+    the second argument of ``login("bob", "hunter2")`` is a password, whether or not the call says so.
     Non-string values (the other half of ``allowed_types``, i.e. numbers) are passed through
     unchanged -- a number carries no secret shape and log rows are queried on them.
     """
     redacted = {}
     for key, value in params.items():
-        if isinstance(key, str) and _CREDENTIAL_PARAM_NAME_RE.search(key):
+        name = names.get(key, key) if names else key
+        if isinstance(name, str) and _CREDENTIAL_PARAM_NAME_RE.search(name):
             redacted[key] = _redact_credential_shaped_value(value)
         elif isinstance(value, str):
             redacted[key] = _redact_secrets(value)
@@ -426,15 +446,34 @@ def _call_params(args: tuple, kwargs: dict, explicit_only: bool, allowed_types: 
     return {**f_params, **f_kwargs}
 
 
-def _fill_call_header(results_log: dict, module_name: str, function_name: str, params: dict, include_node_ip: bool) -> None:
-    """Write module, function, redacted parameters and (optionally) the node IP into ``results_log``."""
+def _positional_names(func: Callable[..., Any]) -> Tuple[List[str], str]:
+    """The names of the parameters ``func`` fills from positional arguments, and the name of its ``*args`` ("" when it has none, or no signature)."""
+    names: List[str] = []
+    rest = ""
+    try:
+        parameters = list(inspect.signature(func).parameters.values())
+    except (TypeError, ValueError):  # some callables written in C have no signature to read
+        parameters = []
+    for parameter in parameters:
+        if parameter.kind in (parameter.POSITIONAL_ONLY, parameter.POSITIONAL_OR_KEYWORD):
+            names.append(parameter.name)
+        elif parameter.kind is parameter.VAR_POSITIONAL:
+            rest = parameter.name
+    return names, rest
+
+
+def _fill_call_header(
+    results_log: dict, module_name: str, function_name: str, params: dict, include_node_ip: bool, names: Optional[Dict[int, str]] = None
+) -> None:
+    """Write module, function, redacted parameters and (optionally) the node IP into ``results_log``. ``names``: see :func:`_redact_parameters`."""
     results_log["module"] = basename(module_name)
     results_log["function"] = function_name
     # Redacted, not merely name-filtered: ``special_vars`` protected exactly three
     # hardcoded names, so any OTHER credential-bearing argument (``password=``, ``api_key=``,
     # ``token=``, a DSN in ``dsn=``/``url=``) was written verbatim into the persisted
     # ``parameters`` column on every call, success or failure.
-    results_log["parameters"] = _redact_parameters({key: value for key, value in params.items() if key not in _SESSION_VARS})
+    names = names or {}
+    results_log["parameters"] = _redact_parameters({key: value for key, value in params.items() if names.get(key, key) not in _SESSION_VARS}, names)
     if include_node_ip:
         results_log["node"] = {"ip": get_node_external_ip()}
 
@@ -455,6 +494,39 @@ def _record_session(results_log: dict, kwargs: dict) -> None:
                 results_log["session"][var] = _redact_credential_shaped_value(kwargs[var])
 
 
+class _FinalizedCall:
+    """Finalizes the log of the call made inside its ``with`` block, after recording the exception that ended the call, if one did."""
+
+    def __init__(self, results_log: dict, db_path: Optional[str]) -> None:
+        self.results_log = results_log
+        self.db_path = db_path
+
+    def __enter__(self) -> None:
+        """Nothing to prepare: the log has its header and its start time already."""
+
+    def __exit__(self, exc_type: Any, exc: Optional[BaseException], traceback: Any) -> None:
+        """Record ``exc`` and finalize. The exception goes on to the caller."""
+        if exc is not None:
+            # A failed call is exactly the one worth a log row; record the error and finalize
+            # before re-raising, otherwise the log silently contains successes only. The same goes for
+            # a call that was cancelled or interrupted.
+            # Scrubbed: driver exception text routinely embeds the credential it failed with
+            # (psycopg2.OperationalError quotes the whole DSN, password included), and this
+            # string lands in a long-lived DB log table via finalize_function_log().
+            self.results_log["results"]["error"] = _redact_secrets(f"{type(exc).__name__}: {exc}")
+        try:
+            finalize_function_log(self.results_log, db_path=self.db_path)
+        except Exception:
+            # An exception raised here SUPERSEDES whatever was propagating, so a
+            # transient DB/logging outage replaced every decorated call's real error with its
+            # own -- and discarded the return value on the success path.
+            logger.exception("finalize_function_log failed; the wrapped function's own result/exception is preserved")
+
+
+# A frame of one of these is code that awaits; any other caller of a coroutine is the event loop that runs it.
+_AWAITING_FRAMES = inspect.CO_COROUTINE | inspect.CO_ITERABLE_COROUTINE | inspect.CO_ASYNC_GENERATOR
+
+
 def logged(
     db_path: Optional[str] = None, explicit_only: bool = False, allowed_types: tuple = (numbers.Number, str), include_node_ip: bool = True
 ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
@@ -464,49 +536,51 @@ def logged(
     already present), records the caller's module/function name and filtered arguments,
     starts a timing clock, runs the wrapped function, then finalizes the log (optionally
     persisting it to ``db_path`` via :func:`finalize_function_log`).
+
+    An ``async def`` function is logged from its first step to its end, not at the creation of the coroutine. The row is written by a blocking call, in the
+    event loop. When an event loop runs the coroutine and no other coroutine awaits it, the module is the one that defines the function. Of a generator
+    function only the creation of the generator is logged.
     """
 
-    def decorator_logged(func):
+    def decorator_logged(func: Callable[..., Any]) -> Callable[..., Any]:
         """Wrap ``func`` so each call is logged; see :func:`logged`."""
+        positional_names, rest_name = _positional_names(func)
 
-        @functools.wraps(func)
-        def wrapper_logged(*args, **kwargs):
-            """Log call parameters/timing, invoke ``func``, finalize the log, and return its result."""
-            function_name = func.__name__
-            _this_frame = inspect.currentframe()
-            current_frame = _this_frame.f_back if _this_frame is not None else None
-            module_name = inspect.getfile(current_frame) if current_frame is not None else ""
-
+        def open_log(args: tuple, kwargs: Dict[str, Any], module_name: str) -> _FinalizedCall:
+            """Write the header and the start time of the call into its ``results_log``, which is added to ``kwargs`` when the caller passed none."""
+            names = {i: positional_names[i] if i < len(positional_names) else rest_name for i in range(len(args))}
             params = _call_params(args, kwargs, explicit_only, allowed_types)
-            if "results_log" not in kwargs:
-                kwargs["results_log"] = {}
-
-            results_log = kwargs["results_log"]
-            _fill_call_header(results_log, module_name, function_name, params, include_node_ip)
-            _record_session(results_log, kwargs)
+            results_log = kwargs.setdefault("results_log", {})
+            _fill_call_header(results_log, module_name, func.__name__, params, include_node_ip, names)
+            _record_session(results_log, {**{names[i]: value for i, value in enumerate(args)}, **kwargs})
 
             results_log["results"] = {"timing": {}}
             _init_clocks(results_log["results"]["timing"])
+            return _FinalizedCall(results_log, db_path)
 
-            try:
-                value = func(*args, **kwargs)
-            except Exception as exc:
-                # A failed call is exactly the one worth a log row; record the error and finalize
-                # before re-raising, otherwise the log silently contains successes only.
-                # Scrubbed: driver exception text routinely embeds the credential it failed with
-                # (psycopg2.OperationalError quotes the whole DSN, password included), and this
-                # string lands in a long-lived DB log table via finalize_function_log().
-                results_log["results"]["error"] = _redact_secrets(f"{type(exc).__name__}: {exc}")
-                raise
-            finally:
-                try:
-                    finalize_function_log(kwargs["results_log"], db_path=db_path)
-                except Exception:
-                    # An exception raised from a `finally` SUPERSEDES whatever was propagating, so a
-                    # transient DB/logging outage replaced every decorated call's real error with its
-                    # own -- and discarded the return value on the success path.
-                    logger.exception("finalize_function_log failed; the wrapped function's own result/exception is preserved")
-            return value
+        if inspect.iscoroutinefunction(func):
+
+            @functools.wraps(func)
+            async def wrapper_logged_async(*args: Any, **kwargs: Any) -> Any:
+                """Log call parameters/timing, await ``func``, finalize the log, and return its result."""
+                this_frame = inspect.currentframe()
+                caller = this_frame.f_back if this_frame is not None else None
+                if caller is not None and caller.f_code.co_flags & _AWAITING_FRAMES:
+                    module_name = inspect.getfile(caller)
+                else:
+                    module_name = inspect.unwrap(func).__code__.co_filename
+                with open_log(args, kwargs, module_name):
+                    return await func(*args, **kwargs)
+
+            return wrapper_logged_async
+
+        @functools.wraps(func)
+        def wrapper_logged(*args: Any, **kwargs: Any) -> Any:
+            """Log call parameters/timing, invoke ``func``, finalize the log, and return its result."""
+            this_frame = inspect.currentframe()
+            caller = this_frame.f_back if this_frame is not None else None
+            with open_log(args, kwargs, inspect.getfile(caller) if caller is not None else ""):
+                return func(*args, **kwargs)
 
         return wrapper_logged
 
@@ -515,7 +589,8 @@ def logged(
 
 class RedisHandler(Handler):
     """
-    Logs into redis
+    Logs into redis: every record is pushed to the front of the list ``LOG_DEST``, which now and then is cut to its ``LOG_SIZE`` newest entries.
+    With ``LOG_SIZE=None`` the list is never cut.
     """
 
     def __init__(
@@ -531,11 +606,13 @@ class RedisHandler(Handler):
 
     def emit(self, record):
         """Push the formatted log record onto the Redis list, occasionally trimming it to ``LOG_SIZE``."""
-        msg = self.format(record)
         try:
+            # Inside the try, as in the handlers of the standard library: a record with arguments that do not fit its message
+            # is reported by handleError and does not raise into the code that logged it.
+            msg = self.format(record)
             self.rc.lpush(self.LOG_DEST, msg)
-            if random() < 0.1:  # nosec B311 - probabilistic sampling to occasionally trim the redis log list, not a security/crypto use
-                self.rc.ltrim(self.LOG_DEST, 0, self.LOG_SIZE)
+            if self.LOG_SIZE and random() < 0.1:  # nosec B311 - probabilistic sampling to occasionally trim the redis log list, not a security/crypto use
+                self.rc.ltrim(self.LOG_DEST, 0, self.LOG_SIZE - 1)  # the end index is inclusive
                 print("logging list trimmed!")  # noqa: T201 -- inside logging.Handler.emit(); calling back into the logging module here risks re-entrant recursion if this handler is attached broadly (e.g. root logger)
         except Exception:
             self.handleError(record)
@@ -610,6 +687,9 @@ def log_throttle(key: str, min_interval: float = 60.0) -> bool:
     The ``else`` branch matters: throttling should quieten a stream, not destroy it, and a debug
     line keeps the full history available to anyone who turns the level up.
 
+    Take keys from a small set, such as a call site and the kind of failure: a key is remembered for the life of the process, since forgetting one
+    would let a ``ONCE`` message appear again. A key made from an id or from user input adds an entry for every value.
+
     Monotonic rather than wall-clock, so a clock step cannot open the window early or hold it shut.
     Thread-safe; the whole check-and-stamp happens under one lock, because doing it in two steps is
     how a "once a minute" guard fires N times a minute under load.
@@ -633,8 +713,9 @@ def log_throttled(logger: logging.Logger, key: str, level: int, msg: str, *args:
     """Log at most ``max_count`` times per distinct ``key``, then stay silent for that key (the last allowed line is followed by a suppression notice).
 
     The count-based sibling of :func:`log_throttle`, for a per-iteration ``logger.warning(...)`` in a hot loop whose first few occurrences carry the
-    signal and whose rest is spam. ``key`` names the call site (and the failure shape), not the per-iteration payload; distinct keys count
-    independently and share the lock and the reset of :func:`log_throttle`. ``exc_info=True`` keeps the traceback on the surfaced occurrences.
+    signal and whose rest is spam. ``key`` names the call site (and the failure shape), not the per-iteration payload: the count of a key is kept for
+    the life of the process. Distinct keys count independently and share the lock and the reset of :func:`log_throttle`. ``exc_info=True`` keeps the
+    traceback on the surfaced occurrences.
     """
     with _log_throttle_lock:
         n = _log_throttle_counts.get(key, 0)
