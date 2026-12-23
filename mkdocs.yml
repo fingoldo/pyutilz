@@ -7,12 +7,13 @@ repo_name: fingoldo/pyutilz
 copyright: Copyright &copy; Anatoly Alexeev — MIT License
 
 docs_dir: docs
+watch:
+  - README.md
 
 # Fail the build on any MkDocs warning -- a nav entry pointing at a missing file, a broken
 # internal link, or an unrecognised config key. Default is strict: false, i.e. warn-and-exit-0,
 # which made docs.yml's per-PR "validation" run structurally incapable of catching a renamed or
-# mistyped page (it would just ship a 404 on the published site). All five nav targets currently
-# resolve, so this is a no-cost ratchet (2026-09-02 audit).
+# mistyped page (it would just ship a 404 on the published site).
 strict: true
 
 theme:
@@ -55,6 +56,11 @@ markdown_extensions:
   - pymdownx.superfences
   - pymdownx.inlinehilite
   - pymdownx.details
+  # index.md takes the badges, the introduction, the installation and the security notes from README.md, where each of them stands between two markers.
+  # A copy of them here had other extras, other badges and another list of core packages than the README. A missing marker or file fails the build.
+  - pymdownx.snippets:
+      base_path: ["."]
+      check_paths: true
 
 nav:
   - Home: index.md
@@ -63,3 +69,4 @@ nav:
       - Unified LLM provider interface: guides/llm_providers.md
       - Kernel tuning cache: guides/kernel_tuning_cache.md
       - Safe pickle & sidecar verification: guides/safe_pickle.md
+      - CI badges: guides/ci_badges.md

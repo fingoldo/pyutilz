@@ -23,9 +23,9 @@ print(p.last_call_summary())
 Every provider exposes the same core surface:
 
 - `generate(prompt, system=None, **kwargs)` — a single completion.
-- `generate_json(...)` — JSON output. Passing `json_schema=` to `generate()`, `generate_stream()` or `generate_json()` sends `response_format={"type": "json_schema", ..., "strict": true}`, which CONSTRAINS generation (a closed enum becomes impossible to violate) rather than merely asking the model for valid JSON. `supports_json_schema()` advertises the capability: `False` on the base class, so Anthropic, Gemini and Claude Code report `False`; `True` for the OpenAI-compatible endpoints (`openai`, `deepseek`, `xai`); a per-model catalogue check on OpenRouter, which requires `structured_outputs` in the model's `supported_parameters` and returns `False` on an unknown model or a catalogue failure rather than claim a guarantee it cannot verify. A model without support degrades to plain JSON mode with a warning so a mixed-model sweep stays runnable — check `last_json_schema_applied` after the call to learn whether the guarantee actually held, since the degraded path still returns JSON that just is not schema-enforced.
+- `generate_json(...)` — JSON output. Passing `json_schema=` to `generate()`, `generate_stream()` or `generate_json()` sends `response_format={"type": "json_schema", ..., "strict": true}`, which CONSTRAINS generation (a closed enum becomes impossible to violate) rather than merely asking the model for valid JSON. `supports_json_schema()` advertises the capability: `True` for `openai`, `deepseek`, `xai` and `gemini`; it depends on the model for `anthropic`; `False` for `claude-code`; a per-model catalogue check on OpenRouter, which requires `structured_outputs` in the model's `supported_parameters` and returns `False` on an unknown model or a catalogue failure rather than claim a guarantee it cannot verify. A model without support degrades to plain JSON mode with a warning so a mixed-model sweep stays runnable — check `last_json_schema_applied` after the call to learn whether the guarantee actually held, since the degraded path still returns JSON that just is not schema-enforced.
 - `get_account_credits()` — native only for OpenRouter and DeepSeek (both expose a real balance endpoint); every other provider raises `NotImplementedError`.
-- `check_account_limits()` — native dedicated-endpoint support only for OpenRouter; Anthropic and DeepSeek fall back to captured `anthropic-ratelimit-*` / `x-ratelimit-*` response headers (populated after at least one `generate()` call); OpenAI, xAI, and Gemini raise `NotImplementedError` by design, even though OpenAI/xAI already capture the same rate-limit headers internally for other purposes; Claude Code shells out to the CLI and has no HTTP headers to capture.
+- `check_account_limits()` — asks a dedicated endpoint only on OpenRouter. Anthropic, OpenAI, xAI and DeepSeek return the `anthropic-ratelimit-*` / `x-ratelimit-*` headers of the last answer, and raise `NotImplementedError` before the first `generate()` call. Gemini always raises it. Claude Code asks the CLI.
 
 `generate_stream(...)` — token streaming with usage tracking preserved across the stream, not just on the final chunk — is available on the OpenAI-compatible providers (`openai`, `deepseek`, `xai`, `openrouter`). `anthropic`, `gemini`, and `claude-code` don't implement it yet.
 
@@ -35,7 +35,7 @@ Every provider exposes the same core surface:
 
 ## OpenRouter health-aware model selection
 
-OpenRouter aggregates many upstream models behind one API, and upstream health varies. `list_openrouter_models()` does a two-stage lookup — an offline catalogue pass, then a concurrent live `/endpoints` health check — to drop degraded upstreams and rank by live latency:
+OpenRouter aggregates many upstream models behind one API, and upstream health varies. `list_openrouter_models()` does a two-stage lookup — an offline catalogue pass, then a concurrent live `/endpoints` health check — to drop degraded upstreams. `sort_by` orders the rows by `input_price`, `output_price`, `context`, `name`, `uptime`, `latency` or `throughput`; without it they keep the order of the catalogue. The cheapest healthy model:
 
 ```python
 from pyutilz.llm import list_openrouter_models
@@ -43,7 +43,7 @@ from pyutilz.llm import list_openrouter_models
 rows = list_openrouter_models(
     name_contains="claude",
     max_input_per_1m=1.0,
-    sort_by="uptime",
+    sort_by="input_price",
     min_uptime=0.99,
 )
 top = rows[0]

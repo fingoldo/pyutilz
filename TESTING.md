@@ -41,8 +41,8 @@ way to drop them while iterating. The `gpu` marker is deselected in CI (no GPU r
 
 `tests/test_meta/` is a static-check suite catching package-level
 drift without exercising runtime behaviour. Wired into
-`.pre-commit-config.yaml`, so configuration regressions are caught at
-commit time. Selected entries:
+`.pre-commit-config.yaml`, so configuration regressions are caught before
+a push. Selected entries:
 
 | Test                                    | Polices                                                                                                                                              |
 | --------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -59,12 +59,11 @@ commit time. Selected entries:
 | `test_logger_lazy_formatting.py`        | Logger calls use `%`-style formatting (lazy) instead of f-strings (eager) so messages aren't formatted when level is disabled.                       |
 | `test_deferred_drift.py`                | Counts every `_USER_DEFERRED_*` whitelist across the meta-test suite. Fails when a whitelist grows; refresh via `--refresh-debt-baseline`.           |
 | `test_shared_checks_wired.py`           | Runs the cross-project checks py-ci-shared already ships: 1000-LOC module budget over `src/` **and** `tests/`, per-job CI `timeout-minutes`, reviewed `continue-on-error`, entry-point resolvability, markdown-link targets, git-dependency pinning, CI reachability of every `tests/` subdir. |
-| `test_scanner_positive_and_negative_cases.py` | Every registered `code_audit` scanner has both a test asserting a non-empty result and one asserting an empty result; exemptions need a written reason and go stale loudly. |
 | `test_code_audit_tests_baseline.py`      | Points the TEST-QUALITY scanners at `tests/` itself — `nondiscriminating_test` and `source_text_assertion` included, so a test that asserts nothing, or asserts against source text instead of behaviour, fails here. Every baseline entry carries a written per-entry justification in the module docstring. |
 | `test_no_module_reload.py`               | Requires every `importlib.reload()` and `sys.modules` pop or delete under `tests/` to restore the module in its own scope (shared gate), and bans unreviewed bare `sys.modules[...] = ...` writes — the three routes that split module identity or leave a stub package visible to the rest of the process. |
 | `test_gate_integrity.py`                | Every blocking gate's scope narrowing carries a written reason; mypy runs through a wrapper that requires its completion line, not just exit 0; the CI coverage floor equals `[tool.coverage.report] fail_under`. |
 | `test_prose_numeric_claims.py`          | Counted facts in prose (alias count, provider count, mypy source-file count) are computed, not typed. Rewording a claim's anchor is itself a failure. |
-| `test_docs_inventory_parity.py`         | Extras-group descriptions match `[project.optional-dependencies]`; documented paths and pytest markers exist; every shipped module appears in some orientation doc (warn). |
+| `test_docs_inventory_parity.py`         | The core packages, the extras, the environment variables and the pytest markers in the texts are those of `pyproject.toml` and of the code; the modules, test files, paths and extras that they name exist; every guide is in the navigation of the site; every shipped module appears in some orientation doc (warn). |
 
 Each meta-test exposes one or both whitelists at file scope:
 
@@ -83,9 +82,11 @@ so a test that needs them runs only where py-ci-shared is installed or found thr
 Live tests (`tests/test_llm_live.py`) hit real provider APIs and cost a
 fraction of a cent per run. Setup:
 
-1. Copy `.env.example` to `.env` and fill in the keys you have. Per-provider
-   fixtures skip individually when a key is missing, so contributors with
-   a subset of accounts still get partial coverage.
+1. Copy `.env.example` to `.env` and fill in the keys you have, and set
+   `PYUTILZ_LLM_ENV_FILE=.env`: without it no file is read, only the
+   environment. Per-provider fixtures skip individually when a key is
+   missing, so contributors with a subset of accounts still get partial
+   coverage.
 2. Run `pytest --run-live tests/test_llm_live.py`. Each test asserts
    `assert_under_budget` ($0.005 cap by default) so an accidental huge
    prompt fails the test rather than burning credits.
@@ -95,39 +96,16 @@ pre-commit hook blocks accidental commits of API keys to source files.
 
 ## Test layout
 
-Most test files sit flat at `tests/` root; four subfolders exist for a real reason:
-`tests/code_audit/`, `tests/performance/kernel_tuning/`, `tests/stats/`, and `tests/system/` group tests for source
-subpackages that were split into multiple files (`performance/kernel_tuning/*`, `stats/*`,
-`system/gpu_dispatch.py` + `system/system/*`) — one test-file-per-source-file would otherwise
-scatter closely-related coverage across many flat-root files. New tests for those three source
-areas go in the matching subfolder; everything else (including the rest of `system/` —
-`monitoring.py`, `parallel.py`, `distributed.py` — which predate this convention and stayed at
-flat-root for historical reasons) goes at `tests/` root as `test_<module_name>.py`.
+A new test file goes into the subfolder of the subpackage it tests: `tests/web/test_relay.py` for a module of
+`src/pyutilz/web/`, `tests/performance/kernel_tuning/` for the kernel tuning. Many older files sit at the
+`tests/` root as `test_<module_name>.py`; look there too before you add a test. `tests/test_meta/` holds the
+static checks above, and `tests/code_audit/` the tests that tie the `code_audit` scanners of py-ci-shared to
+this repository; the tests of the scanners themselves are in that repository, next to them. Helpers that
+several test files share are modules named `tests/*_support.py`.
 
-`tests/code_audit/` mirrors the code_audit scanner package of py-ci-shared one-for-one: one `test_<family>.py` per
-scanner family, named after the source module it exercises (`test_mutable_defaults.py` for
-`mutable_defaults.py`), plus a few files named after an audit wave rather than a scanner
-(`test_audit_20260903_scanner_fixes_a_l.py`) where the wave's fixes landed as one reviewed set and
-each test names the finding it pins. It was carved out of a single 11306-line flat-root
-test_code_audit file — the production side of the same feature had already been split into
-one module per scanner to respect CLAUDE.md's module-size rule, while the test side had not.
-Fixtures used by more than one family (`_write`, and the snippet builders shared across waves)
-live in `tests/code_audit/_helpers.py`; a new scanner gets a new `test_<family>.py`, never an
-append to an unrelated one.
-
-Two meta-tests hold that structure in place:
-
-- `tests/test_meta/test_shared_checks_wired.py::test_no_new_file_over_1k_loc` applies the
-  1000-LOC module budget to `tests/` as well as `src/`. The files already over the limit are
-  grandfathered at their measured size in `_loc_over_1k_baseline.json` with zero growth slack, so
-  they may shrink but not grow, and no new oversized file may be added on either side. Refresh
-  the baseline (`--refresh-loc-budget-baseline`) only after a real split or shrink.
-- The scanner-cases meta-test, now in the py-ci-shared repository (its `tests/code_audit` directory, next to the scanners it checks), enforces, for every scanner in
-  `get_scanners()`, that some test asserts a NON-empty result (the scanner fires on the defect)
-  and some test asserts an EMPTY one (it stays silent on clean input). Both are read statically
-  out of the test sources. A scanner that genuinely cannot have a clean case goes in that file's
-  `_NO_CLEAN_CASE_POSSIBLE` with a written reason; the dict is empty today, and a third test
-  fails if an entry there goes stale.
+`tests/test_meta/test_shared_checks_wired.py::test_no_new_file_over_1k_loc` applies the 1000-LOC module
+budget to `tests/` as well as `src/`. `_loc_over_1k_baseline.json` could list files that are allowed to be
+longer; it is empty, so split a file that grows past the limit.
 
 `_extra`/`_extra2`/`_extra3` suffixes on some files (e.g. `test_system_extra3.py`,
 `test_pandaslib_extra2.py`) mark tests added later to close a specific coverage gap in the base
@@ -147,7 +125,7 @@ belongs to one of the three surfaces above, never to that plugin.
 ## Commit and push hooks
 
 ```bash
-pip install pre-commit vulture && pre-commit install
+pip install pre-commit vulture yamllint uv interrogate deptry && pre-commit install
 ```
 
 This installs both stages. The push hooks also need `host_gate_lock`, once per machine; the setup
@@ -171,10 +149,8 @@ other gate too (Black, ruff, bandit, vulture, deptry) and is not the cheaper opt
 
 `pip-audit --desc` (the default text formatter) crashes with `UnicodeEncodeError`
 on a Windows console using the cp1251 codepage -- some CVE descriptions contain
-Unicode arrows the console can't encode. No GitHub Actions workflow runs pip-audit at all --
-its only wiring in this repo is the advisory, warn-only `.pre-commit-config.yaml` hook -- so a
-developer's console is the only place it ever runs, and on this project's reference box that is
-the Windows console this note is about. Run it locally, writing JSON instead of printing text:
+Unicode arrows the console can't encode. The `pip-audit` workflow runs it on Linux, where this does
+not happen. To run it locally, write JSON instead of printing text:
 
 ```bash
 pip-audit --desc -f json -o pip-audit-report.json

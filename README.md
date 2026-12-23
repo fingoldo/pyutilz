@@ -1,5 +1,6 @@
 # pyutilz
 
+<!-- --8<-- [start:badges] -->
 [![CI](https://github.com/fingoldo/pyutilz/actions/workflows/ci.yml/badge.svg?branch=master&event=push)](https://github.com/fingoldo/pyutilz/actions/workflows/ci.yml?query=branch%3Amaster)
 [![MyPy](https://github.com/fingoldo/pyutilz/actions/workflows/mypy-full.yml/badge.svg?branch=master&event=push)](https://github.com/fingoldo/pyutilz/actions/workflows/mypy-full.yml?query=branch%3Amaster)
 [![Black](https://github.com/fingoldo/pyutilz/actions/workflows/black-filtered.yml/badge.svg?branch=master&event=push)](https://github.com/fingoldo/pyutilz/actions/workflows/black-filtered.yml?query=branch%3Amaster)
@@ -8,41 +9,50 @@
 [![pre-commit](https://img.shields.io/badge/pre--commit-enabled-brightgreen?logo=pre-commit)](https://github.com/pre-commit/pre-commit)
 [![Python 3.8-3.15](https://img.shields.io/badge/python-3.8%20%7C%203.9%20%7C%203.10%20%7C%203.11%20%7C%203.12%20%7C%203.13%20%7C%203.14%20%7C%203.15-blue.svg)](https://github.com/fingoldo/pyutilz)
 [![types: py.typed](https://img.shields.io/badge/types-py.typed-blue.svg)](https://peps.python.org/pep-0561/)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://github.com/fingoldo/pyutilz/blob/master/LICENSE)
 [![docs](https://github.com/fingoldo/pyutilz/actions/workflows/docs.yml/badge.svg?branch=master&event=push)](https://fingoldo.github.io/pyutilz/)
 [![pandas](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/fingoldo/pyutilz/badges/pandas.json)](https://github.com/fingoldo/pyutilz/actions/workflows/pandas-matrix.yml)
 [![polars](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/fingoldo/pyutilz/badges/polars.json)](https://github.com/fingoldo/pyutilz/actions/workflows/polars-matrix.yml)
 [![CodeQL](https://github.com/fingoldo/pyutilz/actions/workflows/codeql.yml/badge.svg?branch=master&event=push)](https://github.com/fingoldo/pyutilz/actions/workflows/codeql.yml?query=branch%3Amaster)
+<!-- --8<-- [end:badges] -->
 
-A Python utilities library covering data-frame ops, databases, web/cloud, system monitoring, parallelism, and a unified async LLM-provider interface. The core installs nine hard dependencies -- `orjson`, `numba`, `numpy`, `joblib`, `portalocker`, `psutil`, `pandas`, `tqdm`, `pympler` (plus `tomli` below Python 3.11) -- because `pyutilz.core.pythonlib` and `pyutilz.system.system`, the modules nearly every other subpackage imports, use them unconditionally at import time; `pyproject.toml` records the rationale per dependency. Everything heavier than that (scipy, Pillow, selenium, the cloud SDKs, the LLM SDKs, spaCy, ...) is opt-in through an extras group, so you install only the domains you actually use.
+<!-- --8<-- [start:introduction] -->
+A Python utilities library covering data-frame ops, databases, web/cloud, system monitoring, parallelism, and a unified async LLM-provider interface. The core installs only what `pyutilz.core.pythonlib` and `pyutilz.system.system`, the modules nearly every other subpackage imports, need at import time (see the first row of the table below); `pyproject.toml` records the reason for each package. Everything heavier than that (scipy, Pillow, selenium, the cloud SDKs, the LLM SDKs, spaCy, ...) is opt-in through an extras group, so you install only the domains you actually use.
+<!-- --8<-- [end:introduction] -->
 
 ## Installation
 
-```bash
-pip install pyutilz[all,dev]          # full install (recommended -- see the note below)
+<!-- --8<-- [start:installation] -->
+There is no release on PyPI yet, so install from the repository:
 
-pip install pyutilz                   # core only: orjson, numba, numpy, joblib, portalocker, psutil, pandas, tqdm, pympler
-pip install pyutilz[dataframes]       # pandas + pyarrow + polars
-pip install pyutilz[polars-ds]        # polars + polars-ds (Python 3.9+ only), for the feature builders of data.polarslib
-pip install pyutilz[database]         # SQLAlchemy + psycopg2 + pymysql + redis + filelock
-pip install pyutilz[web]              # selenium + undetected-chromedriver + requests + curl-cffi + setuptools (Python 3.12+ only)
-pip install pyutilz[cloud]            # boto3 + google-cloud-storage
-pip install pyutilz[nlp]              # spacy (>=3.10 only) + nltk + tiktoken + jellyfish + beautifulsoup4 + inflect + emoji-data-python
-pip install pyutilz[llm]              # anthropic + google-genai (>=1.51, Python 3.10+ only) + httpx + tenacity + pydantic + pydantic-settings + tiktoken + backports-zoneinfo (Python 3.8 only)
-pip install pyutilz[system]           # scipy + Pillow + py-cpuinfo + GPUtil + xmltodict + jellyfish + setuptools (Python 3.12+ only)
-pip install pyutilz[stats]            # documented empty alias -- pyutilz.stats needs only core numpy
-pip install pyutilz[speedups]         # empty alias kept for install compatibility -- orjson is already a core dependency
-pip install pyutilz[dash]             # flask + dash + dash-bootstrap-components (pyutilz.dev.dashlib)
-pip install pyutilz[prefect]          # prefect, requests (pyutilz.system.scheduling.prefect)
-pip install pyutilz[tensorflow]       # tensorflow (system.parallel.set_tf_gpu only)
-pip install pyutilz[gpu]              # cupy -- see the caveat below
-pip install pyutilz[docs]             # mkdocs-material, to build this documentation site
-pip install pyutilz[dev]              # pydantic + pytest + pytest-cov + pytest-benchmark + pytest-asyncio + pytest-instafail + pytest-progress + pytest-timeout + pytest-xdist + pytest-randomly + hypothesis + jinja2 + ruff + black + mypy + bandit + sqlglot
+```bash
+pip install "pyutilz[all] @ git+https://github.com/fingoldo/pyutilz"       # the core and the extras of [all]
+pip install "pyutilz[web,llm] @ git+https://github.com/fingoldo/pyutilz"   # the core and the extras you name
+pip install "pyutilz @ git+https://github.com/fingoldo/pyutilz"            # the core alone
 ```
 
-`[all]` = `pandas,polars,database,web,cloud,nlp,llm,system,stats,speedups`. It deliberately leaves out five
-groups, so `pip install pyutilz[all]` canNOT import `pyutilz.dev.dashlib` or
-`pyutilz.system.scheduling.prefect` -- add the extra explicitly (`pip install "pyutilz[all,dash]"`):
+| Extra | What it installs |
+| --- | --- |
+| none | the core: numba, numpy, pandas, joblib, portalocker, threadpoolctl, psutil, tqdm, pympler, orjson (below Python 3.13), msgspec (from Python 3.13 on), tomli (below Python 3.11) |
+| `[dataframes]` | pandas, pyarrow, polars |
+| `[polars-ds]` | polars, polars-ds (from Python 3.9 on); for the feature builders of `data.polarslib` |
+| `[database]` | SQLAlchemy, psycopg2, pymysql, redis, filelock |
+| `[web]` | selenium, undetected-chromedriver, requests, curl-cffi, setuptools (from Python 3.12 on) |
+| `[cloud]` | boto3, google-cloud-storage |
+| `[nlp]` | spacy (from Python 3.10 on), nltk, tiktoken, jellyfish, beautifulsoup4, inflect, emoji-data-python |
+| `[llm]` | anthropic, google-genai (from Python 3.10 on), httpx, tenacity, pydantic, pydantic-settings, tiktoken, backports-zoneinfo (Python 3.8 only) |
+| `[system]` | scipy, Pillow, py-cpuinfo, GPUtil, xmltodict, jellyfish, setuptools (from Python 3.12 on) |
+| `[speedups]` | orjson on every Python version; the core has it below 3.13 only |
+| `[stats]` | nothing: `pyutilz.stats` needs only the core |
+| `[dash]` | flask, dash, dash-bootstrap-components; for `pyutilz.dev.dashlib` |
+| `[prefect]` | prefect, requests; for `pyutilz.system.scheduling.prefect` |
+| `[tensorflow]` | tensorflow; for `system.parallel.set_tf_gpu` alone |
+| `[gpu]` | cupy; see the note below |
+| `[docs]` | mkdocs-material; to build the documentation site |
+| `[dev]` | pydantic, pytest, pytest-cov, pytest-benchmark, pytest-asyncio, pytest-instafail, pytest-progress, pytest-timeout, pytest-xdist, pytest-randomly, hypothesis, jinja2, ruff, black (from Python 3.10 on), mypy (from Python 3.10 on), bandit, sqlglot (from Python 3.9 on) |
+
+`[all]` = `pandas,polars,database,web,cloud,nlp,llm,system,stats,speedups`. It leaves out the groups below, so it does not bring what `pyutilz.dev.dashlib` or
+`pyutilz.system.scheduling.prefect` need; name such an extra as well (`pyutilz[all,dash]`):
 
 - `[dash]` -- a whole flask/dash web-server stack for one notebook-dashboard helper.
 - `[prefect]` -- a full workflow-orchestration runtime with a large transitive tree.
@@ -61,12 +71,13 @@ git clone https://github.com/fingoldo/pyutilz.git
 cd pyutilz
 pip install -e ".[all,dev]"
 pip install -r requirements-dev.txt   # py-ci-shared -- a git checkout, so it cannot live in [dev]
-pip install pre-commit vulture        # not declared in any extras group; the hooks need both
+pip install pre-commit vulture yamllint uv interrogate deptry   # the hooks run them; no extras group declares them
 pre-commit install                    # the push hooks need one more package, see CONTRIBUTING.md
 pytest
 ```
 
 Requires Python 3.8+. Tested on 3.8 through 3.15.
+<!-- --8<-- [end:installation] -->
 
 ## Modules
 
@@ -80,15 +91,18 @@ Requires Python 3.8+. Tested on 3.8 through 3.15.
 | `pyutilz.system`     | System/hardware introspection, monitoring with timeouts, parallel execution, distributed coordination, `gpu_dispatch` backend selection, `resilience` retry/circuit-breaker/dead-letter queue, async `single_flight_cache`, `cli_logging`, hot-reloadable TOML `config` |
 | `pyutilz.performance`| Per-host `KernelTuningCache` for dispatching CUDA/numba/cupy kernel variants |
 | `pyutilz.text`       | String processing, Numba-accelerated similarity, AI-text humanisation, NLP tokenisers, `secrets_scrub` redaction of credentials in logs/tracebacks |
-| `pyutilz.dev`        | Logging, benchmarking, dashboards, Jupyter helpers, meta-test utilities, LLM-output preservation helpers (`attempt_archive`, `persistence_sweep`, `blast_radius`), AST-based `code_audit` bug-class scanner + CLI (108 scanners; `python -m pyutilz.dev.code_audit --list-checks` prints the catalogue generated from the registry, marking opt-in checks -- `get_scanners()` / the CLI's `--check` choices are the authoritative list, no prose enumeration is complete), `ci_log_analyzer`, `freevar_analysis` refactor planner, `signature_models` (strict pydantic models generated from a callable's signature + a drift check) |
+| `pyutilz.dev`        | Logging, benchmarking, dashboards, Jupyter helpers, LLM-output preservation helpers (`attempt_archive`, `persistence_sweep`, `blast_radius`), `ci_log_analyzer`, `freevar_analysis` refactor planner, `signature_models` (strict pydantic models generated from a callable's signature + a drift check). The `code_audit` scanners and the meta-test utilities have moved to [py-ci-shared](https://github.com/fingoldo/py-ci-shared) |
 | `pyutilz.llm`        | Unified async interface across Anthropic, OpenAI, Google Gemini, DeepSeek, xAI Grok, OpenRouter, Claude Code |
 | `pyutilz.stats`      | Numba-jitted normality testing (D'Agostino K², Anderson-Darling) |
 
 ## Quick examples
 
 **Shrink a DataFrame's memory** — auto-downcast every column to the
-narrowest type that holds the data without precision loss; typical
-50-80% reduction on real-world tabular data (measured 2026-09-02):
+narrowest type that fits; typical 50-80% reduction on real-world tabular
+data (measured 2026-09-02). Whole numbers never change. A float column
+becomes `float32` when its values survive as decimals of up to 8 digits:
+`0.1` is then stored as the `float32` nearest to it. Pass
+`exact_float_roundtrip=True` to keep every value to the last bit:
 
 ```python
 from pyutilz.data.pandaslib import optimize_dtypes
@@ -132,11 +146,10 @@ print(p.last_call_summary())
 
 Streaming preserves token-usage tracking. `get_account_credits()` works
 natively for OpenRouter and DeepSeek only; other providers raise
-`NotImplementedError`. `check_account_limits()` is native for OpenRouter,
-falls back to captured `anthropic-ratelimit-*` / `x-ratelimit-*` response
-headers for Anthropic and DeepSeek, and raises `NotImplementedError` by
-design for OpenAI/xAI/Gemini regardless of any headers already captured
-(Claude Code shells out to the CLI, no HTTP headers to capture at all).
+`NotImplementedError`. `check_account_limits()` asks an endpoint of
+OpenRouter. For Anthropic, OpenAI, xAI and DeepSeek it returns the
+rate-limit headers of the last answer, and raises `NotImplementedError`
+before the first one. Gemini always raises it, and Claude Code asks the CLI.
 
 **Pricing tiers.** Cache writes and long-context tiers go through one mechanism in `pyutilz.llm._pricing`: a
 `Pricing` record carries an optional `cache_write` rate and an optional `LongContextTier` (prompt threshold plus
@@ -152,17 +165,18 @@ catalogue per served model.
 
 **OpenRouter health-aware model selection** — two-stage lookup
 (offline catalogue → concurrent live `/endpoints` health check) drops
-degraded upstreams and ranks by live latency. Stage-2 is auth-gated
-but not billed:
+degraded upstreams and adds live uptime, latency and throughput to each row.
+`sort_by` orders the rows by a price or by one of these; without it they
+keep the order of the catalogue. Stage-2 is auth-gated but not billed:
 
 ```python
 from pyutilz.llm import list_openrouter_models
 
-# Cheapest healthy Claude variant under $1/1M input, sorted by uptime.
+# Cheapest healthy Claude variant under $1/1M input.
 rows = list_openrouter_models(
     name_contains="claude",
     max_input_per_1m=1.0,
-    sort_by="uptime",
+    sort_by="input_price",
     min_uptime=0.99,
 )
 top = rows[0]
@@ -260,15 +274,15 @@ index = SentenceSimilarityIndex(candidates=tokenised, parallel=True)
 scores = index.query("query string here".split())
 ```
 
-**Parallel apply, RAM-aware worker count** — picks how many processes
-fit without OOM-ing the box, then runs the pool with proper exception
-propagation:
+**Parallel apply, RAM-aware worker count** — one process per physical
+core, or fewer when the free memory does not hold that many of the size
+you name; then runs the pool with proper exception propagation:
 
 ```python
 from pyutilz.system.system import get_max_affordable_workers_count
 from pyutilz.system.parallel import applyfunc_parallel
 
-n = get_max_affordable_workers_count(reservedCores=1)
+n = get_max_affordable_workers_count(reservedCores=1, ram_per_worker_gb=4)
 # iterable is a list of per-call arg tuples (passed to func via starmap);
 # return_dataframe=False for scalar/list results (True concatenates
 # per-call pandas Series/DataFrame results instead).
@@ -297,7 +311,7 @@ info = get_system_info(
 from pyutilz.performance.kernel_tuning import KernelTuningCache, hw_fingerprint
 
 cache = KernelTuningCache.load_or_create()
-print(hw_fingerprint())                # "cpu_intel-i7-9700k_gpu_gtx-1050-ti_cc6.1"
+print(hw_fingerprint())                # processor, GPU, driver and library versions: "cpu_intel-core-i7-7700hq_p4l8_f28_gpu_nvidia-geforce-gtx-1050-ti_cc6.1_..."
 
 # Project-side tuner emits per-region winners; pyutilz only stores them.
 cache.update("joint_hist_batched", axes=["n_samples", "joint_size"], regions=[
@@ -347,16 +361,48 @@ table = validate_sql_identifier(user_input)             # raises on injection
 rows = safe_execute("SELECT * FROM {} WHERE id = %s".format(table), (user_id,))  # table formatted in AFTER validation; only the value goes through the placeholder
 ```
 
+## Environment variables
+
+All of them are optional. Set them before Python starts: some are read only once, when a module is imported. Switches take `1`, `true`, `yes` or `on`.
+
+| Variable | Default | What it does |
+| --- | --- | --- |
+| `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `DEEPSEEK_API_KEY`, `XAI_API_KEY`, `OPENROUTER_API_KEY` | | The key of each LLM provider, unless the provider is created with a key of its own; read at that moment. |
+| `PYUTILZ_LLM_ENV_FILE` | | A file with these keys. The environment comes first, and a `.env` in the working directory is not read unless it is named here. |
+| `PYUTILZ_LLM_SETTINGS_TTL_SECONDS` | 60 | How long the keys that were read are used before they are read again. |
+| `PYUTILZ_LLM_MAX_RETRIES` | 50 | Attempts per LLM call; 0 sets no limit. |
+| `PYUTILZ_LLM_MAX_CALL_SECONDS` | 7200 | No new attempt starts after this time; 0 sets no limit. |
+| `PYUTILZ_LLM_MAX_CONSECUTIVE_TIMEOUTS` | 3 | A call gives up after this many read timeouts in a row; 0 sets no limit. |
+| `PYUTILZ_LLM_BILLING_GRACE_SECONDS` | 300 | How long a call is repeated while the account has no credit (HTTP 402). |
+| `PYUTILZ_LLM_PROVIDER_CACHE_MAX_SIZE` | 128 | How many providers `get_llm_provider` keeps for reuse. |
+| `PYUTILZ_OR_CATALOGUE_TTL_SECONDS` | 300 | How long the model catalogue of OpenRouter is used before it is fetched again. |
+| `PYUTILZ_TOKEN_ENCODING_CACHE_MAX_SIZE` | 256 | How many models the token counter remembers the encoding of. |
+| `PYUTILZ_ALLOW_UNVERIFIED_PICKLE` | off | Loads a pickle that has no `.sha256` file beside it; read on each load. See the [safe pickle guide](docs/guides/safe_pickle.md). |
+| `PYUTILZ_DISABLE_GPU` | off | Kernel decisions are looked up and stored as for a machine without a GPU. An empty `CUDA_VISIBLE_DEVICES` does the same. |
+| `PYUTILZ_KERNEL_CACHE_DIR` | `~/.pyutilz/kernel_tuning` | Where the measured kernel decisions are kept. |
+| `PYUTILZ_KERNEL_DISABLE_SWEEP` | off | Never measures: a kernel without a stored decision runs its fallback. |
+| `PYUTILZ_KERNEL_SWEEP_START_DELAY` | 10 | Seconds before a measurement in the background starts. |
+| `PYUTILZ_KERNEL_SWEEP_HW_BUSY` | 0.4 | The load of the CPU or GPU, from 0 to 1, above which such a measurement waits; a value above 1 never waits. |
+| `PYUTILZ_KERNEL_SWEEP_IDLE_MAX_WAIT` | 120 | The longest such wait in seconds; then it measures anyway. |
+| `PYUTILZ_KERNEL_SWEEP_BUDGET_SEC` | 1800 | Seconds after which another process may take over a measurement that has not finished. |
+| `PYUTILZ_KERNEL_REMOTE` | | `s3://bucket/prefix`: share the decisions between machines with the same hardware. |
+| `PYUTILZ_KERNEL_REMOTE_CONNECT_TIMEOUT`, `PYUTILZ_KERNEL_REMOTE_READ_TIMEOUT` | 3, 5 | Seconds to wait for that store. |
+| `PYUTILZ_HW_FP_REFRESH` | off | Determines the hardware fingerprint again instead of reading the stored one, for example after a new GPU driver. |
+
 ## Security
 
+<!-- --8<-- [start:security] -->
 - Database operations use parameterised queries; `validate_sql_identifier`
   rejects identifiers that don't match `^[A-Za-z_][A-Za-z0-9_]*$`.
 - `subprocess` calls never pass `shell=True`.
 - Bandit (`bandit -ll`) and Vulture dead-code scans run as blocking
   gates both locally (pre-commit) and in CI, triaged to zero findings.
-- LLM API keys are read from `.env` via `pydantic-settings`; the file is
-  gitignored and a [detect-secrets](https://github.com/Yelp/detect-secrets)
-  pre-commit hook blocks accidental in-source commits.
+- LLM API keys come from the environment, or from the one file that
+  `PYUTILZ_LLM_ENV_FILE` names; a `.env` that happens to lie in the working
+  directory is not read. `.env` is gitignored, and a
+  [detect-secrets](https://github.com/Yelp/detect-secrets) pre-commit hook
+  blocks accidental in-source commits.
+<!-- --8<-- [end:security] -->
 
 ## Testing
 
@@ -382,7 +428,8 @@ pull-request process.
 ### Meta-test infrastructure
 
 - Standalone GitHub Actions workflow surfacing meta-test status as a
-  separate PR badge (currently runs only via pre-commit locally).
+  separate PR badge (CI runs the meta-tests inside its test job, so a
+  failure is red there without a name of its own).
 - Recurring auto-PR scanning every `_USER_DEFERRED_*` set across the
   meta-test suite, sorted by ease-of-fix.
 - Mutation testing on the meta-tests themselves to surface assertions

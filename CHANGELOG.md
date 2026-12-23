@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Behaviour change
 
+- `pyutilz.dev.code_audit` with its CLI and `pyutilz.dev.field_text_agreement` are gone; both live in py-ci-shared, as `py_ci_shared.code_audit` and `py_ci_shared.code_audit.field_text_agreement`.
+- `unserialize` and `load_file` refuse a pickle without a matching `.sha256` file beside it; `verify_sidecar=False` or `allow_unverified=True` reads it anyway.
+- `filemaker.init` refuses an `http://` address unless `allow_insecure_http=True`.
+- `read_config_file` and `write_config_file` call their encoding `base64`; the old name `xor` still works and logs a warning.
+- `XAIProvider` uses `grok-4.3` by default instead of `grok-4-1-fast-reasoning`, which xAI has retired.
+- `db.build_upsert_query` and `get_id_by_key_field_and_insert_if_needed` refuse raw SQL fragments among their arguments unless `raw_sql=True`.
 - `pandaslib.ensure_dataframe_float32_convertability` turns PyArrow-backed numbers into NumPy `float32` columns, which LightGBM accepts; it left them as `float32[pyarrow]`.
 - `pandaslib` functions that look for constant columns find none in a frame with fewer than two rows.
 - `pandaslib.showcase_df_columns` calls a constant column uninformative, and no longer a column whose values are all rare.
@@ -54,6 +60,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `system.get_max_affordable_workers_count(ram_per_worker_gb=...)` also limits the number of workers to what the free memory can hold.
 - Extra `polars-ds` for the Lempel-Ziv, correlation, regression and similar features of `polarslib`; it is not part of `all`, because some platforms have no wheel.
 - `core.atomic_write.replace_content` replaces the content of a file in one step and leaves its permissions as they are.
 - `web.proxy.ProxyRelay` opens a port on this machine in front of a proxy that wants a user name and a password.
@@ -78,8 +85,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `pyutilz.llm` Claude Code provider: the model's reasoning is now readable. The CLI path asks for `--thinking-display summarized` (CLI 2.1.296; the flag is hidden from `--help`), so the thinking blocks of its stream carry a SUMMARY of the reasoning instead of an empty string, and it is served as `last_reasoning_text` like every other provider's. This is the summary the CLI hands over, not the raw reasoning tokens. `ClaudeCodeProvider(thinking_display=...)` takes `summarized` (default), `omitted`, `highlights` or `None` (no flag, the old empty blocks); a CLI that rejects the flag is detected once per process and the call is repeated without it. The argv and the system-prompt temp file moved to `claude_code_cli.cli_argv` and `write_system_prompt_file` (the provider module was at its 1000-line budget); a failed prompt-file write now removes the file itself.
 - `pyutilz.llm` Claude Code provider, SDK backend: the reasoning summary is now readable there too. `_generate_sdk` passes `--thinking-display` (the same `thinking_display` knob, `None` = old behaviour, an older CLI that rejects the flag is remembered once per process and the call repeated without it) and serves the SDK `ThinkingBlock` text (its field is `thinking`, which the generic `.text` branch never read) as `last_reasoning_text`, blocks of several turns joined by a blank line. Measured live through the SDK backend: Sonnet 5.5 low 333 characters, medium 414, Haiku 5.5 low 427. The Track B sweep reaches the provider through this backend, and its attempt archive had stored `reasoning_text_absent` for calls billed 495 to 1157 reasoning tokens.
 
-- `dev` tree walks (`meta_test_utils` corpus, TODO-marker, repository-symbol and audit-document scans, `persistence_sweep.written_files`) go through one pruned walk, `dev._pruned_walk.iter_files_pruned`, which never enters `.claude` (Claude Code's agent worktrees, each a complete copy of the repository). `tests/test_meta/test_no_unpruned_tree_walk.py` fails a new `rglob`/`os.walk` in `src/pyutilz` that neither uses it nor carries `# walk-ok: <reason>`.
-
+- `dev.persistence_sweep.written_files` and `dev.reflow_prose` do not look into `.claude`, which holds copies of the repository.
 - `pyutilz.llm`: the OpenRouter speech client (`OpenRouterSpeech`, `SpeechRequest`, `SpeechResult`, `SpeechAccounting`, `SpeechError`, `SpeechInputError`) is re-exported lazily from the package; the module `pyutilz.llm.openrouter_speech` is unchanged.
 
 - CI badges and the `badges` branch are documented in [docs/guides/ci_badges.md](docs/guides/ci_badges.md): the pandas and polars
@@ -199,13 +205,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `KernelTuningCache`: when a tuning file cannot be written (the rename fails three times), the warning now names the path and the `OSError`. Before, this was logged at debug level, so an offline `ensure` run reported a sweep that "persisted 0 regions" with no cause shown.
 - `kernel_tuning`: offline tuning (`tune_spec` / `retune_all` / the `refresh` CLIs) no longer dies with `TypeError: fallback() missing ... 'n_samples'` when a sweep persists nothing. `_run_spec_tuning` handed the spec's fallback - a callable OF the dims - to `get_or_tune` with `dims={}` and ignored its value, so any empty sweep called it bare. It now passes no fallback. And a sweep that RAISES is reported at WARNING (`the sweep for <kernel> raised <Type>: <msg>`): it was swallowed at DEBUG, which made it indistinguishable from a sweep that found nothing - both persisted zero regions with no explanation. The old tests used a dict fallback and so never exercised the callable one.
 - `kernel_tuning.registry._group_gpus_by_model` (and so `retune_all` / `mlframe-tune-kernels refresh-all`) read `GPUtil.GPU.compute_capability`, an attribute GPUtil never had, so the call raised `AttributeError` on any real host; the old test hid it by giving its fake GPU objects that attribute. The capability now comes from CUDA (`_gpu_compute_capability`: cupy, then numba), and the tests use fakes with only the attributes `GPUtil.GPU` really has.
-- `code_audit.run_all`: a scanner that runs out of memory in a pool worker is re-run in-process after the pool closes. Each
-  worker parses the corpus on its own, so a heavy scanner could fail beside its siblings and report no findings, which a
-  baseline gate then read as every finding of that check being fixed.
 - `[llm]` requires `google-genai>=1.51` (Python 3.10+): the Gemini provider sends `ThinkingConfig.thinking_level`, which
   older versions reject as an extra input, so the declared `>=1.0` floor installed a version that failed every Gemini 3 request.
-- `code_audit` `docstring_args`: a prose colon (`see :func:`x``) is no longer read as a documented argument, and an entry
-  after a wrapped description line is no longer hidden.
 
 ## [1.1.0] - 2026-09-26
 

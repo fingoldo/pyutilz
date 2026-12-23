@@ -68,10 +68,10 @@ cd pyutilz
 pip install -e .[all,dev]
 pip install -r requirements-dev.txt
 
-# pre-commit itself and vulture are NOT declared in any extras group or requirements file --
-# install them explicitly, or `pre-commit install` fails on the next line and the blocking
-# `vulture-blocking` hook fails on your first push with "No module named vulture".
-pip install pre-commit vulture
+# pre-commit itself and the tools that its hooks start are NOT declared in any extras group or requirements
+# file. Without them `pre-commit install` fails on the next line, or a commit or a push is refused with
+# "No module named ..." (uv brings the `uvx` that starts zizmor).
+pip install pre-commit vulture yamllint uv interrogate deptry
 
 # The heavy push hooks start through host_gate_lock, which lets one of them run at a time on a machine.
 # No requirement installs it: do this once per machine, or a push fails with "No module named host_gate_lock".
@@ -96,12 +96,12 @@ pip install -e .[web]         # For web scraping development
 pip install -e .[dev]         # For development tools only
 pip install -e .[docs]        # mkdocs-material, to build/preview the documentation site
 pip install -r requirements-dev.txt   # py-ci-shared (needed by the pre-commit hooks)
-pip install pre-commit vulture        # not covered by any extra or requirements file; host_gate_lock is one more, see above
+pip install pre-commit vulture yamllint uv interrogate deptry   # the tools of the hooks; host_gate_lock is one more, see above
 ```
 
-`[all]` does NOT include `[dash]`, `[prefect]`, `[tensorflow]` or `[gpu]` — see the `all` group's
-comment in `pyproject.toml` for why, and add the extra explicitly if you are working on
-`dev/dashlib.py` or `system/scheduling/prefect.py`.
+`[all]` does NOT include `[dash]`, `[prefect]`, `[tensorflow]`, `[polars-ds]` or `[gpu]` — see the `all`
+group's comment in `pyproject.toml` for why, and add the extra explicitly if you are working on
+`dev/dashlib.py`, `system/scheduling/prefect.py` or the feature builders of `data/polarslib`.
 
 ### Building the documentation
 
@@ -251,8 +251,9 @@ def test_optimize_dtypes():
 
 ### Test Categories
 
-Exactly three markers are registered, in `pyproject.toml`'s `[tool.pytest.ini_options] markers`:
-`slow`, `gpu` and `live`. There is no `integration` marker — `pytest -m integration` selects nothing.
+`pyproject.toml` registers the markers, under `[tool.pytest.ini_options] markers`: `slow`, `gpu`, `live`,
+and `xdist_group`, which keeps tests on one worker of pytest-xdist. There is no `integration` marker —
+`pytest -m integration` selects nothing.
 Register a new marker in `pyproject.toml` before using it: `addopts` carries `--strict-markers`, and
 wherever that flag takes effect an unregistered marker is not a warning but a collection ERROR that
 aborts the whole session, not just the marked test. (Measured on pytest 9.0.1: the flag is enforced
@@ -380,15 +381,17 @@ logger = logging.getLogger(__name__)
 # Packages
 # ----------------------------------------------------------------------------------------------------------------------------
 
-from .pythonlib import ensure_installed
-ensure_installed("package1 package2")
+# Declare a new package in an extra of pyproject.toml, and name that extra when the package is missing.
+try:
+    import package1
+except ImportError as e:
+    raise ImportError('pyutilz.<your module> needs package1: pip install "pyutilz[<your extra>]"', name=e.name) from e
 
 # ----------------------------------------------------------------------------------------------------------------------------
 # Normal Imports
 # ----------------------------------------------------------------------------------------------------------------------------
 
 from typing import Any
-import package1
 
 # ----------------------------------------------------------------------------------------------------------------------------
 # Code
@@ -407,8 +410,8 @@ def your_function():
   `tests/test_dev_benchmarking.py`, which are real CI-collected coverage for two unrelated modules —
   see TESTING.md's "Test layout" section, which enumerates the benchmark surfaces.
 - **Profile**: Use `cProfile` or `line_profiler` for bottlenecks
-- **Document**: Note performance improvements in CHANGELOG.md
-- **Verify**: Include benchmark results in PR description
+- **Verify**: Include benchmark results in PR description. CHANGELOG.md lists only what a user can notice in
+  the behaviour, so a faster function gets no entry there
 
 ## Questions?
 

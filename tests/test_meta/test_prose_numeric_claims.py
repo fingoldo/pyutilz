@@ -11,7 +11,7 @@ pattern stops matching, the claim has silently stopped being checked, and the ch
 rather than passing vacuously.
 
 Runtime: a handful of file reads plus imports of pyutilz submodules the meta-suite already loads
-(`code_audit`'s registry, the decodo constant tables, `pyproject.toml`'s coverage floor) -- well
+(the decodo constant tables, `pyproject.toml`'s coverage floor) -- well
 under a tenth of a second. No network, no subprocess. The pytest-collection-count claim the audit
 contemplated is deliberately NOT registered here: `pytest --collect-only` costs seconds on
 every commit, and TESTING.md has already stopped pinning a test count for that reason.
@@ -36,16 +36,6 @@ def _provider_count() -> int:
     from pyutilz.llm.factory import _PROVIDER_MODULES
 
     return len(_PROVIDER_MODULES)
-
-
-def _shipped_module_count() -> int:
-    return len(list((REPO_ROOT / "src" / "pyutilz").rglob("*.py")))
-
-
-def _scanner_count() -> int:
-    from py_ci_shared.code_audit import get_scanners
-
-    return len(get_scanners())
 
 
 def _decodo_location_count() -> int:
@@ -101,21 +91,6 @@ def _claims():
             description="LLM provider count (docs site copy of the same claim)",
         ),
         NumericClaim(
-            path=REPO_ROOT / ".pre-commit-config.yaml",
-            pattern=r"0 errors; (\d+) source files",
-            compute=_shipped_module_count,
-            description="mypy source-file count in the mypy-full-blocking hook's rationale",
-        ),
-        # The CI half of the same figure. Registered on 2026-09-03 because it had gone 26 files
-        # stale (216 vs 242) and disagreed with the hook's copy above -- and the number is not
-        # decorative: it is what the gate's `--min-files` floor is sized from, in both venues.
-        NumericClaim(
-            path=REPO_ROOT / ".github" / "workflows" / "mypy-full.yml",
-            pattern=r"0 errors, (\d+) source files",
-            compute=_shipped_module_count,
-            description="mypy source-file count in mypy-full.yml's header rationale",
-        ),
-        NumericClaim(
             path=REPO_ROOT / "CHANGELOG.md",
             pattern=r"\((\d+) `gate\.decodo\.com` endpoints across \d+ countries",
             compute=_decodo_location_count,
@@ -132,18 +107,6 @@ def _claims():
             pattern=r"the (\d+) exit countries available on the DATACENTER endpoint",
             compute=_decodo_country_count,
             description="decodo datacenter exit-country count (len(ALLOWED_COUNTRIES))",
-        ),
-        NumericClaim(
-            path=REPO_ROOT / "README.md",
-            pattern=r"AST-based `code_audit` bug-class scanner \+ CLI \((\d+) scanners",
-            compute=_scanner_count,
-            description="registered code_audit scanner count",
-        ),
-        NumericClaim(
-            path=REPO_ROOT / "docs" / "modules.md",
-            pattern=r"The code_audit registry currently holds (\d+) scanners",
-            compute=_scanner_count,
-            description="registered code_audit scanner count (docs site copy)",
         ),
         NumericClaim(
             path=REPO_ROOT / "CONTRIBUTING.md",
@@ -174,8 +137,8 @@ _REVIEWED_NON_MEASUREMENTS = (
     r"only logs when call exceeds 2s",  # a threshold in a code example, not a measured duration
     r"Gemini's 90% input-token",  # a vendor's published discount
     r"Reduces memory by up to 80% for categorical data",  # a property of the dtype, not a benchmark
-    r"currently 82; it is a ratchet",  # the enforced coverage gate, registered as a claim above
-    r"`--cov-fail-under` floor, currently 82",  # the same gate, quoted in the PR process
+    r"currently \d+; it is a ratchet",  # the enforced coverage gate, registered as a claim above
+    r"`--cov-fail-under` floor, currently \d+",  # the same gate, quoted in the PR process
 )
 
 

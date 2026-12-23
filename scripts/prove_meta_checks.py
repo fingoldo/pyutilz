@@ -53,7 +53,7 @@ def copy_repo_shell(tmp: Path) -> Path:
     """A minimal but REAL copy of the repo's config/prose surface plus src/."""
     root = tmp / "repo"
     root.mkdir()
-    for name in ("pyproject.toml", "README.md", "TESTING.md", "CONTRIBUTING.md", "CHANGELOG.md", "LICENSE", ".pre-commit-config.yaml", "requirements-dev.txt"):
+    for name in ("pyproject.toml", "README.md", "TESTING.md", "CONTRIBUTING.md", "CHANGELOG.md", "LICENSE", "mkdocs.yml", ".pre-commit-config.yaml", "requirements-dev.txt"):
         shutil.copy2(REPO / name, root / name)
     shutil.copytree(REPO / ".github" / "workflows", root / ".github" / "workflows")
     shutil.copytree(REPO / "docs", root / "docs")
@@ -244,11 +244,11 @@ def prove_prose_checks(root: Path, tmp: Path) -> None:
 
     # ---- MT-6 rule (a) : 05/F12 / 05/F13 / 05/F14 / 05/F15
     def extras_drift() -> list[str]:
-        """What the gate says about the extras in the README's install block."""
+        """What the gate says about the extras in the README's table."""
         return docs_inventory_parity.find_extras_documentation_drift(
             pyproject,
             readme,
-            docs._EXTRAS_BULLET_RE,
+            docs._EXTRAS_ROW_RE,
             ignore_packages=docs._NOT_ENUMERATED_IN_PROSE,
             undocumented_groups=docs._GROUPS_DOCUMENTED_ELSEWHERE,
         )
@@ -260,17 +260,17 @@ def prove_prose_checks(root: Path, tmp: Path) -> None:
 
     prove(
         "MT-6 rule (a)",
-        "05/F12 [system] bullet omits members and names non-members",
+        "05/F12 the row of [system] omits members and names non-members",
         [readme],
-        r"(?m)^(pip install pyutilz\[system\] +# ).*$",
-        r"\1scipy + Pillow + tqdm",
+        r"(?m)^(\| `\[system\]` \| ).*$",
+        r"\1scipy, Pillow, boto3 |",
         extras_drift,
     )
     prove(
         "MT-6 rule (a)",
-        "05/F15 install block omits declared extras groups",
+        "05/F15 the table omits declared extras groups",
         [readme],
-        r"(?m)^pip install pyutilz\[(?:llm|docs)\].*\n",
+        r"(?m)^\| `\[(?:llm|docs)\]` .*\n",
         "",
         two_drifts,
     )
@@ -301,6 +301,36 @@ def prove_prose_checks(root: Path, tmp: Path) -> None:
         invented,
         lambda: docs_inventory_parity.find_phantom_doc_paths([contributing], root, search_roots=[root / "src", root / "src" / "pyutilz"]),
     )
+
+    # ---- the audit of 2026-12-22: what the checks of the documentation did not look at
+    def package_table() -> list[str]:
+        """What the gate says about the core and the Python versions in the table."""
+        return docs.find_package_table_problems(pyproject, readme)
+
+    package = root / "src" / "pyutilz"
+    prove("docs: core", "API-15 a package of the core is not in the list", [readme], r"threadpoolctl, ", "", package_table)
+    prove("docs: core", "DOC-2 a package that some Python versions do not get", [readme], r"orjson \(below Python 3\.13\)", "orjson", package_table)
+    prove("docs: versions", "a floor is moved in pyproject.toml only", [pyproject], r"spacy>=3\.0 ; python_version >= '3\.10'", "spacy>=3.0 ; python_version >= '3.11'", package_table)
+
+    def phantom_names() -> list[str]:
+        """What the gate says about the modules and test files in the README."""
+        return docs.find_phantom_names([readme], package, root / "tests")
+
+    # The folder of the removed package is still there on a machine that has run it once, and `import` accepts a folder.
+    (package / "dev" / "code_audit" / "__pycache__").mkdir(parents=True)
+    prove("docs: names", "API-5 the texts advertise a removed module", [readme], r"\Z", "\nRun `python -m pyutilz.dev.code_audit --help`.\n", phantom_names)
+    prove("docs: names", "DOC-10 the texts name a test file that is gone", [readme], r"\Z", "\nSee `test_scanner_positive_and_negative_cases.py`.\n", phantom_names)
+    image = package / "core" / "image.py"
+    prove("docs: extras", "PKG-6 a message names an extra that does not exist", [image], r"pyutilz\[system\]", "pyutilz[imaging]", lambda: docs.find_unknown_extras([image], pyproject))
+
+    def environment_variables() -> list[str]:
+        """What the gate says about the variables in the README."""
+        return docs.find_environment_variable_problems(package, readme)
+
+    prove("docs: variables", "MT-57 a variable that the code reads is in no document", [readme], r"(?m)^\| `PYUTILZ_LLM_ENV_FILE` .*\n", "", environment_variables)
+    prove("docs: variables", "a documented variable that nothing reads", [readme], r"(?m)^\| `PYUTILZ_LLM_ENV_FILE` ", r"| `PYUTILZ_GONE` | | |\n\g<0>", environment_variables)
+    mkdocs = root / "mkdocs.yml"
+    prove("docs: navigation", "DOC-15 a guide that no menu entry leads to", [mkdocs], r"(?m)^.*guides/ci_badges\.md\n", "", lambda: docs.find_pages_outside_the_navigation(mkdocs, root / "docs"))
 
     # ---- MT-6 rule (b) : 05/F16 twelve shipped modules documented nowhere
     (root / "src" / "pyutilz" / "brandnew").mkdir()

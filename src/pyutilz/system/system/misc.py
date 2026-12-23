@@ -194,15 +194,23 @@ def get_libs_versions(libs: Union[Sequence, str] = "numpy pandas numba", sep: st
     return res
 
 
-def get_max_affordable_workers_count(reservedCores: int = 1) -> int:
-    """Return the number of physical CPU cores available for parallel workers, reserving ``reservedCores`` for other use (minimum 1)."""
+def get_max_affordable_workers_count(reservedCores: int = 1, ram_per_worker_gb: Optional[float] = None) -> int:
+    """Return how many worker processes can run side by side here, at least 1.
+
+    Args:
+        reservedCores: Physical cores that stay free for other use; every other one gets a worker.
+        ram_per_worker_gb: The memory that one worker needs, in GB. It limits the number to what the memory that is free now can hold;
+            without it only the cores count.
+    """
     import psutil
 
+    if ram_per_worker_gb is not None and not ram_per_worker_gb > 0:
+        raise ValueError(f"ram_per_worker_gb must be above 0, not {ram_per_worker_gb!r}")
     detected = psutil.cpu_count(logical=False)  # None on platforms without the info (e.g. restricted containers)
     n = (detected if detected and detected > 0 else 1) - reservedCores
-    if n < 1:
-        n = 1
-    return n
+    if ram_per_worker_gb is not None:
+        n = min(n, int(psutil.virtual_memory().available / (ram_per_worker_gb * 2**30)))
+    return max(n, 1)
 
 
 def count_app_instances(processname: Optional[str] = None, cmdline: Optional[str] = None) -> int:

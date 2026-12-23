@@ -3,49 +3,196 @@
 Eleven findings in one documentation audit came from three inventories that had drifted
 apart from their source of truth: extras-group descriptions against
 ``[project.optional-dependencies]``, module-orientation docs against the shipped tree, and
-paths/markers named in prose against the tree and the pytest config. All three are
-comparisons between two in-repo declarations, so none of them needs a human to notice.
+paths/markers named in prose against the tree and the pytest config. The next audit found the
+same for what these checks did not look at: the packages of the core, the Python versions that
+get a package, modules, test files and extras that are gone, and environment variables that no
+text names. All of them are comparisons between two in-repo declarations, so none of them needs
+a human to notice.
 
 Rule (b) -- module coverage -- warns rather than blocks: a deliberately-undocumented private
 helper is shaped exactly like an oversight, and only the ``_UNDOCUMENTED_BY_DESIGN`` set
 below can tell them apart. It reports zero on the current tree, so the warning is live
 rather than pre-suppressed.
 
-Runtime: one TOML parse plus reads of five prose files and a walk of src/ -- about 0.1 s.
-No network, no subprocess.
+The ``find_*`` functions take the files they read, so ``scripts/prove_meta_checks.py`` can show
+each of them a copy with a planted defect.
+
+Runtime: one TOML parse, the prose files, and the text of every module of src/ -- about two
+seconds. No network, no subprocess.
 """
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
+from typing import Any, Dict, Iterable, Iterator, List, Optional
 
 import py_ci_shared  # conftest ignores this module on python 3.8 only; elsewhere a missing install must fail  # noqa: F401
+from packaging.requirements import Requirement
+from packaging.utils import canonicalize_name
+
+try:
+    import tomllib  # type: ignore[import-not-found]
+except ModuleNotFoundError:  # Python < 3.11
+    import tomli as tomllib  # type: ignore[no-redef]
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+PACKAGE = REPO_ROOT / "src" / "pyutilz"
 PYPROJECT = REPO_ROOT / "pyproject.toml"
 README = REPO_ROOT / "README.md"
 PROSE_FILES = [REPO_ROOT / name for name in ("README.md", "CONTRIBUTING.md", "TESTING.md", "CHANGELOG.md")]
 MODULE_DOCS = [REPO_ROOT / "README.md", REPO_ROOT / "docs" / "modules.md", REPO_ROOT / "docs" / "index.md", REPO_ROOT / "CHANGELOG.md"]
+# What describes the present state: the changelog also names what is gone.
+GUIDES = [REPO_ROOT / name for name in ("README.md", "CONTRIBUTING.md", "TESTING.md")] + sorted((REPO_ROOT / "docs").rglob("*.md"))
 
-# One documented extras bullet in README's install block.
-_EXTRAS_BULLET_RE = r"pip install pyutilz\[([\w-]+)\]\s*#\s*(.*)"
+# The rows of the README's table of extras: | `[name]` | packages |, and the one for the core.
+_EXTRAS_ROW_RE = r"\| `\[([\w-]+)\]` \| (.*?) \|"
+_CORE_ROW_RE = r"\| none \| the core: (.*?) \|"
+# A package in a row, with the Python versions that get it: spacy (from Python 3.10 on).
+_PACKAGE_RE = re.compile(r"([A-Za-z][\w.-]*)(?: \(((?:from|below|Python) [^)]*)\))?")
 # The prose sentence stating what the aggregate [all] group resolves to.
 _AGGREGATE_RE = r"`\[(all)\]` = `([\w,]+)`"
 
 # python-dateutil is a shared parsing pin carried by five separate groups; naming it in
-# every bullet would bury the members that actually characterise each group.
+# every row would bury the members that actually characterise each group.
 _NOT_ENUMERATED_IN_PROSE = ("python-dateutil",)
 
-# Groups deliberately absent from the install block, each because something else documents
+# Groups deliberately absent from the table, each because something else documents
 # them: [pandas] and [polars] are the halves of [dataframes], which IS documented and is the
 # form contributors are told to install; [all] is documented by the prose sentence right
-# below the block, which test_aggregate_extras_group_composition_is_accurate checks instead.
+# below the table, which test_aggregate_extras_group_composition_is_accurate checks instead.
 _GROUPS_DOCUMENTED_ELSEWHERE = ("pandas", "polars", "all")
 
 # Modules intentionally absent from the orientation docs. Empty today -- the twelve-module
 # backlog the audit found has been closed, so anything appearing here from now on is a
 # deliberate decision someone had to write down.
 _UNDOCUMENTED_BY_DESIGN: tuple[str, ...] = ()
+
+# How the messages, comments and docstrings of the package name an extra: "pyutilz[web]", extra 'web', the [web] extra, the web extra.
+_EXTRA_NAME_RES = tuple(
+    re.compile(pattern)
+    for pattern in (r"\bpyutilz\[([\w,-]+)\]", r"\bextra ['`]+([\w-]+)['`]", r"['`\[]([\w-]+)['`\]]+ extras?\b", r"\bthe (?!optional\b|whole\b)([a-z][\w-]*) extras?\b")
+)
+
+# The project's own functions that read an environment variable, and the variables of others that the package looks at.
+_ENV_READERS = ("env_flag", "_env_number")
+_VARIABLES_OF_OTHERS = frozenset({"PATH", "APPDATA", "USERNAME", "CUDA_VISIBLE_DEVICES", "CUDA_HOME", "CUDA_PATH", "POLARS_MAX_THREADS"})
+
+
+def _requirements(project: Dict[str, Any], extra: Optional[str]) -> Iterator[Requirement]:
+    """The packages of one extra with those of the extras it names, or the packages of the core for None."""
+    for spec in project["dependencies"] if extra is None else project["optional-dependencies"][extra]:
+        requirement = Requirement(spec)
+        if canonicalize_name(requirement.name) == canonicalize_name(project["name"]):
+            for other in sorted(requirement.extras):
+                yield from _requirements(project, other)
+        else:
+            yield requirement
+
+
+def _versions_in_words(requirements: List[Requirement], versions: List[str]) -> str:
+    """The Python versions that get the package, as the table puts it; nothing when all of them do."""
+    on = [version for version in versions if any(r.marker is None or r.marker.evaluate({"python_version": version}) for r in requirements)]
+    if on == versions:
+        return ""
+    if on == versions[:1]:
+        return f"Python {on[0]} only"
+    if on[-1] == versions[-1]:
+        return f"from Python {on[0]} on"
+    return f"below Python {versions[versions.index(on[-1]) + 1]}"
+
+
+def find_package_table_problems(pyproject: Path, readme: Path) -> List[str]:
+    """What the table of extras says wrongly about the core, and about the Python versions that get a package."""
+    project = tomllib.loads(pyproject.read_text(encoding="utf-8"))["project"]
+    extras = project["optional-dependencies"]
+    versions = [found.group(1) for found in (re.fullmatch(r"Programming Language :: Python :: (3\.\d+)", line) for line in project["classifiers"]) if found]
+    text = readme.read_text(encoding="utf-8")
+    core = re.search(_CORE_ROW_RE, text)
+    if core is None:
+        return [f"{readme.name}: the table of extras has no row for the core"]
+    rows: Dict[Optional[str], str] = {None: core.group(1)}
+    rows.update((name, row) for name, row in re.findall(_EXTRAS_ROW_RE, text) if name in extras)
+    declared: Dict[Optional[str], Dict[str, List[Requirement]]] = {}
+    for extra in (None, *extras):
+        declared[extra] = {}
+        for requirement in _requirements(project, extra):
+            declared[extra].setdefault(re.sub(r"-binary$", "", canonicalize_name(requirement.name)), []).append(requirement)
+
+    problems: List[str] = []
+    for extra, row in rows.items():
+        place = f"{readme.name}, {'the core' if extra is None else f'[{extra}]'}"
+        stated = {canonicalize_name(name): words for name, words in _PACKAGE_RE.findall(row)}
+        for name in sorted(set(stated) & set(declared[extra])):
+            words = _versions_in_words(declared[extra][name], versions)
+            if stated[name] != words:
+                problems.append(f"{place}: {name} is installed {words or 'on every Python'}, the table says {stated[name] or 'nothing about versions'}")
+        if extra is None:  # test_extras_group_descriptions_match_pyproject looks at the other rows
+            elsewhere = {name for packages in declared.values() for name in packages}
+            problems += [f"{place}: {name} is missing" for name in sorted(set(declared[None]) - set(stated))]
+            problems += [f"{place}: {name} is not among the packages of the core" for name in sorted(set(stated) & elsewhere - set(declared[None]))]
+    return problems
+
+
+def _is_there(parts: List[str], package: Path) -> bool:
+    """Whether the parts of a dotted name lead to a module below ``package``, or to a name that the last of these modules defines or passes on.
+
+    Not by an import: a folder with nothing but a forgotten ``__pycache__`` in it can be imported.
+    """
+    place = package
+    while parts and (place / parts[0] / "__init__.py").is_file():
+        place, parts = place / parts[0], parts[1:]
+    if parts and (place / f"{parts[0]}.py").is_file():
+        place, parts = place / f"{parts[0]}.py", parts[1:]
+    if not parts:
+        return True
+    name = re.escape(parts[0])
+    # A definition, an assignment, an import (also inside brackets), or an entry of a table of lazy names and aliases. A comment is not enough.
+    bound = re.compile(rf"(?m)^(?:async def|def|class) {name}\b|^{name} *[:=]|^ *(?:from \S+ )?import .*\b{name}\b|^ +{name}(?: as \w+)?,|^ *[\"']{name}[\"'] *[:,]")
+    files = [place] if place.is_file() else sorted(place.glob("*.py"))
+    return any(bound.search(file.read_text(encoding="utf-8")) for file in files)
+
+
+def find_phantom_names(texts: Iterable[Path], package: Path, tests: Path) -> List[str]:
+    """Test files, and dotted names below ``pyutilz``, that the texts mention and the repository does not have."""
+    test_files = {path.name for path in tests.rglob("test_*.py")}
+    problems: List[str] = []
+    for path in texts:
+        text = path.read_text(encoding="utf-8")
+        problems += [f"{path.name}: no test file is called {name}" for name in sorted(set(re.findall(r"\btest_\w+\.py\b", text)) - test_files)]
+        dotted = sorted(set(re.findall(r"(?<![\w/.-])pyutilz((?:\.\w+)+)", text)))
+        problems += [f"{path.name}: there is no pyutilz{name}" for name in dotted if not _is_there(name[1:].split("."), package)]
+    return problems
+
+
+def find_unknown_extras(files: Iterable[Path], pyproject: Path) -> List[str]:
+    """Extras that the files tell the reader to install, and pyproject.toml does not have."""
+    known = set(tomllib.loads(pyproject.read_text(encoding="utf-8"))["project"]["optional-dependencies"])
+    problems: List[str] = []
+    for path in files:
+        text = path.read_text(encoding="utf-8")
+        named = {name for pattern in _EXTRA_NAME_RES for found in pattern.findall(text) for name in found.split(",")}
+        problems += [f"{path.name}: there is no extra {name!r}" for name in sorted(named - known)]
+    return problems
+
+
+def find_environment_variable_problems(package: Path, readme: Path) -> List[str]:
+    """Variables that the package reads and the README's table lacks, and those in the table that no module names."""
+    from py_ci_shared.readme_env_var_parity import find_env_vars_read, find_readme_documented_vars
+
+    files = sorted(package.rglob("*.py"))
+    documented = find_readme_documented_vars(readme)
+    # In capitals only: the search also returns the words of a loop whose variable has the name of the one in an os.environ.get(name) of that file.
+    read = {name for name in find_env_vars_read(files, reader_funcs=_ENV_READERS) if name.isupper()} - _VARIABLES_OF_OTHERS
+    code = "\n".join(path.read_text(encoding="utf-8") for path in files).lower()  # the keys of the providers are fields, in lower case
+    problems = [f"{name} is read, and {readme.name} does not document it" for name in sorted(read - documented)]
+    return problems + [f"{readme.name} documents {name}, which no module names" for name in sorted(documented) if name.lower() not in code]
+
+
+def find_pages_outside_the_navigation(mkdocs: Path, docs: Path) -> List[str]:
+    """Pages of the site that no menu entry leads to; a strict build only mentions them."""
+    in_navigation = set(re.findall(r"(?m)^ *- .*?: *(\S+\.md) *$", mkdocs.read_text(encoding="utf-8")))
+    return [f"{page} is not in the nav of {mkdocs.name}" for page in sorted(path.relative_to(docs).as_posix() for path in docs.rglob("*.md")) if page not in in_navigation]
 
 
 def test_extras_group_descriptions_match_pyproject():
@@ -55,11 +202,39 @@ def test_extras_group_descriptions_match_pyproject():
     problems = find_extras_documentation_drift(
         PYPROJECT,
         README,
-        _EXTRAS_BULLET_RE,
+        _EXTRAS_ROW_RE,
         ignore_packages=_NOT_ENUMERATED_IN_PROSE,
         undocumented_groups=_GROUPS_DOCUMENTED_ELSEWHERE,
     )
     assert_no_inventory_drift(problems, "extras-group documentation drift(s)")
+
+
+def test_the_table_of_extras_names_the_core_and_the_python_versions():
+    """Which packages the core brings, and which Python versions get a package, is what pyproject.toml says."""
+    from py_ci_shared.docs_inventory_parity import assert_no_inventory_drift
+
+    assert_no_inventory_drift(find_package_table_problems(PYPROJECT, README), "wrong statement(s) in the table of extras")
+
+
+def test_the_modules_test_files_and_extras_in_the_texts_exist():
+    """Nobody is sent to a module or a test that is gone, or told to install an extra that never was."""
+    from py_ci_shared.docs_inventory_parity import assert_no_inventory_drift
+
+    problems = find_phantom_names(GUIDES, PACKAGE, REPO_ROOT / "tests") + find_unknown_extras([*GUIDES, *sorted(PACKAGE.rglob("*.py"))], PYPROJECT)
+    assert_no_inventory_drift(problems, "name(s) of something that does not exist")
+
+
+def test_every_environment_variable_is_documented():
+    """A switch that only the source mentions is one that nobody finds."""
+    from py_ci_shared.docs_inventory_parity import assert_no_inventory_drift
+
+    assert_no_inventory_drift(find_environment_variable_problems(PACKAGE, README), "environment variable(s) with a gap between code and README")
+
+
+def test_every_page_of_the_site_is_in_its_navigation():
+    from py_ci_shared.docs_inventory_parity import assert_no_inventory_drift
+
+    assert_no_inventory_drift(find_pages_outside_the_navigation(REPO_ROOT / "mkdocs.yml", REPO_ROOT / "docs"), "page(s) that no menu entry leads to")
 
 
 def test_aggregate_extras_group_composition_is_accurate():

@@ -846,13 +846,10 @@ class LLMProvider(ABC):
     async def check_account_limits(self) -> dict[str, Any]:
         """Return account-level rate limit / quota / usage snapshot.
 
-        Default raises :class:`NotImplementedError`. 6 of 7 concrete providers override this
-        (only DeepSeek relies on the inherited OpenAI-compat header-fallback without its own
-        override): OpenRouter has a real dedicated-endpoint implementation; Anthropic and
-        DeepSeek fall back to captured rate-limit response headers; OpenAI, xAI, and Gemini
-        deliberately re-raise :class:`NotImplementedError` even though OpenAI/xAI already capture
-        the same headers internally; Claude Code shells out to the CLI (no HTTP headers to
-        capture at all).
+        OpenRouter asks an endpoint of its own. Anthropic, OpenAI, xAI and DeepSeek have none:
+        they return the rate-limit headers of the last answer, and raise
+        :class:`NotImplementedError` before the first one. Claude Code asks the CLI. Gemini always
+        raises, as this default does.
 
         Common keys (provider-dependent):
             ``limit_remaining`` — credits left under the cap (USD)

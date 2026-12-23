@@ -5,7 +5,7 @@ name: MyPy
 # tests run with (`speedups` was missing here until 2026-09-03, which type-checked every orjson call site in
 # the orjson-ABSENT branch while ci.yml ran the tests in the orjson-present one).
 # A real blocking gate (no continue-on-error) since 2026-07-13: `mypy src/pyutilz` verified
-# clean (0 errors, 191 source files as of 2026-12-12, with warn_unreachable now on) -- the
+# clean (with warn_unreachable on since 2026-12-12) -- the
 # backlog is closed, same posture as mlframe's mypy-full.yml.
 #
 # Run inline rather than through fingoldo/py-ci-shared's reusable mypy-full.yml (which it used
@@ -71,9 +71,9 @@ jobs:
       - name: Show mypy version
         run: mypy --version
 
-      # --min-files 185 against the 278 files mypy checks on 2026-09-26 (floor = 94% of the measured count, held there
-      # by tests/test_meta/test_mypy_gate_floor.py): fails a run whose scope has silently narrowed (a mistyped path, an
-      # over-eager exclude) as well as one that aborted midway.
+      # --min-files is between 90% and 100% of the files mypy checks, held there by tests/test_meta/test_mypy_gate_floor.py:
+      # it fails a run whose scope has silently narrowed (a mistyped path, an over-eager exclude) as well as one that
+      # aborted midway.
       # Identical invocation to .pre-commit-config.yaml's mypy-full-blocking hook.
       - name: MyPy (whole project, completion-asserted)
         run: python -m py_ci_shared.mypy_gate --min-files 185 src/pyutilz

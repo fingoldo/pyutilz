@@ -8,9 +8,10 @@ This is genuinely novel infra, not a thin wrapper: mlframe's MRMR feature select
 
 ## Core pieces
 
-- **`hw_fingerprint()`** — a stable string identifying the current host's compute environment, e.g. `"cpu_intel-i7-9700k_gpu_gtx-1050-ti_cc6.1"`. This is the cache's partition key: tunings measured on one machine never leak onto another.
+- **`hw_fingerprint()`** — a string identifying the current host's compute environment: the processor with its cores and clock, the GPU with its memory and driver, and the versions of numba and cupy, e.g. `"cpu_intel-core-i7-7700hq_p4l8_f28_gpu_nvidia-geforce-gtx-1050-ti_cc6.1_d0_cu768_vram4g_f16_drv12090_rt12090_nb0.65.1_cupy13.6.0_t8"`. This is the cache's partition key: tunings measured on one machine never leak onto another.
 - **`KernelTuningCache`** — loads or creates the per-host cache. Backed by immutable per-`(host, kernel, code_version)` JSON files under `~/.pyutilz/kernel_tuning/` (override via `$PYUTILZ_KERNEL_CACHE_DIR`). No `filelock`, no read-modify-write cycle — concurrent writers can never revert each other's fresher entry, because each write targets its own immutable file.
-- **`compute_code_version()`** (`code_versioning.py`) — stamps provenance (CUDA driver/runtime version, cupy/numba/numpy versions, GPU summary) into the cache key, so a library upgrade that could change kernel behaviour is detected via `provenance_changed()` rather than silently serving a stale tuning.
+- **`compute_code_version()`** (`code_versioning.py`) — a hash of the source of the functions you pass, without comments and formatting, plus a `salt` of your own. It is a part of the cache key, so a changed kernel is measured again. A library upgrade does not change it.
+- **`provenance_changed()`** — compares two records of the environment: the CUDA driver and runtime, the versions of cupy, numba, numpy and Python, and the GPU. The cache keeps such a record with every decision and measures again when it differs from the present one.
 - **`@kernel_tuner`** registry (`registry.py`) — `discover_tuners()` / `retune_all()` support re-tuning every registered kernel across multiple GPUs in one pass.
 - **`RemoteBackend` / `S3Backend`** (`remote.py`) — a pluggable backend for sharing tunings across a fleet of hosts instead of re-measuring per-machine.
 
@@ -20,7 +21,7 @@ This is genuinely novel infra, not a thin wrapper: mlframe's MRMR feature select
 from pyutilz.performance.kernel_tuning import KernelTuningCache, hw_fingerprint
 
 cache = KernelTuningCache.load_or_create()
-print(hw_fingerprint())                # "cpu_intel-i7-9700k_gpu_gtx-1050-ti_cc6.1"
+print(hw_fingerprint())                # "cpu_intel-core-i7-7700hq_p4l8_f28_gpu_nvidia-geforce-gtx-1050-ti_cc6.1_..."
 
 # Project-side tuner emits per-region winners; pyutilz only stores them.
 cache.update("joint_hist_batched", axes=["n_samples", "joint_size"], regions=[

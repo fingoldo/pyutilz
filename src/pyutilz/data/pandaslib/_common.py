@@ -41,7 +41,7 @@ from collections import defaultdict  # noqa: F401
 dataset: Any
 try:
     from pyarrow.dataset import dataset  # type: ignore[no-redef]
-except ImportError:  # optional extra 'pyarrow': absent in a core-only install
+except ImportError:  # optional extra 'pandas', which brings pyarrow: absent in a core-only install
     dataset = None
 from pyutilz.core.pythonlib import to_float  # noqa: F401
 
