@@ -1,5 +1,5 @@
 """Behaviour of ``pyutilz.web.url_guard``: the scheme and host check on a URL, the same check applied to every
-redirect hop with credential headers dropped on a cross-host hop, and the proxy route chosen by ``urlopen_checked``.
+redirect hop with credential headers dropped where they must not go, and the proxy route chosen by ``urlopen_checked``.
 Nothing here opens a socket: the opener is replaced by a mock where a request would otherwise be sent."""
 
 from __future__ import annotations
@@ -15,6 +15,8 @@ from pyutilz.web.url_guard import (
     ALLOWED_SCHEMES,
     UnsafeURLError,
     _CheckedRedirectHandler,
+    is_credential_header,
+    keeps_credentials,
     require_http_url,
     urlopen_checked,
 )
@@ -107,8 +109,57 @@ class TestRedirectHops:
         new_request = handler.redirect_request(request, None, 302, "Found", {}, "https://b.example/y")
         assert new_request.get_header("Accept") == "application/json"
 
-    def test_the_sensitive_header_names_are_the_four_credential_headers(self):
-        assert _CheckedRedirectHandler.SENSITIVE_HEADERS == frozenset({"authorization", "proxy-authorization", "cookie", "cookie2"})
+    @pytest.mark.parametrize("name", ["Authorization", "Proxy-Authorization", "Cookie", "Cookie2", "X-Api-Key", "X-Auth-Token", "Ocp-Apim-Subscription-Key"])
+    def test_a_credential_stays_on_the_connection_it_was_given_for(self, name):
+        """The plain-text connection of the same host, another host and another port may not see it; the same address and the step to https may."""
+
+        def sent_after_redirect(start, target):
+            request = urllib.request.Request(start, headers={name: "secret", "Accept": "application/json"})
+            new_request = _CheckedRedirectHandler().redirect_request(request, None, 302, "Found", {}, target)
+            assert new_request.get_header("Accept") == "application/json"
+            return "secret" in new_request.headers.values()
+
+        assert not sent_after_redirect("https://a.example/x", "http://a.example/x")
+        assert not sent_after_redirect("https://a.example/x", "https://b.example/x")
+        assert not sent_after_redirect("https://a.example/x", "https://a.example:8443/x")
+        assert sent_after_redirect("https://a.example/x", "https://a.example/x/")
+        assert sent_after_redirect("http://a.example/x", "https://a.example/x")
+
+    def test_a_header_that_the_caller_names_is_treated_as_a_credential(self):
+        request = urllib.request.Request("https://a.example/x", headers={"X-Customer": "42"})
+        named = _CheckedRedirectHandler(secret_headers=["X-CUSTOMER"]).redirect_request(request, None, 302, "Found", {}, "https://b.example/y")
+        unnamed = _CheckedRedirectHandler().redirect_request(request, None, 302, "Found", {}, "https://b.example/y")
+        assert named.get_header("X-customer") is None
+        assert unnamed.get_header("X-customer") == "42"
+
+
+class TestWhatIsACredential:
+    @pytest.mark.parametrize("name", ["authorization", "COOKIE", "X-API-KEY", "Api-Key", "X-Functions-Key", "X-Access-Token", "X-Amz-Security-Token", "X-Csrf-Token"])
+    def test_a_header_whose_name_says_so_is_one(self, name):
+        assert is_credential_header(name)
+
+    @pytest.mark.parametrize("name", ["Accept", "User-Agent", "Content-Type", "Range", "If-None-Match", "Idempotency-Key", "Sec-WebSocket-Key", "X-Request-Id"])
+    def test_an_ordinary_header_is_not(self, name):
+        assert not is_credential_header(name)
+
+    @pytest.mark.parametrize(
+        "old, new, kept",
+        [
+            ("https://a.example/x", "https://a.example/y", True),
+            ("https://A.example/x", "https://a.example:443/y", True),
+            ("http://a.example/x", "https://a.example/x", True),
+            ("http://a.example:80/x", "https://a.example:443/x", True),
+            ("http://a.example:8080/x", "https://a.example/x", False),
+            ("https://a.example/x", "http://a.example/x", False),
+            ("https://a.example/x", "http://a.example:443/x", False),
+            ("https://a.example/x", "https://b.example/x", False),
+            ("https://a.example/x", "https://sub.a.example/x", False),
+            ("https://a.example/x", "https://a.example:8443/x", False),
+            ("https://a.example/x", "https://a.example:port/x", False),
+        ],
+    )
+    def test_which_redirect_may_take_the_credentials_along(self, old, new, kept):
+        assert keeps_credentials(old, new) is kept
 
 
 class TestUrlopenChecked:
@@ -159,6 +210,11 @@ class TestUrlopenChecked:
             urlopen_checked("https://example.org/x", allowed_schemes=frozenset({"https"}))
         redirect = build.call_args.args[-1]
         assert redirect.allowed_schemes == frozenset({"https"})
+
+    def test_the_headers_that_the_caller_names_reach_the_redirect_check(self):
+        with patch("urllib.request.build_opener") as build:
+            urlopen_checked("https://example.org/x", secret_headers=["X-Customer"])
+        assert build.call_args.args[-1].secret_headers == frozenset({"x-customer"})
 
     def test_the_returned_handle_is_the_opener_result(self):
         with patch("urllib.request.build_opener") as build:

@@ -320,12 +320,12 @@ class TestRetryPolicy:
             client.get_json(URL, "tag")
         assert "cached_client: HTTP 404 for https://example.org/x" in [r.getMessage() for r in caplog.records]
 
-    def test_a_network_error_given_up_on_is_logged_at_debug(self, tmp_path, caplog):
+    def test_a_network_error_given_up_on_is_logged_as_a_warning(self, tmp_path, caplog):
         opener, _ = _open_all(TimeoutError("boom"))
         client = CachedHttpClient(cache_dir=tmp_path, min_interval=0)
         with patch("pyutilz.web.cached_client.urlopen_checked", opener), patch("time.sleep"), caplog.at_level(logging.DEBUG):
             client.get_json(URL, "tag", retries=1)
-        assert "cached_client: boom for https://example.org/x" in [r.getMessage() for r in caplog.records]
+        assert "cached_client: no answer from https://example.org/x after 1 attempts: boom" in [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
 
 
 class TestThrottleAndDefaults:

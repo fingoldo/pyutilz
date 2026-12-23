@@ -8,23 +8,33 @@ call through :func:`urlopen_checked` (or check with :func:`require_http_url` fir
 adding a scheme check at each call site individually -- a per-site check is a rule the next call
 site silently opts out of.
 
+The rule for what a redirect may carry along lives here too (:func:`is_credential_header`, :func:`keeps_credentials`), for this module's own opener and
+for the downloads that go through ``requests``.
+
 Ported from a downstream project's own single-purpose SSRF guard module.
 """
 
 from __future__ import annotations
 
+import re
 import urllib.parse
 import urllib.request
-from typing import Any, Dict, FrozenSet, Optional, Union
+from typing import Any, Dict, FrozenSet, Iterable, Optional, Union
+
+from pyutilz.text.secrets_scrub import CREDENTIAL_NAME_RE
+
+# Re-exported (not defined here): the class now lives with its siblings in pyutilz.web.exceptions,
+# while ``from pyutilz.web.url_guard import UnsafeURLError`` -- the historic path -- keeps working.
+from .exceptions import UnsafeURLError
 
 # Deliberately narrow: not a denylist of known-bad schemes (which a new one walks around) but the
 # complete list of schemes a typical HTTP-fetch pipeline has a reason to speak.
 ALLOWED_SCHEMES: FrozenSet[str] = frozenset({"http", "https"})
 
+_DEFAULT_PORTS = {"http": 80, "https": 443}
 
-# Re-exported (not defined here): the class now lives with its siblings in pyutilz.web.exceptions,
-# while ``from pyutilz.web.url_guard import UnsafeURLError`` -- the historic path -- keeps working.
-from .exceptions import UnsafeURLError
+# ``Ocp-Apim-Subscription-Key`` and ``X-Functions-Key`` are credentials whose name does not say so; the two names left out are not.
+_KEY_HEADER_RE = re.compile(r"(?i)(?<!idempotency)(?<!websocket)[-_]key\Z")
 
 
 def require_http_url(url: str, allowed_schemes: FrozenSet[str] = ALLOWED_SCHEMES) -> str:
@@ -45,6 +55,31 @@ def require_http_url(url: str, allowed_schemes: FrozenSet[str] = ALLOWED_SCHEMES
     return url
 
 
+def is_credential_header(name: str) -> bool:
+    """True when the header ``name`` carries a credential: ``Authorization``, ``Cookie``, and any other whose name says so (``X-Api-Key``, ``X-Auth-Token``).
+
+    A session cookie counts, because whoever has it is logged in; browsers do not send one to another site after a redirect either.
+    """
+    return bool(CREDENTIAL_NAME_RE.search(name) or _KEY_HEADER_RE.search(name))
+
+
+def keeps_credentials(old_url: str, new_url: str) -> bool:
+    """True when a redirect from ``old_url`` to ``new_url`` may take the caller's credentials along.
+
+    It may on the same scheme, host and port, and on the step from http to https of that host. Another host or port may not see them, and neither may
+    the plain-text connection of the same host after https.
+    """
+    old, new = urllib.parse.urlsplit(old_url), urllib.parse.urlsplit(new_url)
+    old_scheme, new_scheme = old.scheme.lower(), new.scheme.lower()
+    if old.hostname != new.hostname or (old_scheme != new_scheme and (old_scheme, new_scheme) != ("http", "https")):
+        return False
+    try:
+        old_port, new_port = old.port or _DEFAULT_PORTS.get(old_scheme), new.port or _DEFAULT_PORTS.get(new_scheme)
+    except ValueError:  # the server named a port that is not a number: nothing can be sent there anyway
+        return False
+    return old_port == new_port or (old_port, new_port) == (_DEFAULT_PORTS["http"], _DEFAULT_PORTS["https"])
+
+
 class _CheckedRedirectHandler(urllib.request.HTTPRedirectHandler):
     """Re-applies the scheme allow-list to every redirect hop, not just the first URL.
 
@@ -54,41 +89,26 @@ class _CheckedRedirectHandler(urllib.request.HTTPRedirectHandler):
     169.254.169.254) is explicitly OUT of scope here: this module gates schemes, and a redirect to
     an internal ``http://`` address is still allowed.
 
-    It ALSO strips credential-bearing request headers on a CROSS-HOST hop. urllib's stock
-    ``redirect_request`` copies every header off the original request onto the new one, dropping only
-    ``content-length``/``content-type`` and comparing no hosts at all -- so a caller passing
-    ``headers={"Authorization": "Bearer <token>"}`` had that token re-sent verbatim to whatever host
-    the origin server named in ``Location``, with no error and no log line. Same-host hops (the
-    ordinary ``http->https`` or trailing-slash redirect) keep their headers, so authenticated APIs
-    that redirect within their own host keep working.
+    It also takes the credentials out of the request when :func:`keeps_credentials` says that the next address must not see them. urllib's stock
+    ``redirect_request`` copies every header onto the new request and compares no hosts at all, so a caller passing
+    ``headers={"Authorization": "Bearer <token>"}`` had that token sent on to whatever host the server named in ``Location``, with no error and no log
+    line. A redirect within the host keeps the headers, so an API that adds a trailing slash or moves the caller to https keeps working.
     """
 
-    # Matched case-insensitively against the copied header names. ``Cookie`` is included alongside
-    # the two auth headers because a session cookie is a bearer credential in every way that matters
-    # here; browsers likewise never send one cross-origin on a redirect.
-    SENSITIVE_HEADERS: FrozenSet[str] = frozenset({"authorization", "proxy-authorization", "cookie", "cookie2"})
-
-    def __init__(self, allowed_schemes: FrozenSet[str] = ALLOWED_SCHEMES) -> None:
+    def __init__(self, allowed_schemes: FrozenSet[str] = ALLOWED_SCHEMES, secret_headers: Iterable[str] = ()) -> None:
         self.allowed_schemes = allowed_schemes
+        self.secret_headers = frozenset(name.lower() for name in secret_headers)
 
     def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> Any:
-        """Validates ``newurl`` against this handler's scheme allow-list, delegates to urllib's stock
-        redirect handling, then removes :attr:`SENSITIVE_HEADERS` from the resulting request when the
-        hop crosses to a different host -- so a hop to a disallowed scheme raises
-        :class:`UnsafeURLError` and a hop to another host cannot carry the caller's credentials."""
+        """The request for the next address, without the caller's credentials when they must not go there.
+
+        Raises :class:`UnsafeURLError` for a ``newurl`` whose scheme is not allowed.
+        """
         require_http_url(newurl, self.allowed_schemes)
         new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
-        if new_req is None:
-            return None
-        old_host = urllib.parse.urlsplit(req.full_url).netloc.lower()
-        new_host = urllib.parse.urlsplit(new_req.full_url).netloc.lower()
-        if old_host != new_host:
-            # ``Request.headers`` keys are capitalized by ``Request.add_header``; compare lowercased
-            # so a caller-supplied "authorization" and urllib's "Authorization" are both caught.
-            for name in [k for k in new_req.headers if k.lower() in self.SENSITIVE_HEADERS]:
+        if new_req is not None and not keeps_credentials(req.full_url, new_req.full_url):
+            for name in [n for n in new_req.headers if is_credential_header(n) or n.lower() in self.secret_headers]:
                 del new_req.headers[name]
-            for name in [k for k in getattr(new_req, "unredirected_hdrs", {}) if k.lower() in self.SENSITIVE_HEADERS]:
-                del new_req.unredirected_hdrs[name]
         return new_req
 
 
@@ -98,6 +118,7 @@ def urlopen_checked(
     allowed_schemes: FrozenSet[str] = ALLOWED_SCHEMES,
     *,
     proxies: Optional[Dict[str, str]] = None,
+    secret_headers: Iterable[str] = (),
 ) -> Any:
     """``urllib.request.urlopen`` with the scheme validated first -- on the supplied URL AND on every
     redirect hop. Accepts a URL string or a prepared ``Request``.
@@ -114,12 +135,15 @@ def urlopen_checked(
       ``requests``' ``proxies={}, trust_env=False``, and it is the only way a caller can make
       "direct" a property of the call rather than of the machine it happens to run on.
     * a mapping -- exactly those proxies, environment ignored.
+
+    Headers that carry a credential do not follow a redirect to another host or from https to http. They are recognised by name (see
+    :func:`is_credential_header`); ``secret_headers`` names the ones that cannot be.
     """
     url = target if isinstance(target, str) else target.full_url
     require_http_url(url, allowed_schemes)
     # A dedicated opener (not the module-level default) so the redirect check applies here without
     # mutating global urllib state that other libraries in the process share.
-    handlers: list = [_CheckedRedirectHandler(allowed_schemes)]
+    handlers: list = [_CheckedRedirectHandler(allowed_schemes, secret_headers)]
     if proxies is not None:
         # FIRST in the chain and explicit: `build_opener` adds a default `ProxyHandler` only when
         # the caller supplies none, so passing one -- including an empty one -- is what suppresses

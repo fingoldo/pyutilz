@@ -5,6 +5,8 @@ real database, a real network endpoint, or a real LLM provider.
 """
 
 import asyncio
+import contextlib
+import io
 import re
 import types
 from unittest.mock import Mock, patch
@@ -528,6 +530,11 @@ def test_f49_none_proxy_pass_is_treated_as_unauthenticated(monkeypatch):
 # F22 / F23 -- CachedHttpClient
 # ---------------------------------------------------------------------------
 
+def _server_answering(body):
+    """Every request that the client sends is answered with ``body``."""
+    return patch("pyutilz.web.cached_client.urlopen_checked", side_effect=lambda *_args, **_kwargs: contextlib.nullcontext(io.BytesIO(body)))
+
+
 def test_f22_text_and_json_do_not_share_a_cache_key(tmp_path):
     """get_text writes {"text": ...} while get_json reads payload["data"], so a get_text entry
     poisoned the same url+tag for get_json with a permanent None."""
@@ -537,7 +544,7 @@ def test_f22_text_and_json_do_not_share_a_cache_key(tmp_path):
 
 def test_f22_get_json_after_get_text_still_fetches(tmp_path):
     client = CachedHttpClient(cache_dir=tmp_path, min_interval=0)
-    with patch.object(CachedHttpClient, "_fetch_bytes", return_value=b'{"a": 1}'):
+    with _server_answering(b'{"a": 1}'):
         assert client.get_text("http://x/a", "tag") == '{"a": 1}'
         assert client.get_json("http://x/a", "tag") == {"a": 1}
 
@@ -547,13 +554,13 @@ def test_f23_non_utf8_body_does_not_abort_the_batch(tmp_path):
     escaped and aborted the whole ingestion batch. Decoding with errors="replace" (what the
     sibling get_text already did) keeps the row usable instead."""
     client = CachedHttpClient(cache_dir=tmp_path, min_interval=0)
-    with patch.object(CachedHttpClient, "_fetch_bytes", return_value=b'{"name": "Caf\xe9"}'):
+    with _server_answering(b'{"name": "Caf\xe9"}'):
         assert client.get_json("http://x/b", "tag") == {"name": "Caf" + chr(0xFFFD)}
 
 
 def test_f23_undecodable_non_json_body_returns_none(tmp_path):
     client = CachedHttpClient(cache_dir=tmp_path, min_interval=0)
-    with patch.object(CachedHttpClient, "_fetch_bytes", return_value=b"\xff\xfe not json"):
+    with _server_answering(b"\xff\xfe not json"):
         assert client.get_json("http://x/c", "tag") is None
 
 

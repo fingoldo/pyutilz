@@ -248,12 +248,8 @@ class TestResponseSizeCap:
         body = b'{"a": "' + b"x" * 5000 + b'"}'
         with patch("pyutilz.web.cached_client.urlopen_checked", _fake_open(_CappedResponse(body))):
             assert client.get_json("https://example.org/big", "tag") is None
-        # The client's documented negative caching still writes an entry; what must never happen is
-        # the over-cap body itself landing in it.
-        entries = list(tmp_path.rglob("*.json"))
-        assert entries, "the client wrote no cache entry to inspect"
-        for entry in entries:
-            assert b"xxxx" not in entry.read_bytes()
+        # The limit is the client's own, so it says nothing about the document: neither the over-cap body nor "there is no such document" may be stored.
+        assert list(tmp_path.rglob("*")) == []
 
     def test_declared_content_length_is_refused_up_front(self, tmp_path):
         from pyutilz.web.cached_client import CachedHttpClient

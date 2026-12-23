@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Behaviour change
 
+- `CachedHttpClient` no longer stores an outage, a 429 or 5xx, a 401 or 403 or an oversized body as "no result"; delete such old entries.
+- `url_guard.urlopen_checked`: credentials no longer follow a redirect from https to http, nor `X-Api-Key` and similar headers one to another host or port.
 - `redislib.rexecute` no longer repeats `incr`, `rpush`, `lpop`, `eval` and the like when only the answer was lost; `replay=True` allows it.
 - `redislib.rconnect` creates a client that does not repeat commands by itself, as redis-py 6 does by default.
 - `psycopg2_pool` keeps up to `pool_max` idle connections open instead of one.
@@ -27,6 +29,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `core.retry_after.retry_after_seconds`; `web.url_guard.is_credential_header`, `keeps_credentials` and `urlopen_checked(secret_headers=...)`.
 - `db.regjobs_progress` and `regjobs_finalize` accept `taken_by`: a node that has lost its claim changes nothing and gets an empty result.
 - `polarslib.cast_f64_to_f32(exclude=...)` leaves columns as they are; `build_aggregate_features_polars(fragile_features=[])` fills the list with the names of features that can be undefined.
 - `pyutilz.performance.gpu_hw_launch` reads the launch limits of the current card instead of assuming 48 KB and a 2048-thread SM: `shared_bytes_per_block(static)` (the opt-in shared-memory limit less a kernel's static part, 0 without a device), `opt_in_dynamic_shared(kernel, bytes)` (raises a cupy kernel's dynamic shared-memory cap, only upward, or says the device cannot give it), `numba_opt_in_dynamic_shared` and `numba_launchable_with_shared(dispatcher, args, bytes)` (the same for numba kernels, compiling the specialization first when the request is past the default), `device_resident_threads()` (SM count x threads an SM holds, the capacity a grid-stride grid is sized against) and `device_fill_blocks(kernel, block)` (blocks the kernel keeps resident on the whole device). A probe that read no device no longer blanks the cached limits for the rest of the process.
@@ -81,6 +84,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `CachedHttpClient`: a body cut short is asked for again instead of being cached as the whole document or ending the batch.
+- `CachedHttpClient` reads a page in the encoding that the server or the page names, and JSON that starts with a byte order mark.
+- `CachedHttpClient`: a damaged cache entry, an address that cannot be sent and a redirect to another scheme no longer raise.
+- `CachedHttpClient`: `retries=0` sends one request, `get_text(cache_failures=True)` uses the stored answer, the offline variable accepts `on`.
 - `psycopg2_pool`: a borrowed connection has no open transaction, so `autocommit = True` is accepted; the modes a borrower sets end when it is released.
 - `psycopg2_pool` works with a database that lacks the `vector` extension when pgvector is installed.
 - `psycopg2_pool` and `db`: a forked child process opens connections of its own instead of sharing the sockets of its parent.
