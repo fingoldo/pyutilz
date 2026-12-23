@@ -321,14 +321,15 @@ class TestFullBenchmarkWiring:
         )
         assert len(list(bench.iterdir())) == 1
 
-    def test_performance_warnings_are_ignored_during_the_run(self, frame, fake_backends, monkeypatch):
+    def test_performance_warnings_are_ignored_during_the_run_and_only_then(self, frame, fake_backends, monkeypatch):
         # Observed through the effect, not through ``warnings.filters``: on a free-threaded build the warnings state is
         # context-local and the call's filter never appears in the module-level list.
+        def noisy(res, temp_folder, df, nrepeats):
+            warnings.warn("in the run", pd.errors.PerformanceWarning, stacklevel=1)
+
+        monkeypatch.setattr(facade, "benchmark_dataframe_orc_compression", noisy)
         with warnings.catch_warnings(record=True) as seen:
             warnings.simplefilter("always")
-            warnings.warn("before the run", pd.errors.PerformanceWarning, stacklevel=1)
-            assert len(seen) == 1
             benchmarks.benchmark_dataframe_compression(frame, head=0, return_styled=False, verbose=False)
-            del seen[:]
             warnings.warn("after the run", pd.errors.PerformanceWarning, stacklevel=1)
-            assert seen == []
+        assert [str(entry.message) for entry in seen if issubclass(entry.category, pd.errors.PerformanceWarning)] == ["after the run"]

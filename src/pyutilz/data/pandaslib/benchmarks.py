@@ -7,7 +7,7 @@ Split out of the historical flat ``pyutilz.data.pandaslib`` module; re-exported
 from the package ``__init__`` to preserve the public import surface.
 """
 
-from typing import Dict
+from typing import Dict, Tuple
 
 from ._common import (
     Any,
@@ -90,6 +90,67 @@ def pack_benchmark_results(
     res.append([config, *list(chain(*[(np.mean(arr), np.std(arr)) for arr in (read_times, write_times, read_sizes, write_sizes)]))])
 
 
+def _measure_config(res: List[Any], df: pd.DataFrame, fname: str, nrepeats: int, config: str, methods: Tuple[str, dict, str, dict]) -> Optional[Exception]:
+    """Measure one config and append its row to ``res``; an error is returned instead of raised, so that the other configs still run.
+
+    ``methods`` is ``(read_method, read_params, write_method, write_params)``.
+    """
+    read_method, read_params, write_method, write_params = methods
+    try:
+        timings = _facade.measure_read_write_performance(
+            df=df,
+            fname=fname,
+            read_method=read_method,
+            read_params=read_params,
+            write_method=write_method,
+            write_params=write_params,
+            nrepeats=nrepeats,
+        )
+    except Exception as exc:  # a missing package, a codec or a level that the engine does not know, a dtype that the format cannot hold
+        return exc
+    _facade.pack_benchmark_results(res, config, *timings)
+    return None
+
+
+def _log_skipped(failures: Dict[str, Optional[Exception]]) -> None:
+    """One warning per reason with the names of the configs that failed for it; a config without an error is passed over."""
+    by_reason: Dict[str, List[str]] = {}
+    for config, error in failures.items():
+        if error is not None:
+            by_reason.setdefault(f"{type(error).__name__}: {error}", []).append(config)
+    for reason, configs in by_reason.items():
+        logger.warning("Skipping config %s: %s", ", ".join(configs), reason)
+
+
+def _sweep_parquet_engine(
+    res: List[Any], temp_folder: str, df: pd.DataFrame, nrepeats: int, engine: str, max_compression_level: int, skip_configs: tuple, write_method: str
+) -> None:
+    """Measure one parquet engine with every codec, first at the default level and then at the levels 1 to ``max_compression_level``.
+
+    An engine that cannot be loaded is left out with one warning, and so are the levels of a codec that fails at its default level.
+    """
+    engine_params = {} if write_method == "write_parquet" else {"engine": engine}
+
+    def run(config: str, **codec_params: Any) -> Optional[Exception]:
+        """Measure this engine with the given codec, and level if there is one, under the name ``config``."""
+        methods = ("read_parquet", dict(engine_params), write_method, {**engine_params, **codec_params})
+        return _measure_config(res, df, join(temp_folder, f"{config}.parquet"), nrepeats, config, methods)
+
+    rows_before = len(res)
+    for compr in tqdmu("snappy gzip brotli lz4 zstd".split(), desc="parquet compression method", leave=False):
+        base = f"parquet-{engine}-{compr}"
+        if base in skip_configs:
+            continue
+        error = run(base, compression=compr)
+        if isinstance(error, ImportError) and len(res) == rows_before:
+            logger.warning("Skipping parquet engine %s: %s", engine, error)
+            return
+        results = {base: error}
+        if error is None:
+            results.update((f"{base}-{level}", run(f"{base}-{level}", compression=compr, compression_level=level)) for level in range(1, max_compression_level + 1))
+        _log_skipped(results)
+
+
 def benchmark_dataframe_parquet_compression(
     df: pd.DataFrame,
     temp_folder: str,
@@ -104,57 +165,14 @@ def benchmark_dataframe_parquet_compression(
     Returns a dataframe with one row per ``{engine}-{codec}[-{level}]`` config and mean/std
     read/write time & size columns (``config``, ``mean_read_time``, ``std_read_time``,
     ``mean_write_time``, ``std_write_time``, ``mean_read_size``, ``std_read_size``,
-    ``mean_write_size``, ``std_write_size``). Configs listed in ``skip_configs`` are skipped; per-level
-    configs that error out are logged and skipped rather than aborting the whole benchmark.
+    ``mean_write_size``, ``std_write_size``). Configs listed in ``skip_configs`` are skipped; an engine that cannot be
+    loaded and a codec or level that errors out are logged and skipped rather than aborting the whole benchmark.
     """
     res: List[Any] = []
-    file_format = "parquet"
     if write_method == "write_parquet":
         engines = ("main",)
-    for engine in tqdmu(engines, desc=f"{file_format} engine", leave=False):
-
-        if write_method == "write_parquet":
-            engine_params = {}
-        else:
-            engine_params = dict(engine=engine)
-
-        for compr in tqdmu("snappy gzip brotli lz4 zstd".split(), desc=f"{file_format} compression method", leave=False):
-
-            if f"{file_format}-{engine}-{compr}" in skip_configs:
-                continue
-
-            config = f"{file_format}-{engine}-{compr}"
-            fname = join(temp_folder, rf"{config}.{file_format}")
-            read_times, write_times, read_sizes, write_sizes = _facade.measure_read_write_performance(
-                df=df,
-                fname=fname,
-                read_method="read_parquet",
-                read_params=dict(**engine_params),
-                write_method=write_method,
-                write_params=dict(**engine_params, compression=compr),
-                nrepeats=nrepeats,
-            )
-
-            _facade.pack_benchmark_results(res, config, read_times, write_times, read_sizes, write_sizes)
-
-            for compression_level in range(1, max_compression_level + 1):
-                config = f"{file_format}-{engine}-{compr}-{compression_level}"
-
-                fname = join(temp_folder, rf"{config}.{file_format}")
-                try:
-                    read_times, write_times, read_sizes, write_sizes = _facade.measure_read_write_performance(
-                        df=df,
-                        fname=fname,
-                        read_method="read_parquet",
-                        read_params=dict(**engine_params),
-                        write_method=write_method,
-                        write_params=dict(**engine_params, compression=compr, compression_level=compression_level),
-                        nrepeats=nrepeats,
-                    )
-
-                    _facade.pack_benchmark_results(res, config, read_times, write_times, read_sizes, write_sizes)
-                except Exception:
-                    logger.warning(f"Skipping config {config}")  # audit-exempt: unthrottled_hot_loop_log -- per skipped config in a benchmark sweep of a few dozen configs
+    for engine in tqdmu(engines, desc="parquet engine", leave=False):
+        _sweep_parquet_engine(res, temp_folder, df, nrepeats, engine, max_compression_level, skip_configs, write_method)
 
     return pd.DataFrame(
         res,
@@ -173,24 +191,17 @@ def _run_compression_sweep(res, temp_folder, df, nrepeats, file_format, sweep):
     write_method, write_params)`` tuples; an empty ``compr_label`` means a single default
     config (no compression suffix in the config name/filename).
 
-    2026-08-02 near-duplicate-function-body finding: the pickle/hdf/csv/orc/feather compression
-    benchmarks independently duplicated this file-naming + measure + pack step around their own
-    per-config loop; only the per-format list of configs to sweep now differs between them.
+    The pickle/hdf/csv/orc/feather compression benchmarks share this file-naming + measure + pack
+    step; only the per-format list of configs to sweep differs between them. A config that fails
+    (a codec whose package is missing, say) is logged and skipped, and the rest still run.
     """
+    failures: Dict[str, Optional[Exception]] = {}
     for compr_label, read_method, read_params, write_method, write_params in sweep:
         config = f"{file_format}-{compr_label}" if compr_label else file_format
         suffix = f".{compr_label}" if compr_label else ""
         fname = join(temp_folder, rf"{config}.{file_format}{suffix}")
-        read_times, write_times, read_sizes, write_sizes = _facade.measure_read_write_performance(
-            df=df,
-            fname=fname,
-            read_method=read_method,
-            read_params=read_params,
-            write_method=write_method,
-            write_params=write_params,
-            nrepeats=nrepeats,
-        )
-        _facade.pack_benchmark_results(res, config, read_times, write_times, read_sizes, write_sizes)
+        failures[config] = _measure_config(res, df, fname, nrepeats, config, (read_method, read_params, write_method, write_params))
+    _log_skipped(failures)
 
 
 def _standard_method_compression_sweep(file_format: str, read_method: str, write_method: str, extra_write_params: Optional[dict] = None):
@@ -213,14 +224,15 @@ def benchmark_dataframe_pickle_compression(res: List[Any], temp_folder: str, df:
 
 
 def benchmark_dataframe_hdf_compression(res: List[Any], temp_folder: str, df: pd.DataFrame, nrepeats: int) -> None:
-    """Benchmark HDF5 read/write across compression libraries (zlib/lzo/bzip2/blosc) and compression levels, appending each config's results to ``res`` in place."""
+    """Benchmark HDF5 read/write across compression libraries (zlib/lzo/bzip2/blosc) and levels, appending the row of each ``hdf-{library}-{level}`` to ``res``."""
     file_format = "hdf"
 
     def sweep():
         """Yield one (compr, read_method, read_params, write_method, write_params) tuple per (level, compr) combination."""
         for level in tqdmu(range(1, 10), desc=f"{file_format} engine", leave=False):
             for compr in tqdmu("zlib lzo bzip2 blosc".split(), desc=f"{file_format} compression method", leave=False):
-                yield compr, "read_hdf", dict(complib=compr), "to_hdf", dict(complib=compr, complevel=level, key="test")
+                # mode="w": the default appends, and the size would then include the space of the table that the repeat before had written.
+                yield f"{compr}-{level}", "read_hdf", dict(complib=compr), "to_hdf", dict(complib=compr, complevel=level, key="test", mode="w")
 
     _run_compression_sweep(res, temp_folder, df, nrepeats, file_format, sweep())
 
@@ -242,6 +254,32 @@ def benchmark_dataframe_feather_compression(res: List[Any], temp_folder: str, df
     _run_compression_sweep(res, temp_folder, df, nrepeats, "feather", [("", "read_feather", dict(), "to_feather", dict())])
 
 
+def _run_all_formats(res: List[Any], temp_folder: str, df: pd.DataFrame, nrepeats: int) -> None:
+    """Run the benchmark of every format and collect the rows in ``res``; a format that fails as a whole is logged and does not stop the others."""
+    for func in (
+        _facade.benchmark_dataframe_feather_compression,
+        _facade.benchmark_dataframe_orc_compression,
+        _facade.benchmark_dataframe_hdf_compression,
+        _facade.benchmark_dataframe_pickle_compression,
+        _facade.benchmark_dataframe_csv_compression,
+    ):
+        try:
+            func(res, temp_folder, df, nrepeats)
+        except Exception as e:  # noqa: PERF203 -- per-iteration fault isolation is intentional (one benchmark failing shouldn't skip the rest)
+            logger.error(e)
+
+    # Parquet has different signature, handle separately
+    try:
+        parquet_results = _facade.benchmark_dataframe_parquet_compression(df, temp_folder, nrepeats)
+        # Rows, not records: `res` holds LISTS (see pack_benchmark_results), and pd.DataFrame() renders a
+        # dict inside a list-of-rows as its KEYS, so every parquet row used to come out as a row of the
+        # literal strings "config", "mean_read_times", ... -- which the very next sort_values() then
+        # compared against floats and died on with an unrelated-looking numpy UFuncTypeError.
+        res.extend(parquet_results.itertuples(index=False, name=None))
+    except Exception as e:
+        logger.error(e)
+
+
 def benchmark_dataframe_compression(
     df: pd.DataFrame,
     head: int = 100_000,
@@ -252,9 +290,10 @@ def benchmark_dataframe_compression(
     should_clean_temp_folder: bool = True,
     verbose: bool = True,
 ) -> Any:
-    """Tries various formats & compressiom methods on a part of your dataframe, reports write, read data size & durations."""
-    warnings.simplefilter(action="ignore", category=pd.errors.PerformanceWarning)
+    """Tries various formats & compression methods on a part of your dataframe, reports write, read data size & durations.
 
+    A format, an engine or a codec that does not work here (its package is not installed, say) is missing from the result, and a warning names it.
+    """
     if head:
         df = df.head(head).reset_index(drop=True)
 
@@ -268,29 +307,9 @@ def benchmark_dataframe_compression(
 
     res: Any = []
     try:
-
-        for func in (
-            _facade.benchmark_dataframe_feather_compression,
-            _facade.benchmark_dataframe_orc_compression,
-            _facade.benchmark_dataframe_hdf_compression,
-            _facade.benchmark_dataframe_pickle_compression,
-            _facade.benchmark_dataframe_csv_compression,
-        ):
-            try:
-                func(res, temp_folder, df, nrepeats)
-            except Exception as e:  # noqa: PERF203 -- per-iteration fault isolation is intentional (one benchmark failing shouldn't skip the rest)
-                logger.error(e)
-
-        # Parquet has different signature, handle separately
-        try:
-            parquet_results = _facade.benchmark_dataframe_parquet_compression(df, temp_folder, nrepeats)
-            # Rows, not records: `res` holds LISTS (see pack_benchmark_results), and pd.DataFrame() renders a
-            # dict inside a list-of-rows as its KEYS, so every parquet row used to come out as a row of the
-            # literal strings "config", "mean_read_times", ... -- which the very next sort_values() then
-            # compared against floats and died on with an unrelated-looking numpy UFuncTypeError.
-            res.extend(parquet_results.itertuples(index=False, name=None))
-        except Exception as e:
-            logger.error(e)
+        with warnings.catch_warnings():  # for this run only: the filters belong to the caller
+            warnings.simplefilter(action="ignore", category=pd.errors.PerformanceWarning)
+            _run_all_formats(res, temp_folder, df, nrepeats)
     finally:
         if should_clean_temp_folder:
             shutil.rmtree(temp_folder, ignore_errors=True)

@@ -240,10 +240,10 @@ class TestGetSuspiciouslyConstantColumns:
         assert "a" in result
         assert "b" not in result
 
-    def test_single_value(self):
+    def test_a_single_row_says_nothing_about_a_column(self):
         df = pd.DataFrame({"a": [5]})
-        result = get_suspiciously_constant_columns(df)
-        assert "a" in result
+        assert get_suspiciously_constant_columns(df) == []
+        assert get_suspiciously_constant_columns(pd.concat([df, df])) == ["a"]
 
     def test_all_nan(self):
         df = pd.DataFrame({"a": [np.nan, np.nan]})

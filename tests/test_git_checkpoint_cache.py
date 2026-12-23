@@ -3,6 +3,12 @@
 from __future__ import annotations
 
 import gzip
+import logging
+import sqlite3
+from contextlib import closing
+
+import pytest
+
 from pyutilz.core import jsonlib
 from pyutilz.data.git_checkpoint_cache import (
     read_bytes_with_checkpoint_fallback,
@@ -10,6 +16,7 @@ from pyutilz.data.git_checkpoint_cache import (
     write_bytes_checkpoint,
     write_json_checkpoint,
 )
+from pyutilz.system import incremental_backup
 
 
 def test_json_checkpoint_round_trips(tmp_path):
@@ -200,3 +207,80 @@ def test_a_restored_cache_has_sorted_keys_even_when_the_checkpoint_does_not(tmp_
     read_json_with_checkpoint_fallback(cache_path, checkpoint_path)
     text = cache_path.read_text(encoding="utf-8")
     assert text.index('"a"') < text.index('"b"')
+
+
+def _database(path, rows, journal_mode="wal"):
+    """An open connection to a new SQLite database with ``rows`` committed rows."""
+    connection = sqlite3.connect(str(path), isolation_level=None)
+    connection.execute(f"PRAGMA journal_mode={journal_mode}")
+    connection.execute("BEGIN")
+    connection.execute("CREATE TABLE verdicts (v INTEGER)")
+    connection.executemany("INSERT INTO verdicts VALUES (?)", [(value,) for value in range(rows)])
+    connection.execute("COMMIT")
+    return connection
+
+
+def _rows(path):
+    with closing(sqlite3.connect(str(path))) as connection:
+        return connection.execute("SELECT count(*) FROM verdicts").fetchone()[0]
+
+
+@pytest.mark.parametrize("journal_mode", ["wal", "delete"])
+def test_a_checkpoint_of_an_open_database_has_every_committed_row(tmp_path, journal_mode):
+    cache_path, checkpoint_path, restored = tmp_path / "cache.db", tmp_path / "cache.db.gz", tmp_path / "restored" / "cache.db"
+    with closing(_database(cache_path, 100, journal_mode)):
+        write_bytes_checkpoint(cache_path, checkpoint_path)
+        first = checkpoint_path.read_bytes()
+        write_bytes_checkpoint(cache_path, checkpoint_path)
+    assert checkpoint_path.read_bytes() == first, "an unchanged database must not show up as a change in git"
+    assert read_bytes_with_checkpoint_fallback(restored, checkpoint_path) is True
+    assert _rows(restored) == 100
+
+
+def test_the_log_of_a_lost_database_is_not_replayed_into_the_restored_one(tmp_path, caplog):
+    live, place, checkpoint_path = tmp_path / "live.db", tmp_path / "place" / "cache.db", tmp_path / "cache.db.gz"
+    place.parent.mkdir()
+    with closing(_database(live, 100)) as connection:
+        write_bytes_checkpoint(live, checkpoint_path)
+        connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        connection.execute("DELETE FROM verdicts WHERE v >= 5")
+        (place.parent / "cache.db-wal").write_bytes((tmp_path / "live.db-wal").read_bytes())
+    with caplog.at_level(logging.WARNING):
+        assert read_bytes_with_checkpoint_fallback(place, checkpoint_path) is True
+    assert _rows(place) == 100
+    assert any("cache.db-wal" in record.getMessage() for record in caplog.records)
+
+
+def test_a_locked_database_keeps_the_checkpoint_as_it_was(tmp_path, monkeypatch):
+    monkeypatch.setattr(incremental_backup, "LOCK_WAIT_SECONDS", 0.1)
+    cache_path, checkpoint_path = tmp_path / "cache.db", tmp_path / "cache.db.gz"
+    with closing(_database(cache_path, 3, "delete")) as connection:
+        write_bytes_checkpoint(cache_path, checkpoint_path)
+        before = checkpoint_path.read_bytes()
+        connection.execute("BEGIN EXCLUSIVE")
+        connection.execute("INSERT INTO verdicts VALUES (3)")
+        with pytest.raises(sqlite3.OperationalError, match="locked"):
+            write_bytes_checkpoint(cache_path, checkpoint_path)
+        connection.execute("ROLLBACK")
+    assert checkpoint_path.read_bytes() == before
+
+
+def test_a_damaged_database_keeps_the_checkpoint_as_it_was(tmp_path):
+    cache_path, checkpoint_path = tmp_path / "cache.db", tmp_path / "cache.db.gz"
+    _database(cache_path, 5000, "delete").close()
+    write_bytes_checkpoint(cache_path, checkpoint_path)
+    before = checkpoint_path.read_bytes()
+    cache_path.write_bytes(cache_path.read_bytes()[:10_000])
+    with pytest.raises(sqlite3.DatabaseError):
+        write_bytes_checkpoint(cache_path, checkpoint_path)
+    assert checkpoint_path.read_bytes() == before
+
+
+def test_an_empty_file_does_not_replace_the_checkpoint(tmp_path):
+    cache_path, checkpoint_path = tmp_path / "ledger.jsonl", tmp_path / "ledger.jsonl.gz"
+    cache_path.write_bytes(b"row\n")
+    write_bytes_checkpoint(cache_path, checkpoint_path)
+    cache_path.write_bytes(b"")
+    write_bytes_checkpoint(cache_path, checkpoint_path)
+    assert read_bytes_with_checkpoint_fallback(cache_path, checkpoint_path) is True
+    assert cache_path.read_bytes() == b"row\n"

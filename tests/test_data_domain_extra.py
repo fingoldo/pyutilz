@@ -78,21 +78,23 @@ class TestRemoveStaleColumns:
 
 
 class TestShowcaseDfColumnsDropnaGate:
+    """``max_cat_uniq_qty`` counts the values that are shown: the nulls are one of them only with ``dropna=False``."""
+
+    VALUES = [0] * 150 + list(range(1, 50)) + [None] * 100
+
+    @staticmethod
+    def _check(df):
+        gate = {"cols": ["x"], "max_cat_uniq_qty": 50, "max_unique_percent": 0.01, "use_print": False}
+        rare, uninformative = showcase_df_columns(df, dropna=True, **gate)
+        assert sorted(rare["x"]) == list(range(1, 50))
+        assert uninformative == {"x": pytest.approx(49 / 199)}
+        assert showcase_df_columns(df, dropna=False, **gate) == ({}, {}), "the nulls are the 51st value here"
+
     def test_pandas_dropna_true_respects_gate(self):
-        vals = list(range(50)) * 2 + [None] * 100
-        df = pd.DataFrame({"x": vals})
-        r, u = showcase_df_columns(df, cols=["x"], dropna=True, max_cat_uniq_qty=50, max_unique_percent=0.9, use_print=False)
-        assert "x" in r
-        assert r["x"]
-        assert u.get("x") == 1.0
+        self._check(pd.DataFrame({"x": self.VALUES}))
 
     def test_polars_dropna_true_respects_gate(self):
-        vals = list(range(50)) * 2 + [None] * 100
-        df = pl.DataFrame({"x": pl.Series(vals, dtype=pl.Int64)})
-        r, u = showcase_df_columns(df, cols=["x"], dropna=True, max_cat_uniq_qty=50, max_unique_percent=0.9, use_print=False)
-        assert "x" in r
-        assert r["x"]
-        assert u.get("x") == 1.0
+        self._check(pl.DataFrame({"x": pl.Series(self.VALUES, dtype=pl.Int64)}))
 
 
 class TestSmartRatiosDocstring:

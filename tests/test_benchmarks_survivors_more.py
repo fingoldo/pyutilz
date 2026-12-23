@@ -100,10 +100,10 @@ class TestParquetDetails:
 
 
 class TestNamedConfigs:
-    def test_hdf_rows_are_named_by_library(self, frame, tmp_path, distinct_measure):
+    def test_hdf_rows_are_named_by_library_and_level(self, frame, tmp_path, distinct_measure):
         res = []
         benchmarks.benchmark_dataframe_hdf_compression(res, str(tmp_path), frame, 1)
-        assert {r[0] for r in res} == {"hdf-zlib", "hdf-lzo", "hdf-bzip2", "hdf-blosc"}
+        assert {r[0] for r in res} == {f"hdf-{library}-{level}" for library in ("zlib", "lzo", "bzip2", "blosc") for level in range(1, 10)}
 
     def test_csv_rows_are_named_and_write_the_compression_method_only(self, frame, tmp_path, distinct_measure):
         res = []

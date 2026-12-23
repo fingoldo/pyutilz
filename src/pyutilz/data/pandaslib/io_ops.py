@@ -179,19 +179,25 @@ def _add_sentinel_column(tmp_df: pd.DataFrame, filename: str, sentinel_field: st
 def _list_sources(folder: str, template: str, exclude: Optional[str], joint_path: Optional[str]) -> Tuple[List[str], bool]:
     """The files to merge, sorted by name because a file system may list them in any order, and whether ``joint_path`` is there too.
 
-    ``exclude`` is looked for in the part of the path below ``folder``. Checksum files are not sources.
+    ``exclude`` is looked for in the part of the path below ``folder``. Checksum files are not sources. A warning says why there is nothing to merge.
     """
     root = join(os.path.normpath(folder), "")
     joint = os.stat(joint_path) if joint_path and os.path.exists(joint_path) else None
-    names, has_joint = [], False
+    names, has_joint, left_out = [], False, 0
     for filename in sorted(glob.glob(join(glob.escape(folder) if os.path.isdir(folder) else folder, template))):
         path = os.path.normpath(filename)
-        if filename.endswith(_SIDECAR) or (exclude and exclude in (path[len(root) :] if path.startswith(root) else path)):
+        if filename.endswith(_SIDECAR):
+            continue
+        if exclude and exclude in (path[len(root) :] if path.startswith(root) else path):
+            left_out += 1
             continue
         if joint is not None and os.path.samestat(os.stat(filename), joint):
             has_joint = True
         else:
             names.append(filename)
+    if not names and not has_joint:
+        reason = f"all {left_out} that match {template!r} are left out by exclude={exclude!r}" if left_out else f"none matches {template!r}"
+        logger.warning("No file to merge in %s: %s", folder, reason)
     return names, has_joint
 
 

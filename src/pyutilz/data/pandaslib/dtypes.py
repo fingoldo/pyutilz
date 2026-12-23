@@ -4,6 +4,8 @@ Split out of the historical flat ``pyutilz.data.pandaslib`` module; re-exported
 from the package ``__init__`` to preserve the public import surface.
 """
 
+from __future__ import annotations  # the annotations name polars, which is an optional package
+
 import math
 from typing import Callable, Iterator, List
 
@@ -585,7 +587,7 @@ def get_df_memory_consumption(df: Any, max_cols: int = 0, deep: bool = True) -> 
     float
         Memory consumption in bytes.
     """
-    if isinstance(df, pl.DataFrame):
+    if pl is not None and isinstance(df, pl.DataFrame):
         # polars provides direct method
         return float(df.estimated_size())
 
@@ -670,7 +672,7 @@ def ensure_dataframe_float32_convertability(
     WARNING names them, so an id column such as 16777217 does not silently become 16777216.0.
     """
 
-    if isinstance(df, pl.DataFrame):
+    if pl is not None and isinstance(df, pl.DataFrame):
         # Imported here rather than at module scope: pandaslib must stay usable without paying
         # polarslib's import-time setup, and this is the only polars-specific branch in the file.
         # cast_f64_to_f32 is the polars mirror of this function and carries the same 2**24 warning.

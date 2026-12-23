@@ -164,24 +164,24 @@ class TestRareBoundaries:
     def test_values_exactly_at_the_threshold_are_rare_and_none_is_non_rare(self):
         rare, uninformative = frames._rare_and_uninformative_from_lists(["a", "b"], [5, 5], 0.5)
         assert rare == ["a", "b"]
-        assert uninformative == pytest.approx(1.0)
+        assert uninformative is None
 
     def test_a_zero_total_column_reports_no_uninformative_fraction(self):
-        assert frames._rare_and_uninformative_from_lists(["a"], [0], 0.1) == (["a"], 0.0)
+        assert frames._rare_and_uninformative_from_lists(["a"], [0], 0.1) == (["a"], None)
 
-    def test_a_single_rare_value_with_a_total_of_one_is_fully_uninformative(self):
-        assert frames._rare_and_uninformative_from_lists(["a"], [1], 1.0) == (["a"], 1.0)
+    def test_a_single_value_that_counts_as_rare_leaves_no_dominant_one(self):
+        assert frames._rare_and_uninformative_from_lists(["a"], [1], 1.0) == (["a"], None)
 
     def test_value_counts_exactly_at_the_threshold_are_rare_and_none_is_non_rare(self):
         rare, uninformative = frames._rare_and_uninformative_from_value_counts(pd.Series([5, 5], index=["a", "b"]), 0.5)
         assert rare == ["a", "b"]
-        assert uninformative == pytest.approx(1.0)
+        assert uninformative is None
 
     def test_a_zero_total_value_counts_reports_no_uninformative_fraction(self):
-        assert frames._rare_and_uninformative_from_value_counts(pd.Series([0], index=["a"]), 0.1) == (["a"], 0.0)
+        assert frames._rare_and_uninformative_from_value_counts(pd.Series([0], index=["a"]), 0.1) == (["a"], None)
 
-    def test_a_single_rare_value_with_a_total_of_one_is_fully_uninformative_in_value_counts(self):
-        assert frames._rare_and_uninformative_from_value_counts(pd.Series([1], index=["a"]), 1.0) == (["a"], 1.0)
+    def test_a_single_value_that_counts_as_rare_leaves_no_dominant_one_in_value_counts(self):
+        assert frames._rare_and_uninformative_from_value_counts(pd.Series([1], index=["a"]), 1.0) == (["a"], None)
 
 
 class TestPolarsValueCountsPrinting:
@@ -391,10 +391,15 @@ class TestShowcaseMarkdownAndValues:
 
 
 class TestPandasSingleValueBoundary:
-    def test_a_single_value_column_that_is_wholly_rare_is_fully_uninformative(self):
+    def test_a_constant_column_is_uninformative_with_no_other_rows(self):
+        rare, uninformative = frames.showcase_df_columns(pd.DataFrame({"a": ["a", "a", "a"]}), use_print=False, use_markdown=False)
+        assert rare == {}
+        assert uninformative == {"a": 0.0}
+
+    def test_a_threshold_that_makes_every_value_rare_leaves_no_dominant_one(self):
         rare, uninformative = frames.showcase_df_columns(pd.DataFrame({"a": ["a", "a", "a"]}), use_print=False, use_markdown=False, max_unique_percent=1.0)
         assert rare == {"a": ["a"]}
-        assert uninformative == {"a": pytest.approx(1.0)}
+        assert uninformative == {}
 
 
 class TestShowcaseDefaults:
@@ -468,10 +473,15 @@ class TestPolarsSingleValueColumns:
         out = capsys.readouterr().out
         assert "alpha" in out and "beta" in out
 
-    def test_a_single_wholly_rare_polars_value_is_fully_uninformative(self):
+    def test_a_constant_polars_column_is_uninformative_with_no_other_rows(self):
+        rare, uninformative = frames.showcase_df_columns(pl.DataFrame({"a": ["x"] * 3}), use_print=False, use_markdown=False)
+        assert rare == {}
+        assert uninformative == {"a": 0.0}
+
+    def test_a_threshold_that_makes_every_polars_value_rare_leaves_no_dominant_one(self):
         rare, uninformative = frames.showcase_df_columns(pl.DataFrame({"a": ["x"] * 3}), use_print=False, use_markdown=False, max_unique_percent=1.0)
         assert rare == {"a": ["x"]}
-        assert uninformative == {"a": pytest.approx(1.0)}
+        assert uninformative == {}
 
 
 class TestPolarsDisplayWithoutRareAnalysis:

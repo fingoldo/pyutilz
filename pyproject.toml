@@ -118,11 +118,8 @@ pandas = [
     "pandas>=1.5",
     # numpy moved to core [project.dependencies] (transitively required by numba, itself core).
     "pyarrow>=10.0",
-    # data/pandaslib/_common.py (the shared-imports hub every pandaslib submodule pulls in)
-    # unconditionally imports polars too, purely to re-export it for sibling submodules --
-    # found 2026-07-21 audit: `pip install pyutilz[pandas]` alone could not import
-    # `pyutilz.data.pandaslib`. Declaring it here (rather than a lazy-import refactor of the
-    # hub) matches how this project already resolves this bug class elsewhere in this file.
+    # pandaslib works on pandas frames without polars. It is declared for the functions that take frames of both libraries:
+    # showcase_df_columns, get_df_memory_consumption and ensure_dataframe_float32_convertability.
     "polars>=1.0",
     # pandas itself hard-requires python-dateutil at import time (its own real pip dependency) --
     # declared explicitly rather than relying on that transitive pull, matching the project's

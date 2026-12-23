@@ -1,4 +1,7 @@
-"""Shared-imports hub for pyutilz.data.polarslib submodules: re-exports common third-party/stdlib names and constants."""
+"""Shared-imports hub for pyutilz.data.polarslib submodules: re-exports common third-party/stdlib names and constants.
+
+``polars`` is needed while the package is imported, so without it the import fails here, with the name of the extra to install.
+"""
 
 # ----------------------------------------------------------------------------------------------------------------------------
 # LOGGING
@@ -27,10 +30,9 @@ pl: Any
 cs: Any
 try:
     import polars as pl  # type: ignore[no-redef]
-    import polars.selectors as cs  # type: ignore[no-redef]
-except ImportError:  # optional extra 'polars': absent in a core-only install
-    pl = None
-    cs = None
+    import polars.selectors as cs  # type: ignore[no-redef]  # noqa: F401
+except ImportError as exc:  # optional extra 'polars': absent in a core-only install
+    raise ImportError(f"pyutilz.data.polarslib needs the 'polars' extra (pip install \"pyutilz[polars]\"): {exc}", name=exc.name) from exc
 import numpy as np  # noqa: F401
 
 
@@ -59,7 +61,7 @@ POLARS_DEFAULT_QUANTILES: list = [0.1, 0.25, 0.5, 0.75, 0.9]
 
 import inspect as _inspect
 
-_EXPLODE_TAKES_EMPTY_AS_NULL = pl is not None and "empty_as_null" in _inspect.signature(pl.LazyFrame.explode).parameters
+_EXPLODE_TAKES_EMPTY_AS_NULL = "empty_as_null" in _inspect.signature(pl.LazyFrame.explode).parameters
 
 
 def explode_keeping_empty_as_null(frame: Any, *columns: Any) -> Any:

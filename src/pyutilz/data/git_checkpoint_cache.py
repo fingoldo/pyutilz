@@ -16,8 +16,9 @@ Two independent shapes are supported, matching the two the downstream project ac
   single JSON-serializable object (typically ``dict[str, Any]``) rewritten wholesale on every
   write -- the common shape for a ``{id: verdict}``-style cache.
 - :func:`write_bytes_checkpoint` / :func:`read_bytes_with_checkpoint_fallback` for a cache that is
-  itself a flat file on disk (a JSONL append-only ledger, a SQLite database dump) -- the checkpoint
-  is a byte-for-byte gzip of whatever the live file currently holds, no re-serialization.
+  itself a file on disk (a JSONL append-only ledger, a SQLite database) -- the checkpoint is a gzip of
+  whatever the live file currently holds, no re-serialization. A SQLite database is copied through
+  SQLite, because the rows written last may still lie in its ``-wal`` file and not in the database file.
 
 Both write paths use the same atomic-rename discipline as the rest of this package's file-writing
 helpers (a per-process-unique temp file, then ``Path.replace``): a crash mid-write can never leave
@@ -32,11 +33,16 @@ is itself the durability guarantee a project already relies on for everything el
 from __future__ import annotations
 
 import gzip
+import logging
+import sqlite3
+import tempfile
 from pathlib import Path
 from typing import Any
 
 from pyutilz.core import jsonlib
 from pyutilz.core.atomic_write import replace_content
+
+logger = logging.getLogger(__name__)
 
 
 def _atomic_write_bytes(path: Path, payload: bytes) -> None:
@@ -73,14 +79,53 @@ def read_json_with_checkpoint_fallback(cache_path: Path, checkpoint_path: Path) 
     return obj
 
 
+def _current_content(path: Path) -> bytes:
+    """What the file at ``path`` holds now; of a SQLite database a consistent copy, with the rows that only its write-ahead log has yet.
+
+    SQLite is asked whether the file is a database, instead of reading its first bytes here: on POSIX systems closing a file drops every lock that
+    the process holds on it, also the locks of an open connection to the same database.
+    """
+    from pyutilz.system.incremental_backup import snapshot_sqlite
+
+    with tempfile.TemporaryDirectory() as folder:
+        try:
+            return snapshot_sqlite(path, Path(folder) / "snapshot").read_bytes()
+        except sqlite3.DatabaseError as exc:
+            if "not a database" not in str(exc):
+                raise  # locked or damaged: a copy of its bytes would replace a good checkpoint with a torn one
+    return path.read_bytes()
+
+
 def write_bytes_checkpoint(cache_path: Path, checkpoint_path: Path) -> None:
-    """Gzip a byte-for-byte snapshot of the file at ``cache_path`` to ``checkpoint_path``,
-    atomically. For a cache that IS a file on disk (a JSONL ledger, a SQLite database) rather than
-    an in-memory object serialized fresh each time -- no re-serialization, just a compressed copy
-    of whatever bytes are currently there. A no-op if ``cache_path`` does not exist yet."""
-    if not cache_path.exists():
+    """Gzip a snapshot of the file at ``cache_path`` to ``checkpoint_path``, atomically. For a cache that IS a file on disk (a JSONL
+    ledger, a SQLite database) rather than an in-memory object serialized fresh each time -- no re-serialization, just a compressed copy
+    of what is currently there. The snapshot of a SQLite database has every committed row, also while the database is open in WAL mode.
+
+    A no-op if ``cache_path`` does not exist yet or is empty: :func:`read_bytes_with_checkpoint_fallback` takes an empty file for a lost
+    one, so it must not replace the checkpoint that it would be restored from.
+
+    Raises:
+        sqlite3.DatabaseError: the database is damaged, or another connection keeps it locked for several seconds. The checkpoint stays as it was.
+    """
+    if not cache_path.exists() or cache_path.stat().st_size == 0:
         return
-    _atomic_write_bytes(checkpoint_path, gzip.compress(cache_path.read_bytes(), mtime=0))
+    _atomic_write_bytes(checkpoint_path, gzip.compress(_current_content(cache_path), mtime=0))
+
+
+def _remove_leftover_logs(cache_path: Path, content: bytes) -> None:
+    """Remove the ``-wal``, ``-shm`` and ``-journal`` files that a lost SQLite database left beside ``cache_path``, before ``content`` is put there.
+
+    SQLite would replay them into the restored database and mix the rows of the two without an error.
+    """
+    from pyutilz.system.incremental_backup import SQLITE_HEADER, SQLITE_SIDECARS
+
+    if not content.startswith(SQLITE_HEADER):
+        return
+    for suffix in SQLITE_SIDECARS:
+        leftover = Path(f"{cache_path}{suffix}")
+        if leftover.is_file():
+            logger.warning("Removing %s: it belongs to the lost database, and SQLite would replay it into the restored one", leftover)
+            leftover.unlink()
 
 
 def read_bytes_with_checkpoint_fallback(cache_path: Path, checkpoint_path: Path) -> bool:
@@ -94,5 +139,7 @@ def read_bytes_with_checkpoint_fallback(cache_path: Path, checkpoint_path: Path)
         return False
     if not checkpoint_path.exists():
         return False
-    _atomic_write_bytes(cache_path, gzip.decompress(checkpoint_path.read_bytes()))
+    content = gzip.decompress(checkpoint_path.read_bytes())
+    _remove_leftover_logs(cache_path, content)
+    _atomic_write_bytes(cache_path, content)
     return True

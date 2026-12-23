@@ -10,6 +10,7 @@ import os
 
 import pytest
 import numpy as np
+from numba import njit
 
 # Under NUMBA_DISABLE_JIT=1 (used by the nightly numba-coverage workflow to make @njit
 # kernel bodies visible to coverage.py), numba.typed.Dict() itself falls back to returning
@@ -37,20 +38,6 @@ class TestSetNumbaRandomSeed:
         drawn = _draw()
         assert len(drawn) == 5
         assert np.all((drawn >= 0) & (drawn < 1))
-
-    def test_sets_random_state_without_error(self):
-        """Test that setting seed works without error (nopython mode fix)"""
-        from pyutilz.data.numbalib import set_numba_random_seed
-
-        # Should work with integer seed (was broken with None in nopython mode)
-        try:
-            set_numba_random_seed(123)
-            # Generate some random numbers to verify RNG works
-            random_nums = np.random.rand(5)
-            assert len(random_nums) == 5
-            assert all(0 <= x <= 1 for x in random_nums)
-        except Exception as e:
-            pytest.fail(f"set_numba_random_seed should work with integer: {e}")
 
     def test_same_seed_reproduces_same_draws(self):
         """The one property a seed function exists to provide: calling it twice with the same
@@ -269,19 +256,24 @@ class TestPythonDict2NumbaDict:
         assert result["new"] == 200
 
 
+@njit
+def _draw_three():
+    """Three numbers from numba's own generator, the one that set_numba_random_seed sets."""
+    return np.random.rand(3)
+
+
 @pytest.mark.parametrize("seed_value", [0, 42, 123, 999, 12345])
 def test_random_seed_parametrized(seed_value):
-    """Parametrized test for different seed values"""
+    """Every seed gives a sequence of its own, and gives it again."""
     from pyutilz.data.numbalib import set_numba_random_seed
 
-    # Should work with any positive integer seed
-    try:
-        set_numba_random_seed(seed_value)
-        # Generate some random numbers to verify it works
-        random_nums = np.random.rand(3)
-        assert len(random_nums) == 3
-    except Exception as e:
-        pytest.fail(f"Failed with seed={seed_value}: {e}")
+    set_numba_random_seed(seed_value)
+    first = _draw_three()
+    set_numba_random_seed(seed_value + 1)
+    other = _draw_three()
+    set_numba_random_seed(seed_value)
+    np.testing.assert_array_equal(_draw_three(), first)
+    assert not np.array_equal(other, first)
 
 
 class TestGenerateCombinationsRecursiveNjit:

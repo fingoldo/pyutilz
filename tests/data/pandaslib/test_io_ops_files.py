@@ -129,6 +129,25 @@ class TestWhichFilesAreMerged:
         _part(folder, "b.pckl", 2)
         assert _merge(folder, exclude="b.")["id"].tolist() == [1]
 
+    def test_a_merge_without_files_says_why(self, tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+        _part(tmp_path, "test_1.pckl", 1)
+        _part(tmp_path, "test_2.pckl", 2)
+        with caplog.at_level(logging.WARNING, logger=io_ops.logger.name):
+            assert _merge(tmp_path, exclude="test") is None
+            assert _merge(tmp_path, template="*.parquet") is None
+        messages = [record.getMessage() for record in caplog.records]
+        assert len(messages) == 2
+        assert all(str(tmp_path) in message for message in messages)
+        assert "all 2 that match '*.pckl' are left out by exclude='test'" in messages[0]
+        assert "none matches '*.parquet'" in messages[1]
+
+    def test_a_merge_with_files_is_quiet(self, tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+        _part(tmp_path, "a.pckl", 1)
+        with caplog.at_level(logging.WARNING, logger=io_ops.logger.name):
+            _merge(tmp_path, delete_after=True)
+            _merge(tmp_path, delete_after=True)  # only the joint file is there now
+        assert caplog.records == []
+
     def test_only_a_pandas_reader_is_called(self, tmp_path: Path) -> None:
         with pytest.raises(ValueError, match="read_fcn"):
             _merge(tmp_path, read_fcn="eval")

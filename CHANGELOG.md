@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Behaviour change
 
+- `pandaslib` functions that look for constant columns find none in a frame with fewer than two rows.
+- `pandaslib.showcase_df_columns` calls a constant column uninformative, and no longer a column whose values are all rare.
+- `pandaslib.share_dataframe` really shares the memory of every column and takes dates; text, categories and nullable types raise `TypeError`.
 - `create_ts_features_polars` warns when the processor lacks AVX2 for the polars-ds features and raises when fields are named for them; ARM builds them now.
 - `polarslib.drop_constant_columns` keeps a column with one number among nulls, and every column of a frame with fewer than two rows.
 - `read_config_file` returns None with a warning when the file or the section does not exist; it returned True.
@@ -110,6 +113,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `pandaslib.remove_constant_columns` and its siblings no longer take a varying column for a constant one of the same name.
+- `numpylib.smart_ratios` no longer wraps around for unsigned or narrow integers, and `div0` divides pandas Series.
+- `numpylib.get_topk_indices` ranks a real infinity above NaN.
+- `write_bytes_checkpoint` saves every committed row of an open SQLite database; a restored database no longer gets rows from the log of the lost one.
+- `benchmark_dataframe_compression`: a missing package or a failing codec no longer drops the engines and codecs after it.
+- `pyutilz.data.pandaslib` can be imported without polars.
 - `create_ts_features_polars`: sums, products, correlations and polars-ds statistics of narrow integer columns no longer overflow, those of Decimal columns are no longer rounded.
 - `create_ts_features_polars`: time differences shorter than a second are no longer counted as zero.
 - `create_ts_features_polars`: the `xi` correlation and the order of equally large entities are the same in every call; `Enum` columns count as categorical.

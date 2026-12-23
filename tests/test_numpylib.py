@@ -423,3 +423,62 @@ class TestTopKLowestOneWithNan:
     def test_lowest_one_on_a_long_descending_array_with_a_nan_finds_the_true_minimum(self):
         arr = np.concatenate([np.arange(257, 0, -1, dtype=float), [np.nan]])
         assert get_topk_indices(arr, k=1, highest=False).tolist() == [256]
+
+
+class TestDivisionOfSeries:
+    """The quotient of two pandas Series is a read-only view on pandas 3."""
+
+    def test_series_are_divided(self):
+        import pandas as pd
+
+        from pyutilz.data.numpylib import div0
+
+        a, b = pd.Series([1.0, 4.0, 9.0]), pd.Series([2.0, 0.0, 3.0])
+        np.testing.assert_allclose(div0(a, b, na_fill=-1.0), [0.5, -1.0, 3.0])
+        np.testing.assert_allclose(smart_ratios(a, b, na_fill=-1.0), [-0.5, -1.0, 2.0])
+        assert a.tolist() == [1.0, 4.0, 9.0] and b.tolist() == [2.0, 0.0, 3.0]
+
+    def test_values_are_paired_by_position_and_not_by_index(self):
+        import pandas as pd
+
+        from pyutilz.data.numpylib import div0
+
+        a, b = pd.Series([1.0, 4.0], index=["x", "y"]), pd.Series([0.0, 2.0], index=["y", "x"])
+        np.testing.assert_allclose(div0(a, b, na_fill=-1.0), [-1.0, 2.0])
+
+
+class TestRatiosOfIntegers:
+    @pytest.mark.parametrize("dtype", ["int64", "uint8", "uint16", "uint32", "uint64"])
+    def test_a_decrease_is_negative_in_every_type(self, dtype):
+        a, b = np.array([100, 5, 100], dtype=dtype), np.array([120, 10, 50], dtype=dtype)
+        np.testing.assert_allclose(smart_ratios(a, b), [-1 / 6, -0.5, 1.0])
+
+    def test_a_difference_beyond_a_narrow_type(self):
+        a, b = np.array([100, 5, -100], dtype="int8"), np.array([-50, 10, 50], dtype="int8")
+        np.testing.assert_allclose(smart_ratios(a, b), [-3.0, -0.5, -3.0])
+
+    def test_the_correction_does_not_wrap_the_denominator_around(self):
+        a, b = np.array([255], dtype="uint8"), np.array([255], dtype="uint8")
+        np.testing.assert_allclose(smart_ratios(a, b, span_correction=1), [0.0])
+
+
+class TestTopKWithInfinitiesAndNaN:
+    @pytest.mark.parametrize("dtype", ["float32", "float64"])
+    def test_a_real_infinity_ranks_above_nan(self, dtype):
+        low, high = np.array([-np.inf, np.nan, 5.0], dtype=dtype), np.array([np.nan, np.inf, -5.0], dtype=dtype)
+        for require_finite in (False, True):
+            assert get_topk_indices(low, k=2, highest=True, require_finite=require_finite).tolist() == [2, 0]
+            assert get_topk_indices(high, k=2, highest=False, require_finite=require_finite).tolist() == [2, 1]
+        assert get_topk_indices(low, k=3, highest=True, require_finite=True).tolist() == [2, 0, -1]
+
+    @pytest.mark.parametrize("highest", [True, False])
+    @pytest.mark.parametrize("axis", [0, 1])
+    def test_every_order_of_the_values_gives_the_same_ranking(self, highest, axis):
+        import itertools
+
+        values = [-np.inf, np.nan, np.inf, 1.0]
+        rows = np.array(list(itertools.permutations(values)))
+        arr = rows if axis == 1 else rows.T
+        picked = np.take_along_axis(arr, get_topk_indices(arr, k=3, axis=axis, highest=highest), axis=axis)
+        best_first = [np.inf, 1.0, -np.inf] if highest else [-np.inf, 1.0, np.inf]
+        np.testing.assert_array_equal(picked if axis == 1 else picked.T, [best_first] * len(rows))

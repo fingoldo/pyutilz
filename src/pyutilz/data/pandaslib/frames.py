@@ -5,8 +5,10 @@ Split out of the historical flat ``pyutilz.data.pandaslib`` module; re-exported
 from the package ``__init__`` to preserve the public import surface.
 """
 
+from __future__ import annotations  # the annotations name polars, which is an optional package
+
 import warnings
-from typing import cast
+from multiprocessing import RawArray
 
 from ._common import (
     Any,
@@ -19,7 +21,6 @@ from ._common import (
     pd,
     pl,
     ctypes,
-    Array,
     tqdmu,
     logger,
 )
@@ -98,19 +99,15 @@ def _rare_and_uninformative_from_lists(vals: list, counts: list, max_unique_perc
     ``dropna=True`` the counts exclude nulls, so dividing by the full height mixes two populations
     and reports the same "uninformative" fraction for both dropna modes.
 
-    The second element is the fraction of non-dominant rows when at most ONE distinct value
-    survives the rare filter (the column carries almost no information), else ``None``.
+    The second element is the fraction of non-dominant rows when exactly ONE distinct value
+    survives the rare filter (the column carries almost no information), else ``None``. It is 0 for a
+    column with a single value. When every value is rare, no value dominates: such a column varies.
     """
     col_total = sum(counts)
     rare_threshold = max_unique_percent * col_total
     col_rare = [v for v, c in zip(vals, counts) if c <= rare_threshold]
-    if not col_rare:
-        return col_rare, None
-    non_rare_unique = sum(1 for c in counts if c > rare_threshold)
-    if non_rare_unique > 1:
-        return col_rare, None
-    non_rare_count = sum(c for c in counts if c > rare_threshold)
-    return col_rare, (1 - non_rare_count / col_total if col_total > 0 else 0.0)
+    non_rare = [c for c in counts if c > rare_threshold]
+    return col_rare, 1 - non_rare[0] / col_total if len(non_rare) == 1 else None
 
 
 def _rare_and_uninformative_from_value_counts(stats, max_unique_percent: float) -> "Tuple[list, Optional[float]]":
@@ -124,13 +121,8 @@ def _rare_and_uninformative_from_value_counts(stats, max_unique_percent: float) 
     col_total = int(stats.sum())
     rare_threshold = max_unique_percent * col_total
     col_rare = stats[stats <= rare_threshold].index.tolist()
-    if not col_rare:
-        return col_rare, None
     non_rare = stats[stats > rare_threshold]
-    if len(non_rare) > 1:
-        return col_rare, None
-    non_rare_count = int(non_rare.sum()) if len(non_rare) == 1 else 0
-    return col_rare, (1 - non_rare_count / col_total if col_total > 0 else 0.0)
+    return col_rare, 1 - int(non_rare.iloc[0]) / col_total if len(non_rare) == 1 else None
 
 
 def _print_polars_value_counts(var: str, height: int, vals: list, counts: list, max_vars: "Optional[int]") -> None:
@@ -162,8 +154,8 @@ def _record_rare_and_uninformative(
     col_rare, uninformative = _rare_and_uninformative_from_lists(vals, counts, max_unique_percent)
     if col_rare:
         rare_categories[var] = col_rare
-        if uninformative is not None:
-            uninformative_features[var] = uninformative
+    if uninformative is not None:
+        uninformative_features[var] = uninformative
 
 
 def _showcase_polars_columns(
@@ -183,10 +175,10 @@ def _showcase_polars_columns(
     # Build lazy value_counts queries for all columns, collect in parallel
     lazy_queries = []
     for var in target_cols:
-        lq = df.lazy().select(pl.col(var))
+        lq = df.lazy().select(pl.col(var).alias("value"))  # a name of its own: the column may be called "count"
         if dropna:
             lq = lq.drop_nulls()
-        lq = lq.group_by(var).agg(pl.len().alias("count")).sort("count", descending=True)
+        lq = lq.group_by("value").agg(pl.len().alias("count")).sort("count", descending=True)
         lazy_queries.append(lq)
 
     # pl.collect_all runs all queries in parallel via the Polars thread pool
@@ -212,7 +204,7 @@ def _showcase_polars_columns(
         vals: list = []
         counts: list = []
         if wants_display or wants_rare:
-            vals = vc.get_column(var).to_list()
+            vals = vc.get_column("value").to_list()
             counts = vc.get_column("count").to_list()
 
         if should_print:
@@ -278,8 +270,8 @@ def _showcase_pandas_columns(
             col_rare, uninformative = _rare_and_uninformative_from_value_counts(stats, max_unique_percent)
             if col_rare:
                 rare_categories[var] = col_rare
-                if uninformative is not None:
-                    uninformative_features[var] = uninformative
+            if uninformative is not None:
+                uninformative_features[var] = uninformative
     return rare_categories, uninformative_features
 
 
@@ -301,7 +293,8 @@ def showcase_df_columns(
     - rare_categories: for columns with <= max_cat_uniq_qty unique values, any value whose
       share of total rows is <= max_unique_percent is flagged as rare.
     - uninformative_features: columns where, after dropping all rare values, only 1 unique
-      value remains. The dict value is the fraction of non-dominant rows (i.e. 1 - dominant_count/total).
+      value remains. The dict value is the fraction of non-dominant rows (i.e. 1 - dominant_count/total),
+      so it is 0 for a constant column.
 
     Args:
         df: pandas or polars DataFrame to describe.
@@ -419,7 +412,7 @@ def showcase_df_columns(
     if excluded_cols is None:
         excluded_cols = []
 
-    _is_polars = isinstance(df, pl.DataFrame)
+    _is_polars = pl is not None and isinstance(df, pl.DataFrame)
 
     # Whether ANY of this function's stdout output happens. `use_print` used to gate only the one-line
     # dtype header, so a caller after nothing but the returned dicts (a feature-selection loop over
@@ -489,98 +482,99 @@ class FeatureNamer:
         return self.revfnames.get(key)
 
 
-_SHARE_DATAFRAME_INT_CTYPES: Dict[str, Any] = {
-    "int8": ctypes.c_int8,
-    "int16": ctypes.c_int16,
-    "int32": ctypes.c_int32,
-    "int64": ctypes.c_int64,
-    "uint8": ctypes.c_uint8,
-    "uint16": ctypes.c_uint16,
-    "uint32": ctypes.c_uint32,
-    "uint64": ctypes.c_uint64,
-}
-
-
 def share_dataframe(df: pd.DataFrame) -> pd.DataFrame:
+    """A copy of ``df`` whose columns lie in shared memory, so that worker processes started by ``fork`` read the same bytes instead of copies of their own.
+
+    Keep the result in a global variable and start the workers afterwards; more workers then take no more memory for the data. What one process writes
+    into the columns the others see, without any locking. The copy takes as much memory as the frame itself, column after column.
+
+    A frame that is sent to a worker is pickled, and so copied. That is the only way where processes are spawned (Windows and macOS), so the function
+    saves nothing there.
+
+    Every column needs a plain numpy dtype: numbers, booleans, dates without a time zone.
+
+    Raises:
+        TypeError: a column holds Python objects or has a dtype of pandas' own (text, categories, nullable numbers, dates with a time zone). Such values
+            do not lie in one flat buffer; convert the column (to category codes, for example) or leave it out.
     """
-    Returns a cloned dataframe from create numpy mem views that can be shared with multiple worker processes as a global variable.
-    Should not contain datetime dtype! or won't be able to fit the double dtype.
-    Ram usage grows from 7x (while cloning) to 3x (while using) of the original's df, but adding more workers does not increase RAM consumption anymore!
+    unsupported = [str(label) for label, dtype in zip(df.columns, df.dtypes) if not isinstance(dtype, np.dtype) or dtype.hasobject]
+    if unsupported:
+        raise TypeError(f"share_dataframe needs plain numpy columns; these cannot lie in shared memory: {', '.join(unsupported)}")
 
-    Integer columns (int8/16/32/64, uint8/16/32/64) are routed through their own dtype-matched
-    ctypes buffer rather than the shared float64 buffer below -- float64's 52-bit mantissa can't
-    represent every int64 value above 2**53 exactly, so forcing integers through it silently
-    corrupts large IDs/timestamps/hashes. Every other dtype (float/bool/object/...) still shares
-    one float64 buffer, unchanged from before.
+    columns: Dict[int, np.ndarray] = {}
+    for position, dtype in enumerate(df.dtypes):
+        # Each view keeps its buffer alive. The size is at least one byte, because an empty block cannot be allocated.
+        buffer = RawArray(ctypes.c_byte, max(1, len(df) * dtype.itemsize))
+        view = np.frombuffer(buffer, dtype=dtype, count=len(df))  # type: ignore[call-overload]  # a ctypes array is a buffer; numpy's stubs do not list it
+        view[:] = df.iloc[:, position].to_numpy()
+        columns[position] = view
+
+    # Numbered first and named afterwards: labels may repeat. Without copy=False pandas would put the values into private memory again.
+    shared = pd.DataFrame(columns, index=df.index, copy=False)
+    shared.columns = df.columns
+    return shared
+
+
+def _has_one_value(column: pd.Series) -> Optional[bool]:
+    """Whether ``column`` holds at most one distinct value, or None when its values cannot be counted.
+
+    A null counts as a value of its own (``dropna=False``): a column with one observation and nulls (a rare-event indicator) varies, one of nulls only
+    does not. ``df != df.iloc[0]`` would never call the latter constant, because NaN differs from NaN.
     """
-    # the origingal dataframe is df, store the columns/dtypes pairs
-    df_dtypes_dict = dict(list(zip(df.columns, df.dtypes)))
+    try:
+        return bool(column.nunique(dropna=False) <= 1)
+    except (TypeError, NotImplementedError):  # lists and dicts cannot be hashed, and pyarrow does not count nested values
+        return None
 
-    int_cols = [c for c in df.columns if str(df[c].dtype) in _SHARE_DATAFRAME_INT_CTYPES]
-    other_cols = [c for c in df.columns if c not in int_cols]
 
-    pieces: Dict[Any, Any] = {}
+def _constant_mask(df: pd.DataFrame, caller: str) -> np.ndarray:
+    """For each column of ``df``, by position because labels may repeat: whether it holds at most one distinct value.
 
-    if other_cols:
-        sub = df[other_cols]
-        mparr = Array(ctypes.c_double, sub.values.reshape(-1), lock=True)
-        sub_shared = pd.DataFrame(np.frombuffer(mparr.get_obj()).reshape(sub.shape), columns=other_cols)  # type: ignore[call-overload]  # multiprocessing.Array's ctypes buffer is a standard np.frombuffer input; numpy's stub overloads don't cover it
-        for c in other_cols:
-            pieces[c] = sub_shared[c]
+    Columns whose values cannot be counted are taken as not constant and are named in one warning.
+    """
+    verdicts = [(label, _has_one_value(column)) for label, column in df.items()]
+    unknown = [label for label, verdict in verdicts if verdict is None]
+    if unknown:
+        # A caller reads a column that is not reported as "not constant": say so, once.
+        logger.warning("%s: could not check %d column(s) (unhashable values), so they count as not constant: %s", caller, len(unknown), unknown)
+    return np.array([verdict is True for _, verdict in verdicts], dtype=bool)
 
-    # Group integer columns by their EXACT dtype (not just "is it an int") -- mixing e.g. int32
-    # and int64 columns in one sub-frame would make pandas' `.values` upcast them all to int64
-    # before they ever reach the ctypes buffer, silently reintroducing the same class of bug.
-    dtype_groups: Dict[str, list] = {}
-    for c in int_cols:
-        dtype_groups.setdefault(str(df[c].dtype), []).append(c)
 
-    for dtype_name, cols in dtype_groups.items():
-        ctype = _SHARE_DATAFRAME_INT_CTYPES[dtype_name]
-        sub = df[cols]
-        mparr = Array(ctype, sub.values.reshape(-1), lock=True)
-        arr = np.frombuffer(mparr.get_obj(), dtype=np.dtype(dtype_name)).reshape(sub.shape)
-        sub_shared = pd.DataFrame(arr, columns=cols)
-        for c in cols:
-            pieces[c] = sub_shared[c]
+def _labels_where(df: pd.DataFrame, mask: np.ndarray) -> list:
+    """The labels of the columns that ``mask`` selects by position, each label once.
 
-    # create a new df based on the shared arrays, restoring the caller's original column order
-    df_shared = pd.DataFrame({c: pieces[c] for c in df.columns}).astype(df_dtypes_dict)
-    # The pieces are built positionally from .values, so the frame would otherwise come back with a
-    # fresh RangeIndex: a worker doing shared_df.loc[key] would raise KeyError, and arithmetic/joins
-    # against a frame still carrying the original labels would align on mismatched labels (all-NaN)
-    # instead of failing. Assigning the index doesn't copy the shared buffers.
-    df_shared.index = df.index
-
-    return df_shared
+    Raises:
+        ValueError: a label belongs to a selected column and to one that is not, so it cannot stand for the first alone.
+    """
+    labels = list(dict.fromkeys(df.columns[mask].tolist()))
+    if not df.columns.is_unique:
+        others = set(df.columns[~mask].tolist())
+        ambiguous = [label for label in labels if label in others]
+        if ambiguous:
+            raise ValueError(
+                f"the label(s) {ambiguous} belong to a constant and to a varying column, so a list of labels cannot tell them apart; "
+                "rename the columns or use without_constant_columns(), which goes by position"
+            )
+    return labels
 
 
 def get_non_stale_columns(df: pd.DataFrame) -> list:
     """
     Returns the names of ``df`` columns whose values DO change (i.e. every column except the
-    stale/constant ones). Does NOT mutate ``df`` -- unlike its sibling ``remove_constant_columns``,
-    this function only rebinds its local parameter, so the caller's DataFrame is untouched;
+    stale/constant ones). Does NOT mutate ``df`` -- unlike its sibling ``remove_constant_columns``;
     the caller must apply the returned column list itself (``df = df[get_non_stale_columns(df)]``).
 
     A frame of 0 or 1 rows carries no evidence of staleness, so ALL columns are returned for both.
-    (Previously only the 0-row case was special-cased, and a 1-row frame -- constant by
-    construction -- came back with an empty list, e.g. for a single-row inference frame.)
+    A column of unhashable values (lists, dicts) cannot be checked; it is returned, and named in a warning.
+
+    A label shared by several columns is returned once, which selects all of them. If one of them is stale and another is not, the function
+    raises ValueError, because no list of labels leaves out only the stale one; :func:`without_constant_columns` can.
     """
-    if len(df) <= 1:
-        return cast(list, df.columns.tolist())  # cast, not list(...): .tolist() already built a list, so a second copy would be pure waste
-
-    # nunique(dropna=False) treats NaN as its own value, so an all-NaN column (nunique==1)
-    # is correctly flagged stale -- unlike ``df != df.iloc[0]``, which is always True for NaN
-    # vs NaN and so never flags an all-NaN column as stale.
-    stale_columns = df.nunique(dropna=False) <= 1
-
-    num_stale = stale_columns.sum()
-    if num_stale > 0:
-        logger.warning(f"Found {num_stale} stale columns: {','.join(stale_columns[stale_columns].index.values.tolist())}")
-        df = df.loc[:, stale_columns[~stale_columns].index.values]
-        all_features_names = cast(list, df.columns.tolist())
-        return all_features_names
-    return cast(list, df.columns.tolist())
+    stale = np.zeros(df.shape[1], dtype=bool) if len(df) <= 1 else _constant_mask(df, "get_non_stale_columns")
+    kept = _labels_where(df, ~stale)
+    if stale.any():
+        logger.warning("Found %d stale columns: %s", int(stale.sum()), ",".join(map(str, df.columns[stale])))
+    return kept
 
 
 def remove_stale_columns(df: pd.DataFrame) -> list:
@@ -602,67 +596,65 @@ def remove_stale_columns(df: pd.DataFrame) -> list:
 def get_suspiciously_constant_columns(df: pd.DataFrame) -> list:
     """
     Return names of columns in ``df`` that have at most one distinct value (constant or all-NaN).
-    Falls back to a per-column loop, skipping columns whose values raise TypeError (e.g. unhashable), if the vectorized ``nunique()`` call fails.
+    A column of unhashable values (lists, dicts) cannot be checked; it is left out of the result, and named in a warning.
 
-    Counts NaN as a value of its own (``dropna=False``), matching the sibling
-    ``get_non_stale_columns`` and this docstring: with pandas' default ``dropna=True`` a column
-    holding one real observation plus nulls (a rare-event indicator) looked constant here while
-    the sibling kept it, so the two screens disagreed on the very same frame.
+    Counts NaN as a value of its own, like the sibling ``get_non_stale_columns``: a column holding one real
+    observation plus nulls (a rare-event indicator) is not constant.
+
+    In a frame of 0 or 1 rows every column has at most one value, which says nothing about the data, so none is returned.
+
+    A label shared by several columns is returned once. If one of them is constant and another is not, the function raises ValueError, because
+    dropping the label would take the informative column too; :func:`without_constant_columns` goes by position.
     """
-    try:
-        susp_columns: list = df.columns[df.nunique(dropna=False) <= 1].tolist()
-    except Exception:
-        susp_columns = []
-        skipped: list = []
-        for col in df.columns:
-            try:
-                if df[col].nunique(dropna=False) <= 1:
-                    susp_columns.append(col)
-            except TypeError:  # noqa: PERF203 -- per-iteration fault isolation is intentional (skip this column, check the rest)
-                # Skip the column if a TypeError (e.g. unhashable type) occurs.
-                skipped.append(col)
-        if skipped:
-            # A skipped column is absent from the result, which a caller reads as "not constant": say so, once.
-            logger.warning("get_suspiciously_constant_columns: could not check %d column(s) (unhashable values), so they are not reported: %s", len(skipped), skipped)
-    return susp_columns
+    if len(df) <= 1:
+        return []
+    return _labels_where(df, _constant_mask(df, "get_suspiciously_constant_columns"))
 
 
-def _constant_columns_to_drop(df: pd.DataFrame, verbose: bool, prewarm_size: int) -> list:
-    """The constant (single-unique-value) columns of ``df``, logging their removal when *verbose*.
+def _constant_columns_to_drop(df: pd.DataFrame, verbose: bool, prewarm_size: int) -> np.ndarray:
+    """For each column of ``df``, by position, whether it is constant (one single value) and has to go, logging the removal when *verbose*.
 
     For large dataframes (more rows than ``prewarm_size``), constancy is first screened on a ``prewarm_size``-row
     head sample for speed, then any false positives are rejected by checking the full column before dropping.
-    """
-    if len(df) <= prewarm_size:
-        susp_columns = get_suspiciously_constant_columns(df)
-    else:
-        susp_columns = get_suspiciously_constant_columns(df.head(prewarm_size))
-        cols_to_drop: set = set()
-        for col in tqdmu(susp_columns, desc="cnst col", leave=False):
-            if df[col].nunique(dropna=False) > 1:  # same null semantics as the head-sample screen above
-                cols_to_drop.add(col)
-        if cols_to_drop:
-            susp_columns = [c for c in susp_columns if c not in cols_to_drop]
 
-    if susp_columns and verbose:
-        if len(susp_columns) > 20:
-            logger.warning(f"Removing {len(susp_columns):_} constant columns")
+    Nothing is dropped from a frame of 0 or 1 rows: there every column has one value at most, whatever it means.
+    """
+    if len(df) <= 1:
+        return np.zeros(df.shape[1], dtype=bool)
+    constant = _constant_mask(df.head(prewarm_size) if len(df) > prewarm_size else df, "constant columns")
+    if len(df) > prewarm_size:
+        for position in tqdmu(np.flatnonzero(constant).tolist(), desc="cnst col", leave=False):
+            constant[position] = _has_one_value(df.iloc[:, position]) is True
+
+    if constant.any() and verbose:
+        labels = df.columns[constant].tolist()
+        if len(labels) > 20:
+            logger.warning(f"Removing {len(labels):_} constant columns")
         else:
-            logger.warning(f"Removing constant columns {susp_columns}")
-    return list(susp_columns)
+            logger.warning("Removing constant columns %s", labels)
+    return constant
 
 
 def remove_constant_columns(df: pd.DataFrame, verbose: bool = False, prewarm_size: int = 10_000) -> None:
     """
-    Drop constant (single-unique-value) columns from ``df`` in place.
+    Drop constant (single-unique-value) columns from ``df`` in place. A frame of 0 or 1 rows keeps all of them.
 
     For large dataframes (more rows than ``prewarm_size``), constancy is first screened on a ``prewarm_size``-row
     head sample for speed, then any false positives are rejected by checking the full column before dropping.
     Each in-place deletion costs time proportional to the frame's width (about 17 ms per column at 1000 columns on pandas 3.1), so a wide
     frame is cheaper through :func:`without_constant_columns`, which drops every column in one call and returns the frame.
     """
-    for var in _constant_columns_to_drop(df, verbose, prewarm_size):
-        del df[var]
+    positions = np.flatnonzero(_constant_columns_to_drop(df, verbose, prewarm_size))
+    if not len(positions):
+        return
+    # pandas deletes by label, and a label may belong to an informative column too, so the columns are numbered while the constant ones are deleted.
+    labels = df.columns
+    df.columns = pd.RangeIndex(len(labels))
+    try:
+        for position in positions.tolist():
+            del df[position]
+    finally:
+        df.columns = labels.take(df.columns.to_numpy())  # what is left keeps its label, also after an interruption
 
 
 def without_constant_columns(df: pd.DataFrame, verbose: bool = False, prewarm_size: int = 10_000) -> pd.DataFrame:
@@ -671,4 +663,4 @@ def without_constant_columns(df: pd.DataFrame, verbose: bool = False, prewarm_si
     The same detection as :func:`remove_constant_columns` (including the ``prewarm_size`` head-sample screen and the ``verbose`` log line).
     Dropping 1000 constant columns takes about 0.02 s here against about 17 s for the in-place form.
     """
-    return df.drop(columns=_constant_columns_to_drop(df, verbose, prewarm_size))
+    return df.take(np.flatnonzero(~_constant_columns_to_drop(df, verbose, prewarm_size)), axis=1)
