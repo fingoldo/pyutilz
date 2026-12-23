@@ -651,6 +651,17 @@ def _arrow_is_float(dtype: object) -> bool:
     return _arrow_type_matches(dtype, pa.types.is_floating)
 
 
+def _arrow_to_numpy_float32(column: pd.Series) -> np.ndarray:
+    """The PyArrow-backed numbers of ``column`` as NumPy float32, with NaN for a null.
+
+    PyArrow does the cast itself, with ``safe=False``: ``astype`` of a pandas below 3 raises ArrowInvalid for an integer beyond 2**24.
+    """
+    import pyarrow as pa
+
+    values: np.ndarray = column.array.__arrow_array__().cast(pa.float32(), safe=False).to_numpy()
+    return values if values.flags.writeable else values.copy()
+
+
 def ensure_dataframe_float32_convertability(
     df: Union[pd.DataFrame, pl.DataFrame],
     verbose: bool = False,
@@ -667,6 +678,9 @@ def ensure_dataframe_float32_convertability(
     object and never mutates the input in place, for either backend -- the caller must capture
     the return value regardless of which backend it passed in.
 
+    PyArrow-backed numbers of any width come back as NumPy float32, with NaN for a null: LightGBM refuses a frame with an Arrow dtype
+    ("pandas dtypes must be int, float or bool"), and it looks at the scalar type, which for ``float32[pyarrow]`` is Python's ``float``.
+
     Lossy contract: integer columns (int32/int64/uint32/uint64, NumPy or PyArrow backed) are cast to float32 too,
     which is exact only up to 2**24 in magnitude. Integer columns with larger values are still converted, but a
     WARNING names them, so an id column such as 16777217 does not silently become 16777216.0.
@@ -682,7 +696,16 @@ def ensure_dataframe_float32_convertability(
 
     elif isinstance(df, pd.DataFrame):
         df = df.copy()
-        arrow_backed = df.dtypes.apply(lambda dt: "pyarrow" in str(dt))
+
+        # --- PyArrow-backed dtypes ---
+        # First, because pandas 3 counts them among the numeric dtypes selected below and older releases do not.
+        arrow = [(pos, dtype) for pos, dtype in enumerate(df.dtypes) if _arrow_type(dtype) is not None and (_arrow_is_integer(dtype) or _arrow_is_float(dtype))]
+        integers = [pos for pos, dtype in arrow if _arrow_is_integer(dtype)]
+        _warn_lossy_float32_int_columns(df.iloc[:, integers], df.columns[integers])
+        for pos, dtype in arrow:
+            if verbose:
+                logger.info("Converting PyArrow column '%s' (%s) -> float32", df.columns[pos], dtype)
+            df.isetitem(pos, _arrow_to_numpy_float32(df.iloc[:, pos]))
 
         # --- Regular (NumPy-backed) dtypes ---
         # Consolidate into single select_dtypes call for efficiency
@@ -692,18 +715,6 @@ def ensure_dataframe_float32_convertability(
                 logger.info("Converting %s numeric columns to float32", len(numeric_cols))
             _warn_lossy_float32_int_columns(df, df.select_dtypes(include=["uint32", "int32", "int64", "uint64"]).columns)
             df = df.astype(dict.fromkeys(numeric_cols, np.float32))
-
-        # --- PyArrow-backed dtypes ---
-        if arrow_backed.any():
-            _warn_lossy_float32_int_columns(df, [col for col in df.columns[arrow_backed] if _arrow_is_integer(df[col].dtype)])
-
-            for col in df.columns[arrow_backed]:
-                pa_dtype = df[col].dtype
-                # Infer numeric Arrow types
-                if _arrow_is_integer(pa_dtype) or _arrow_is_float(pa_dtype):
-                    if verbose:
-                        logger.info("Converting PyArrow column '%s' (%s) -> float32[pyarrow]", col, pa_dtype)
-                    df[col] = df[col].astype("float32[pyarrow]")
 
     return df
 

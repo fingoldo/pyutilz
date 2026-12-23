@@ -19,7 +19,7 @@ def _load_polars_ds() -> Any:
     try:
         import polars_ds
     except ImportError as exc:
-        raise ImportError("the Lempel-Ziv, correlation, regression and similar features need the package polars_ds: pip install polars-ds") from exc
+        raise ImportError('the Lempel-Ziv, correlation, regression and similar features need polars_ds: pip install "pyutilz[polars-ds]"') from exc
     return polars_ds
 
 

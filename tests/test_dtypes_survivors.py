@@ -628,11 +628,12 @@ class TestEnsureFloat32Convertability:
         out = dt.ensure_dataframe_float32_convertability(pl.DataFrame({"x": [1.5]}))
         assert out["x"].dtype == pl.Float32
 
-    def test_an_arrow_integer_column_becomes_float_pyarrow(self):
+    def test_an_arrow_integer_column_becomes_a_numpy_float32_column(self):
         pa = pytest.importorskip("pyarrow")
         df = pd.DataFrame({"x": pd.array([1, 2], dtype=pd.ArrowDtype(pa.int16()))})
         out = dt.ensure_dataframe_float32_convertability(df)
-        assert out["x"].dtype == pd.ArrowDtype(pa.float32())
+        assert out["x"].dtype == "float32"
+        assert out["x"].tolist() == [1.0, 2.0]
 
     def test_an_arrow_string_column_is_left_alone(self):
         pa = pytest.importorskip("pyarrow")
@@ -658,7 +659,7 @@ class TestEnsureFloat32Convertability:
         pa = pytest.importorskip("pyarrow")
         df = pd.DataFrame({"x": pd.array([1, 2], dtype=pd.ArrowDtype(pa.int16()))})
         dt.ensure_dataframe_float32_convertability(df, verbose=True)
-        assert any(info[0] == "Converting PyArrow column '%s' (%s) -> float32[pyarrow]" and info[1] == "x" for info in recording_logger.infos)
+        assert any(info[0] == "Converting PyArrow column '%s' (%s) -> float32" and info[1] == "x" for info in recording_logger.infos)
 
 
 class TestFloat32ConversionDefaults:
@@ -679,4 +680,4 @@ class TestMixedArrowAndNumpyFrames:
         )
         out = dt.ensure_dataframe_float32_convertability(df)
         assert out["n"].dtype == "float32"
-        assert out["s"].dtype == pd.ArrowDtype(pa.float32())
+        assert out["s"].dtype == "float32"

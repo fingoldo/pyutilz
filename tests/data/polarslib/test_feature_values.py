@@ -110,6 +110,16 @@ class TestTypeOfTheColumn:
         )
         assert _different(_features(wide, **options), _features(narrow, **options)) == {}
 
+    @pytest.mark.skipif(tuple(int(part) for part in pl.__version__.split(".")[:2]) < (1, 23), reason="polars has the engine since 1.23")
+    def test_the_peaks_of_decimals_in_the_streaming_engine(self, no_avx2):
+        """That engine took the last number in each chunk of a rising Decimal column for a peak."""
+        df = pl.DataFrame({"p": [float(i) for i in range(50)]}).with_columns(pl.col("p").cast(pl.Decimal(14, 2)))
+        exprs, _, _ = aggregations.build_aggregate_features_polars(df, numaggs=[], quantiles=[])
+        with pl.Config() as config:
+            config.set_streaming_chunk_size(7)
+            out = df.lazy().select(exprs).collect(engine="streaming")
+        assert out["p_peak_max_mean"].item() == pytest.approx(1 / 50)
+
     @pytest.mark.parametrize(("name", "size"), TYPES)
     def test_the_shares_of_the_largest_entities(self, name, size):
         amounts = pl.Series([float(size), float(size), float(size // 2), float(size // 2)]).cast(pl.Decimal(14, 2) if name == "Decimal" else getattr(pl, name))
@@ -131,8 +141,8 @@ class TestTheSameDataTwice:
     def test_ties_give_the_same_correlations_every_time(self, polars_ds):
         """The method ``xi`` orders equal values of the first variable at random."""
         df = pl.DataFrame({"x": [i % 3 for i in range(60)], "y": [float(i * 7 % 23) for i in range(60)]})
-        rows = {_features(df, numerical_fields=[], corr_fields={"x": "y"}).row(0) for _ in range(6)}
-        assert len(rows) == 1
+        first, *others = [_features(df, numerical_fields=[], corr_fields={"x": "y"}) for _ in range(6)]
+        assert [_different(first, other) for other in others] == [{}] * 5
 
     def test_the_entities_with_equal_shares_come_in_the_order_of_their_names(self):
         names = [f"c{i:03}" for i in range(300)]
@@ -224,5 +234,5 @@ class TestAProcessorWithoutAvx2:
     def test_a_missing_package_is_named_with_the_way_to_get_it(self, monkeypatch):
         monkeypatch.setattr(aggregations._facade, "check_cpu_flag", lambda flag="avx2": True)
         monkeypatch.setitem(sys.modules, "polars_ds", None)
-        with pytest.raises(ImportError, match="pip install polars-ds"):
+        with pytest.raises(ImportError, match=r'pip install "pyutilz\[polars-ds\]"'):
             _features(self.FRAME)

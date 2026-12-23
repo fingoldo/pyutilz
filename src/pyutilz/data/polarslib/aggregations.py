@@ -238,24 +238,22 @@ def _boolean_feature_exprs(af: Callable, fpref: str, boolean_fields: list, field
     return exprs
 
 
-def _peak_feature_exprs(af: Callable, fpref: str, numerical_fields: list, fields_remap: dict, dtype: Any, fragile: list, pds: Any) -> list:
+def _peak_feature_exprs(
+    af: Callable, fpref: str, numerical_fields: list, decimal_fields: list, fields_remap: dict, dtype: Any, fragile: list, pds: Any
+) -> list:
     """Mean of the peak-min/peak-max statistics, plus their Lempel-Ziv ratio when ``pds``, the package polars_ds, is there."""
-    # Means
-    exprs = [
-        getattr(af(pl.col(field)), func)().mean().cast(dtype).alias(f"{fpref}{fields_remap.get(field,field)}_{func}_mean")
+    # The streaming engine of polars, the usual one from version 2 on, compares the last number in a chunk of a Decimal column with a wrong next one.
+    peaks = {
+        f"{fpref}{fields_remap.get(field,field)}_{func}": getattr(af(_as_float(field) if field in decimal_fields else pl.col(field)), func)()
         for field in numerical_fields
         for func in ["peak_min", "peak_max"]
-    ]
+    }
+    # Means
+    exprs = [peak.mean().cast(dtype).alias(f"{name}_mean") for name, peak in peaks.items()]
     # +lziv
     if pds is not None:
-        exprs.extend(
-            [
-                pds.query_lempel_ziv(getattr(af(pl.col(field)), func)(), as_ratio=True).cast(dtype).alias(f"{fpref}{fields_remap.get(field,field)}_{func}_lziv")
-                for field in numerical_fields
-                for func in ["peak_min", "peak_max"]
-            ]
-        )
-        fragile.extend(f"{fpref}{fields_remap.get(field,field)}_{func}_lziv" for field in numerical_fields for func in ["peak_min", "peak_max"])
+        exprs.extend([pds.query_lempel_ziv(peak, as_ratio=True).cast(dtype).alias(f"{name}_lziv") for name, peak in peaks.items()])
+        fragile.extend(f"{name}_lziv" for name in peaks)
     return exprs
 
 
@@ -493,6 +491,7 @@ def _filter_value_feature_exprs(
     filter_field: str,
     boolean_fields: list,
     numerical_fields: list,
+    decimal_fields: list,
     categorical_fields: list,
     ts_diff_fields: list,
     pds_fields: list,
@@ -540,7 +539,7 @@ def _filter_value_feature_exprs(
     exprs.extend(_boolean_feature_exprs(af, fpref, boolean_fields, fields_remap, dtype, fragile, pds))
 
     if add_peaks_stats:
-        exprs.extend(_peak_feature_exprs(af, fpref, numerical_fields, fields_remap, dtype, fragile, pds))
+        exprs.extend(_peak_feature_exprs(af, fpref, numerical_fields, decimal_fields, fields_remap, dtype, fragile, pds))
 
     exprs.extend(_numagg_quantile_exprs(af, fpref, numerical_fields, numaggs, quantiles, fields_remap, fragile))
 
@@ -667,7 +666,7 @@ def build_aggregate_features_polars(
     weighted/EWM aggregates, categorical concentrations, peaks/lziv, polars-ds stats, correlations, linregs, etc.),
     optionally split by ``subgroups`` filters.
 
-    Sums, products, correlations and the statistics of polars-ds are taken in Float64, whatever the type of the column.
+    Sums, products, correlations and the statistics of polars-ds are taken in Float64, whatever the type of the column, and so are the peaks of Decimal columns.
 
     The Lempel-Ziv ratios, the correlations, the regressions and ``pds_numaggs`` come from the package polars_ds, which needs AVX2 on an x86 processor.
     Without AVX2 these features are left out with a warning, and naming fields for them (``corr_fields``, ``pds_fields``, ``linreg_fields``) is an error.
@@ -759,6 +758,7 @@ def build_aggregate_features_polars(
         boolean_fields, ts_diff_fields, numerical_fields, categorical_fields, exclude_fields
     )
 
+    decimal_fields = list(cs.expand_selector(df.head(), cs.decimal()))
     pds_fields = _or_default(pds_fields, numerical_fields)
     linreg_fields = _or_default(linreg_fields, numerical_fields)
 
@@ -810,6 +810,7 @@ def build_aggregate_features_polars(
                 filter_field=filter_field,
                 boolean_fields=boolean_fields,
                 numerical_fields=numerical_fields,
+                decimal_fields=decimal_fields,
                 categorical_fields=categorical_fields,
                 ts_diff_fields=ts_diff_fields,
                 pds_fields=pds_fields,

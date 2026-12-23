@@ -76,14 +76,15 @@ class TestClassifyObjectLikeColumnsSurvivors:
 
 
 class TestPyarrowFloat32ConversionSurvivors:
-    """A numpy-backed float column becomes float32 numpy, a pyarrow float column becomes float32 pyarrow, and a pyarrow integer
+    """A numpy-backed column and a pyarrow-backed one both become float32 of numpy, the only one LightGBM takes, and a pyarrow integer
     beyond 2**24 is named in a warning (dtypes.py 622, 635)."""
 
-    def test_numpy_and_pyarrow_integer_columns_convert_each_in_its_own_backend(self):
+    def test_numpy_and_pyarrow_columns_both_become_numpy_float32(self):
         df = pd.DataFrame({"n": np.array([1, 2], dtype=np.int64), "a": pd.Series([1.5, 2.5], dtype="float32[pyarrow]")})
         out = dt.ensure_dataframe_float32_convertability(df)
         assert out["n"].dtype == np.float32
-        assert str(out["a"].dtype) == "float[pyarrow]"
+        assert out["a"].dtype == np.float32
+        assert out["a"].tolist() == [1.5, 2.5]
 
     def test_a_pyarrow_integer_beyond_float32_exactness_is_warned_by_name(self, caplog):
         df = pd.DataFrame({"big": pd.Series([16777217, 1], dtype="int64[pyarrow]")})

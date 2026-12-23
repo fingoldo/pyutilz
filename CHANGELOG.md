@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Behaviour change
 
+- `pandaslib.ensure_dataframe_float32_convertability` turns PyArrow-backed numbers into NumPy `float32` columns, which LightGBM accepts; it left them as `float32[pyarrow]`.
 - `pandaslib` functions that look for constant columns find none in a frame with fewer than two rows.
 - `pandaslib.showcase_df_columns` calls a constant column uninformative, and no longer a column whose values are all rare.
 - `pandaslib.share_dataframe` really shares the memory of every column and takes dates; text, categories and nullable types raise `TypeError`.
@@ -113,6 +114,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `polarslib`: the peak features of Decimal columns count no extra peaks in the streaming engine of polars, the default one of version 2.
 - `pandaslib.remove_constant_columns` and its siblings no longer take a varying column for a constant one of the same name.
 - `numpylib.smart_ratios` no longer wraps around for unsigned or narrow integers, and `div0` divides pandas Series.
 - `numpylib.get_topk_indices` ranks a real infinity above NaN.
