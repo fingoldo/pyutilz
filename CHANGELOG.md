@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Behaviour change
 
+- `web.download_in_parallel` works with threads; it no longer replaces the sockets, `time.sleep` and `subprocess` of the whole process by those of gevent.
+- `pip install pyutilz[web]` no longer brings `grequests` and `fake-useragent`, which the package does not use.
 - `web.get_url(b_use_proxy=False)` no longer goes through the proxy that `set_proxy` has configured.
 - `web.get_url` returns the first 2xx answer (201, 202, 204) instead of sending the request again, unless the status is in one of its lists.
 - `web.set_proxy` and `make_proxies_dict` percent-encode the user name and the password themselves; pass them unencoded.

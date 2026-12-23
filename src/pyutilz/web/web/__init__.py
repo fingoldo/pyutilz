@@ -9,7 +9,7 @@ here so ``from pyutilz.web.web import X`` / ``from pyutilz.web import X`` keep r
   proxy_pool  - proxies-dict construction, last-use/failure bookkeeping, eligible-port selection
   config      - init_vars / connect / set_proxy / set_params state installers
   fetching    - get_url retry loop, session rotation, block handling
-  downloads   - grequests-backed parallel fetch and retrying streaming file download
+  downloads   - parallel fetch and retrying streaming file download
 
 ALL mutable scraping state (``sess``, ``proxies``, ``headers``, the ``proxy_*`` fields, the
 throttling parameters, the provider lists) plus the patchable third-party aliases (``requests``,

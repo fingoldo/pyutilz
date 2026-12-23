@@ -1,10 +1,11 @@
-"""Bulk and streaming download helpers: a ``grequests``-backed parallel fetcher and a retrying
+"""Bulk and streaming download helpers: a parallel fetcher and a retrying
 streaming file downloader.
 
 Both follow redirects themselves instead of leaving that to ``requests``, so that every address is checked before anything is sent to it.
 
-``grequests`` stays a function-local import: it monkeypatches sockets via gevent at import time,
-so pulling it in at module scope would impose that on every consumer of ``pyutilz.web``.
+The parallel one uses threads, not ``grequests`` as it did before. The import of that package replaces ``socket``, ``ssl``, ``time.sleep`` and ``subprocess``
+of the whole process by those of gevent, and from then on a connection that one thread has opened fails in another one: in a ``requests.Session`` or a
+connection pool of boto3 or redis that several threads share.
 """
 
 import contextlib
@@ -12,7 +13,9 @@ import http
 import os
 import shutil
 import uuid
-from typing import Any, Callable, Dict, List, NamedTuple, Optional, Sequence, Tuple
+from collections import deque
+from concurrent.futures import Future, ThreadPoolExecutor
+from typing import Any, Callable, Deque, Dict, List, NamedTuple, Optional, Sequence, Tuple
 
 from pyutilz.core.safe_pickle import _replace_with_retry
 from pyutilz.text.secrets_scrub import redact_secrets
@@ -111,16 +114,15 @@ def download_in_parallel(
     report_each: int = 10,
     request_timeout: Optional[float] = 30,
 ) -> Optional[List]:
-    """Fetch ``urls_to_process`` concurrently via ``grequests`` and call ``func(response, url)`` on each successful (HTTP 200) response.
+    """Fetch ``urls_to_process`` in ``nparallel_downloads`` threads and call ``func(response, url)`` on each successful (HTTP 200) response.
 
+    ``func`` runs in the thread of the caller, for one response at a time and in the order of ``urls_to_process``, while later ones are being fetched.
+    ``nparallel_downloads=0`` fetches all of them at once.
     Redirects are followed up to :data:`MAX_REDIRECTS` times, but never from https to http, and credentials in ``headers`` do not go to another host.
-    ``func`` gets the responses in the order of ``urls_to_process``, after all of them have arrived.
 
-    Returns the list of URLs that errored (non-200 status, exception in ``func``, a refused redirect, a body cut short, or None
-    response), or None if ``urls_to_process`` is None/empty.
+    Returns the list of URLs that errored (no response, a non-200 status, exception in ``func``, a refused redirect, or a body cut short), or None if
+    ``urls_to_process`` is None/empty.
     """
-    import grequests
-
     if urls_to_process is None:
         return None
     if len(urls_to_process) == 0:
@@ -141,60 +143,37 @@ def download_in_parallel(
             fetchable.append(sub_url)
     logger.info("Started crawling! nlinks=%d", len(fetchable))
     # pbar=tqdmu(urls_to_process)
-    for answer, sub_url in zip(_fetch_all(grequests, fetchable, headers, nparallel_downloads, request_timeout), fetchable):
-        n_processed = n_processed + 1
-        _handle_parallel_response(answer, sub_url, func, errored_urls)
-        if (n_processed % report_each) == 0:
-            logger.info("Processed %d urls,n_errored=%d", n_processed, len(errored_urls))
+    with ThreadPoolExecutor(max_workers=nparallel_downloads or max(1, len(fetchable)), thread_name_prefix="download") as pool:
+        # request_timeout: without one, a single stalled URL (server accepts the connection but never responds)
+        # would block the whole batch, regardless of how many OTHER urls had already succeeded.
+        waiting: Deque["Future[Any]"] = deque(pool.submit(_open, sub_url, headers, request_timeout, False) for sub_url in fetchable)
+        try:
+            for sub_url in fetchable:
+                n_processed = n_processed + 1
+                # Taken out of the queue, so that a response is not kept after ``func`` has seen it: a large batch need not fit into memory
+                _handle_parallel_response(waiting.popleft(), sub_url, func, errored_urls)
+                if report_each and (n_processed % report_each) == 0:
+                    logger.info("Processed %d urls,n_errored=%d", n_processed, len(errored_urls))
+        finally:
+            for answer in waiting:  # left over when the caller is interrupted: what has not begun yet is not requested any more
+                answer.cancel()
     logger.info("Finished! n_processed=%d,n_errored=%d", n_processed, len(errored_urls))
     return errored_urls
 
 
-def _fetch_all(grequests: Any, urls: List[str], headers: Optional[dict], size: int, timeout: Optional[float]) -> List[Any]:
-    """The answer that each of ``urls`` ends at: a response, None for a request that failed, or the error that says why a redirect was not followed.
-
-    Everything is requested first, then everything that the redirects among the answers lead to, and so on, always ``size`` requests at a time.
-    """
-    answers: List[Any] = [None] * len(urls)
-    waiting = {position: _Hop(url, headers) for position, url in enumerate(urls)}
-    while waiting:
-        # timeout=: grequests.get() previously had no timeout at all -- a single stalled URL
-        # (server accepts the connection but never responds) blocked grequests.map() from ever
-        # returning, hanging the whole batch regardless of how many OTHER urls had already succeeded.
-        responses = grequests.map((grequests.get(hop.url, verify=True, timeout=timeout, **hop.options()) for hop in waiting.values()), size=size)
-        answered, waiting = list(zip(waiting.items(), responses)), {}
-        for (position, hop), response in answered:
-            answers[position] = response
-            # None-check MUST come before touching any attribute of the response: grequests.map() puts None
-            # into the results for a request that raised (no exception_handler passed here).
-            if response is None:
-                continue
-            if hop.earlier:
-                response.history = list(hop.earlier)  # as requests itself does when it follows the redirects
-            if _redirect_of(response) is not None:
-                try:
-                    waiting[position] = _hop_after(response, hop, urls[position])
-                except WebError as e:
-                    answers[position] = e
-    return answers
-
-
-def _handle_parallel_response(answer: Any, sub_url: str, func: Callable, errored_urls: List) -> None:
-    """Route one answer of :func:`_fetch_all`: call ``func`` on HTTP 200, otherwise record ``sub_url`` in ``errored_urls`` and log the reason."""
-    if answer is None:
-        problem = "no answer"
-    elif isinstance(answer, WebError):
-        problem = f"refused, {answer}"
-    elif answer.status_code != http.HTTPStatus.OK:
-        problem = f"status_code={answer.status_code}"
-    elif _missing_bytes(answer):
-        problem = f"the last {_missing_bytes(answer)} bytes did not arrive"
-    else:
-        try:
-            func(answer, sub_url)
+def _handle_parallel_response(answer: "Future[Any]", sub_url: str, func: Callable, errored_urls: List) -> None:
+    """Wait for one download and call ``func`` on HTTP 200; otherwise record ``sub_url`` in ``errored_urls`` and log the reason."""
+    try:
+        response = answer.result()
+        if response.status_code != http.HTTPStatus.OK:
+            problem = f"status_code={response.status_code}"
+        elif _missing_bytes(response):
+            problem = f"the last {_missing_bytes(response)} bytes did not arrive"
+        else:
+            func(response, sub_url)
             return
-        except Exception as e:
-            problem = f"error while processing it: {type(e).__name__}: {e}"
+    except Exception as e:  # of the request, or of ``func``
+        problem = f"{type(e).__name__}: {e}"
     errored_urls.append(sub_url)
     if _error_log_throttle(len(errored_urls), _MAX_LOGGED_ERRORS):
         logger.error("Error fetching url %s: %s", redact_secrets(sub_url), redact_secrets(problem))
@@ -279,7 +258,7 @@ def _download_attempt(
     exit_codes: tuple,
 ) -> bool:
     """One GET-and-write attempt: True once ``filename`` is written, False on a fatal ``exit_codes`` status; raises otherwise."""
-    with contextlib.closing(_open(url, headers, timeout)) as response:
+    with contextlib.closing(_open(url, headers, timeout, True)) as response:
         if response.status_code in exit_codes:
             # A caller-designated fatal status (e.g. 404): requests.get() does not raise on
             # 4xx/5xx, so without this the error page's body would be written as the file.
@@ -299,12 +278,14 @@ def _download_attempt(
         return True
 
 
-def _open(url: str, headers: dict, timeout: int) -> Any:
-    """The response that the redirects of ``url`` end at, with its body still to be read; the caller closes it."""
+def _open(url: str, headers: Optional[dict], timeout: Optional[float], stream: bool) -> Any:
+    """The response that the redirects of ``url`` end at. With ``stream`` its body is still to be read, and the caller closes it."""
     hop = _Hop(url, headers)
     while True:
-        response = _facade.requests.get(hop.url, timeout=timeout, stream=True, **hop.options())
+        response = _facade.requests.get(hop.url, timeout=timeout, stream=stream, **hop.options())
         if _redirect_of(response) is None:
+            if hop.earlier:
+                response.history = list(hop.earlier)  # as requests itself does when it follows the redirects
             return response
         with contextlib.closing(response):
             hop = _hop_after(response, hop, url)

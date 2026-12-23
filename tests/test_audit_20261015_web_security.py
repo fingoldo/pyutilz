@@ -223,15 +223,13 @@ def test_x16_download_to_file_rejects_file_scheme(monkeypatch, tmp_path):
 
 
 def test_x16_download_in_parallel_reports_non_http_without_requesting(monkeypatch):
-    grequests = pytest.importorskip("grequests")
     requested: list = []
 
     def _fake_get(url, **kwargs):
         requested.append(url)
-        return url
+        raise OSError("no route")
 
-    monkeypatch.setattr(grequests, "get", _fake_get)
-    monkeypatch.setattr(grequests, "map", lambda rs, size=None: [None for _ in rs])
+    monkeypatch.setattr(web_pkg.requests, "get", _fake_get)
     errored = web_pkg.download_in_parallel(["file:///etc/passwd", "https://ok.example.invalid/x"], lambda resp, url: None)
     assert "file:///etc/passwd" in errored
     assert requested == ["https://ok.example.invalid/x"]

@@ -6,7 +6,7 @@ from __future__ import annotations
 import logging
 import os
 import sys
-import types
+import threading
 
 import pytest
 
@@ -25,34 +25,6 @@ A, B, OTHER = "https://a.example/file", "https://a.example/moved/file", "https:/
 @pytest.fixture(autouse=True)
 def pauses(monkeypatch):
     return fresh_state(monkeypatch)
-
-
-class _Request:
-    """What ``grequests.get`` returns: a request that has not been sent yet."""
-
-    def __init__(self, url, **options):
-        self.url, self.options = url, options
-
-
-def _send_all(waiting, size=None):
-    """As ``grequests.map``: the responses in the order of the requests, None for one that failed. The last one is sent first, to show that no order is assumed."""
-    waiting = list(waiting)
-    answers = {}
-    for one in reversed(waiting):
-        try:
-            with requests.Session() as session:
-                answers[one] = session.request("GET", one.url, **one.options)
-        except Exception:
-            answers[one] = None
-    return [answers[one] for one in waiting]
-
-
-@pytest.fixture(autouse=True)
-def _grequests(monkeypatch):
-    """A module in the place of ``grequests``, whose import patches the sockets of the whole process."""
-    double = types.ModuleType("grequests")
-    double.get, double.map = _Request, _send_all
-    monkeypatch.setitem(sys.modules, "grequests", double)
 
 
 def _by_file(url, headers=None):
@@ -297,3 +269,59 @@ class TestABatch:
 
         assert web.download_in_parallel(["file:///etc/passwd", *bad, A], take) == ["file:///etc/passwd", *bad]
         assert seen == [b"content"]
+
+    def test_the_reason_of_a_failure_is_in_the_log(self, monkeypatch, caplog):
+        serve(monkeypatch, {A: requests.ConnectionError("no route to host"), OTHER: redirect("http://b.example/file")})
+        with caplog.at_level(logging.ERROR):
+            assert web.download_in_parallel([A, OTHER], lambda *_args: None) == [A, OTHER]
+        assert "ConnectionError: no route to host" in caplog.text
+        assert "RedirectRefusedError: redirect from https to http" in caplog.text
+
+    def test_the_rest_of_the_process_is_left_alone(self, monkeypatch):
+        """The import of ``grequests`` replaces the sockets, ``time.sleep`` and ``subprocess`` for everybody in the process, also for other threads."""
+        monkeypatch.setitem(sys.modules, "grequests", None)  # an import raises ImportError
+        serve(monkeypatch, {A: Reply(body=b"content")})
+        assert web.download_in_parallel([A], lambda *_args: None) == []
+
+    @pytest.mark.parametrize("n_threads, at_once", [(1, 1), (3, 3), (0, 6)])
+    def test_as_many_are_fetched_at_once_as_were_asked_for(self, monkeypatch, n_threads, at_once):
+        """With fewer the barrier would not open; with more it would not fit the number of addresses."""
+        barrier, busy, most = threading.Barrier(at_once, timeout=10), [], []
+
+        def answer(_request):
+            busy.append(1)
+            most.append(len(busy))
+            barrier.wait()
+            busy.pop()
+            return Reply(body=b"content")
+
+        urls = [f"https://a.example/{n}" for n in range(6)]
+        serve(monkeypatch, dict.fromkeys(urls, answer))
+        assert web.download_in_parallel(urls, lambda *_args: None, nparallel_downloads=n_threads) == []
+        assert max(most) == at_once
+
+    def test_the_function_runs_in_the_thread_of_the_caller(self, monkeypatch):
+        """It may use a database connection or a progress bar that belong to that thread."""
+        serve(monkeypatch, [Reply(body=b"content")])
+        threads = []
+        web.download_in_parallel([A, B, OTHER], lambda *_args: threads.append(threading.current_thread()))
+        assert threads == [threading.current_thread()] * 3
+
+    def test_after_an_interruption_nothing_more_is_requested(self, monkeypatch):
+        urls = [f"https://a.example/{n}" for n in range(200)]
+        first_is_done, interrupted = threading.Event(), threading.Event()
+
+        def answer(request):
+            if first_is_done.is_set():
+                interrupted.wait(10)
+            first_is_done.set()
+            return Reply(body=b"content")
+
+        def stop(*_args):
+            threading.Timer(0.3, interrupted.set).start()
+            raise KeyboardInterrupt
+
+        site = serve(monkeypatch, dict.fromkeys(urls, answer))
+        with pytest.raises(KeyboardInterrupt):
+            web.download_in_parallel(urls, stop, nparallel_downloads=1)
+        assert len(site.sent) < len(urls)  # two of them, unless this machine is so busy that the interruption takes effect late

@@ -56,7 +56,7 @@ _OPTIONAL_DEP_GROUPS: dict[str, list[str]] = {
     "pandas": ["pyarrow", "polars"],
     "polars": ["polars"],
     "database": ["sqlalchemy", "psycopg2", "pymysql", "redis"],
-    "web": ["selenium", "undetected_chromedriver", "requests", "grequests", "fake_useragent", "curl_cffi"],
+    "web": ["selenium", "undetected_chromedriver", "requests", "curl_cffi"],
     "cloud": ["google.cloud.storage", "boto3"],
     "nlp": ["spacy", "nltk", "jellyfish", "tiktoken", "bs4", "inflect", "emoji_data_python"],
     "llm": ["anthropic", "google.genai", "httpx", "tenacity", "pydantic", "pydantic_settings"],

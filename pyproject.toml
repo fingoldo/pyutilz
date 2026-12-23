@@ -189,8 +189,6 @@ web = [
     "selenium>=4.0",
     "undetected-chromedriver>=3.0",
     "requests>=2.28",
-    "grequests>=0.7",
-    "fake-useragent>=1.0",
     "curl-cffi>=0.7",
 ]
 
@@ -630,9 +628,6 @@ GPUtil = "GPUtil"
 # pytest*/black/ruff/mypy/bandit/mkdocs-material: dev-tool CLI packages, invoked as
 # commands (pytest, black, ruff, mypy, bandit, mkdocs) -- never `import`-ed by name, so
 # deptry's static-usage scan can never see them as "used" no matter how the code changes.
-# fake-useragent: referenced only via the dynamic `ensure_installed("... fake_useragent")`
-# runtime-install helper (web/web.py) and a commented-out future `from fake_useragent
-# import UserAgent`, not a static `import` deptry's scanner can detect.
 DEP002 = [
     "sqlglot",  # parses the query builders' output in tests/test_meta/test_generated_sql_property.py; deptry scans src/ only, so a test-only dep can never look used
     "hypothesis",  # property-based tests in tests/test_similarity.py import it through importorskip; deptry scans src/ only
@@ -656,7 +651,6 @@ DEP002 = [
     "mypy",
     "bandit",
     "mkdocs-material",
-    "fake-useragent",
 ]
 
 # DEP001 (import missing from declared deps): 35 findings from the 2026-07-09 full triage (run

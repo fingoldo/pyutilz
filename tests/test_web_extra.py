@@ -446,19 +446,16 @@ class TestCredentialRedaction:
 class TestDownloadInParallelNoneCheck:
     def test_none_response_does_not_crash_the_whole_batch(self, monkeypatch):
         """Regression test: `if len(resp.history) > 0` was dereferenced BEFORE the
-        `if resp is not None` check, so a single failed URL (grequests.map() puts None into the
-        results for a request that raised) crashed the entire batch with AttributeError instead
-        of just recording that one URL as errored."""
-        import sys
-        import types
-
+        `if resp is not None` check, so a single failed URL crashed the entire batch with
+        AttributeError instead of just recording that one URL as errored."""
         from pyutilz.web import web as mod
 
-        fake_grequests = types.ModuleType("grequests")
-        ok_resp = MagicMock(status_code=http.HTTPStatus.OK, history=[])
-        fake_grequests.get = MagicMock(return_value="request_obj")
-        fake_grequests.map = MagicMock(return_value=[None, ok_resp])
-        monkeypatch.setitem(sys.modules, "grequests", fake_grequests)
+        def get(url, **_options):
+            if "bad" in url:
+                raise OSError("no route")
+            return MagicMock(status_code=http.HTTPStatus.OK, history=[])
+
+        monkeypatch.setattr(mod.requests, "get", get)
         processed = []
         errored = mod.download_in_parallel(["http://bad.example", "http://ok.example"], lambda resp, url: processed.append(url))
         assert errored == ["http://bad.example"]
