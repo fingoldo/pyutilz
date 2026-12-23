@@ -1,7 +1,8 @@
 """Servers for the tests of the LLM providers. No test that uses them needs a network.
 
 :class:`Server` answers inside the process, below the real httpx client and the real retry policy. :class:`LoopbackServer` is a real one on the loopback
-address, for what depends on connections: who keeps them, who closes them, and which proxy they go through.
+address, for what depends on connections: who keeps them, who closes them, and which proxy they go through. :class:`ScriptedServer` is one that answers as it
+is told, for a client that cannot be replaced.
 """
 
 from __future__ import annotations
@@ -10,7 +11,8 @@ import asyncio
 import http.server
 import math
 import threading
-from typing import Any, Callable
+import time
+from typing import Any, Callable, Dict, NamedTuple
 
 import pytest
 
@@ -140,13 +142,17 @@ async def ask(provider: Any, stream: bool, prompt: str = "q", **kwargs: Any) -> 
     return "".join([piece async for piece in provider.generate_stream(prompt, **kwargs)])
 
 
-#: What :class:`LoopbackServer` answers, by a part of the address.
-_LOOPBACK_ANSWERS: dict[str, dict[str, Any]] = {
+#: What :class:`LoopbackServer` answers, by a part of the address. A list holds the events of a stream.
+_LOOPBACK_ANSWERS: dict[str, Any] = {
     "/chat/completions": {"id": "gen-1", "choices": [{"index": 0, "message": {"content": "ok"}, "finish_reason": "stop"}], "usage": USAGE},
-    "/messages": {
-        "id": "msg_1", "type": "message", "role": "assistant", "model": "claude-sonnet-5", "content": [{"type": "text", "text": "ok"}],
-        "stop_reason": "end_turn", "stop_sequence": None, "usage": {"input_tokens": 10, "output_tokens": 5},
-    },
+    "/messages": [
+        {"type": "message_start", "message": {"id": "msg_1", "type": "message", "role": "assistant", "model": "claude-sonnet-5", "content": [],
+                                              "stop_reason": None, "stop_sequence": None, "usage": {"input_tokens": 10, "output_tokens": 1}}},
+        {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": "ok"}},
+        {"type": "content_block_stop", "index": 0},
+        {"type": "message_delta", "delta": {"stop_reason": "end_turn", "stop_sequence": None}, "usage": {"output_tokens": 5}},
+        {"type": "message_stop"},
+    ],
     ":generateContent": {
         "candidates": [{"index": 0, "content": {"role": "model", "parts": [{"text": "ok"}]}, "finishReason": "STOP"}],
         "usageMetadata": {"promptTokenCount": 10, "candidatesTokenCount": 5, "totalTokenCount": 15},
@@ -174,9 +180,11 @@ class _KeepsConnections(http.server.BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         self.rfile.read(int(self.headers["content-length"]))
         self.server.targets.append(self.path)
-        body = jsonlib.dumps_bytes(next(found for part, found in _LOOPBACK_ANSWERS.items() if part in self.path))
+        found = next(found for part, found in _LOOPBACK_ANSWERS.items() if part in self.path)
+        streams = isinstance(found, list)
+        body = b"".join(b"event: %s\ndata: %s\n\n" % (event["type"].encode(), jsonlib.dumps_bytes(event)) for event in found) if streams else jsonlib.dumps_bytes(found)
         self.send_response(200)
-        self.send_header("content-type", "application/json")
+        self.send_header("content-type", "text/event-stream" if streams else "application/json")
         self.send_header("content-length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -190,8 +198,8 @@ class LoopbackServer(http.server.ThreadingHTTPServer):
 
     daemon_threads = True
 
-    def __init__(self) -> None:
-        super().__init__(("127.0.0.1", 0), _KeepsConnections)
+    def __init__(self, handler: Any = _KeepsConnections) -> None:
+        super().__init__(("127.0.0.1", 0), handler)
         self.url = f"http://127.0.0.1:{self.server_address[1]}"
         self.targets: list[str] = []
         self._open = 0
@@ -218,6 +226,95 @@ class LoopbackServer(http.server.ThreadingHTTPServer):
 
     def handle_error(self, request: Any, client_address: Any) -> None:
         """Nothing: a client that breaks its connection off is no news."""
+
+
+class Asked(NamedTuple):
+    """One request, as it arrived. The names of the headers are in lower case."""
+
+    path: str
+    headers: dict[str, str]
+    body: dict[str, Any]
+
+
+class Reply(NamedTuple):
+    """What a :class:`ScriptedServer` sends, ``delay`` seconds after the request: a body of one or more pieces.
+
+    Without ``whole`` the connection breaks after the last piece, and with a ``status`` of 0 before the first byte.
+    """
+
+    status: int
+    pieces: list[bytes]
+    content_type: str = "application/json"
+    headers: dict[str, str] = {}
+    whole: bool = True
+    delay: float = 0.0
+
+
+#: Makes the reply to a request out of its body. Evaluated at import, also by Python 3.8.
+Answer = Callable[[Dict[str, Any]], Reply]
+
+
+class ScriptedServer(LoopbackServer):
+    """Answers with the next of ``replies``, the last one again and again, and keeps what was ``asked``."""
+
+    def __init__(self, *replies: Answer) -> None:
+        super().__init__(_AnswersAsTold)
+        self._replies = list(replies)
+        self.asked: list[Asked] = []
+
+    def answer(self, asked: Asked) -> Reply:
+        """The reply to one request."""
+        return self.next_reply(asked.body)
+
+    def next_reply(self, body: dict[str, Any]) -> Reply:
+        """The next of the replies, made out of the ``body`` of the request."""
+        return (self._replies.pop(0) if len(self._replies) > 1 else self._replies[0])(body)
+
+
+class _AnswersAsTold(http.server.BaseHTTPRequestHandler):
+    """Hands every request to its :class:`ScriptedServer` and sends the reply piece by piece."""
+
+    protocol_version = "HTTP/1.1"
+    server: ScriptedServer
+
+    def do_POST(self) -> None:
+        self._serve(jsonlib.loads(self.rfile.read(int(self.headers["content-length"]))))
+
+    def do_GET(self) -> None:
+        self._serve({})
+
+    def _serve(self, body: dict[str, Any]) -> None:
+        asked = Asked(self.path, {name.lower(): value for name, value in self.headers.items()}, body)
+        self.server.asked.append(asked)
+        reply = self.server.answer(asked)
+        time.sleep(reply.delay)
+        self.close_connection = not reply.whole or reply.status == 0
+        if reply.status == 0:
+            return
+        self.send_response(reply.status)
+        for name, value in {"content-type": reply.content_type, "transfer-encoding": "chunked", **reply.headers}.items():
+            self.send_header(name, value)
+        self.end_headers()
+        for piece in reply.pieces:
+            self.wfile.write(b"%x\r\n%s\r\n" % (len(piece), piece))
+        if reply.whole:
+            self.wfile.write(b"0\r\n\r\n")
+
+    def log_message(self, *_args: Any) -> None:
+        """Nothing: the output of a test is no access log."""
+
+
+def gemini_provider(monkeypatch: pytest.MonkeyPatch, url: str, **init: Any) -> Any:
+    """A ``GeminiProvider`` that talks to ``url``, on a machine that has aiohttp, which the SDK prefers when it may choose."""
+    pytest.importorskip("google.genai")
+    from google.genai import _api_client
+
+    from pyutilz.llm.gemini_provider import GeminiProvider
+
+    monkeypatch.setattr(_api_client, "has_aiohttp", True)
+    monkeypatch.setenv("GOOGLE_GEMINI_BASE_URL", url)
+    key = "test-key"  # pragma: allowlist secret
+    return GeminiProvider(api_key=key, **init)
 
 
 class VirtualTime:

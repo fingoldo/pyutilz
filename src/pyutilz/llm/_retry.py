@@ -266,6 +266,18 @@ def infinite_retry_kwargs() -> dict[str, Any]:
     return dict(wait=wait_honoring_retry_after(retry_wait()), stop=_STOP, before_sleep=log_retry, reraise=True)
 
 
+def retry_if(predicate: Callable[[BaseException], bool]) -> Callable[[], dict[str, Any]]:
+    """A policy for :func:`lazy_retry`: the pauses and limits above, for the failures of which ``predicate`` says that they may pass."""
+
+    def policy() -> dict[str, Any]:
+        """The arguments of ``tenacity.retry``, built on the first call."""
+        from tenacity import retry_if_exception
+
+        return {"retry": retry_if_exception(predicate), **infinite_retry_kwargs()}
+
+    return policy
+
+
 _F = TypeVar("_F", bound=Callable[..., Any])
 
 

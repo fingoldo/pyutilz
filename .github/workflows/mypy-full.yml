@@ -76,4 +76,4 @@ jobs:
       # aborted midway.
       # Identical invocation to .pre-commit-config.yaml's mypy-full-blocking hook.
       - name: MyPy (whole project, completion-asserted)
-        run: python -m py_ci_shared.mypy_gate --min-files 185 src/pyutilz
+        run: python -m py_ci_shared.mypy_gate --min-files 194 src/pyutilz

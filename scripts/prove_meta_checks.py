@@ -347,7 +347,7 @@ def prove_source_checks(root: Path) -> None:
     llm = root / "src" / "pyutilz" / "llm"
     for finding, name, made, kept in (
         ("LLMA-24 one Anthropic client for all event loops", "anthropic_provider.py", "return anthropic.AsyncAnthropic(", "self.client = anthropic.AsyncAnthropic("),
-        ("OLDB-7 one Gemini client for all event loops", "gemini_provider.py", "return genai.Client(", "self.client = genai.Client("),
+        ("OLDB-7 one Gemini client for all event loops", "gemini_provider.py", " client = genai.Client(", " self.client = genai.Client("),
         ("LLMC-22 one decisions client for all event loops", "openrouter_decisions.py", "return httpx.AsyncClient(", "self._aclient = httpx.AsyncClient("),
     ):
         path = llm / name

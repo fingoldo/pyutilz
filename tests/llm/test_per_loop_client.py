@@ -14,17 +14,16 @@ import pytest
 
 from pyutilz.dev.logginglib import reset_log_throttles
 from pyutilz.llm._descriptors import PerLoopHTTPClient
-from tests.llm_server_support import COMPATIBLE_PROVIDERS, LoopbackServer, Server, answer, ask, make_provider
+from tests.llm_server_support import COMPATIBLE_PROVIDERS, LoopbackServer, Server, answer, ask, gemini_provider, make_provider
 
 httpx = pytest.importorskip("httpx")
 
 KEY = "test-key"  # pragma: allowlist secret
-#: The classes that hold an async client. Gemini has two transports, and the SDK prefers aiohttp where it is installed.
+#: The classes that hold an async client.
 KINDS = {
     "shared client": "OpenAICompatibleProvider",
     "Anthropic": "AnthropicProvider",
-    "Gemini over httpx": "GeminiProvider",
-    "Gemini over aiohttp": "GeminiProvider",
+    "Gemini": "GeminiProvider",
     "decisions": "OpenRouterDecisionsClient",
 }
 
@@ -57,17 +56,7 @@ def _client(monkeypatch: pytest.MonkeyPatch, kind: str, url: str) -> tuple[Any, 
         client = OpenRouterDecisionsClient(KEY, base_url=url, max_attempts=1)
         return client, lambda: client.adecide("state", {"q": NoulQuestion("is it?", "yes", "no")})
     else:
-        pytest.importorskip("google.genai")
-        from google.genai import _api_client
-
-        from pyutilz.llm.gemini_provider import GeminiProvider
-
-        with_aiohttp = kind == "Gemini over aiohttp"
-        if with_aiohttp:
-            pytest.importorskip("aiohttp")
-        monkeypatch.setattr(_api_client, "has_aiohttp", with_aiohttp)
-        monkeypatch.setenv("GOOGLE_GEMINI_BASE_URL", url)
-        client = GeminiProvider(api_key=KEY)
+        client = gemini_provider(monkeypatch, url)
     return client, lambda: client.generate("q", max_tokens=100)
 
 
@@ -91,13 +80,40 @@ def test_every_class_that_has_a_client_per_loop_is_tried_here():
     assert owners == set(KINDS.values())
 
 
-def test_the_client_of_every_event_loop_goes_through_the_proxy(monkeypatch):
+@pytest.mark.parametrize(("kind", "path"), [("shared client", "chat/completions"), ("Gemini", "v1beta/models/gemini-3.1-flash-lite-preview:generateContent")])
+def test_the_client_of_every_event_loop_goes_through_the_proxy(monkeypatch, kind, path):
     with LoopbackServer() as proxy:
         monkeypatch.setenv("HTTP_PROXY", proxy.url)
-        _provider, call = _client(monkeypatch, "shared client", "http://llm.example")
+        _provider, call = _client(monkeypatch, kind, "http://llm.example")
         for _ in range(3):
             assert asyncio.run(call()) == "ok"
-    assert proxy.targets == ["http://llm.example/chat/completions"] * 3
+    assert proxy.targets == [f"http://llm.example/{path}"] * 3
+
+
+@pytest.mark.parametrize("kind", ["shared client", "Anthropic", "Gemini"])
+def test_every_call_that_the_provider_admits_has_a_connection(monkeypatch, kind):
+    """An HTTP client that opens fewer lets the rest wait, and ends their wait with a timeout."""
+    at_once = 120
+    all_there = threading.Barrier(at_once)
+
+    class Gathers(LoopbackServer):
+        """Answers once all the calls have arrived."""
+
+        request_queue_size = 2 * at_once
+
+        def finish_request(self, request: Any, client_address: Any) -> None:
+            """Each connection carries one call here."""
+            all_there.wait(30)
+            super().finish_request(request, client_address)
+
+    with Gathers() as server:
+        provider, call = _client(monkeypatch, kind, server.url)
+        provider._max_concurrent = at_once
+
+        async def together() -> list[str]:
+            return await asyncio.gather(*(call() for _ in range(at_once)))
+
+        assert asyncio.run(together()) == ["ok"] * at_once
 
 
 @pytest.mark.parametrize("by_hand", [False, True], ids=["asyncio.run", "a loop closed by hand"])

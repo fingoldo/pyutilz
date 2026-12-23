@@ -174,6 +174,10 @@ def test_parse_fenced_object_linear_on_many_unclosed_fences() -> None:
 # --------------------------------------------------------------------------------------------------------------------
 
 
+#: A catalogue that does not list the model in question. An empty one would mean that there was none to be had, and then nothing is kept.
+_OTHER_MODELS = {"vendor/model-1": {"pricing": {"prompt": "0.000001", "completion": "0.000002"}}}
+
+
 class _RacyCache(dict):
     """A dict whose iteration reports a key another thread has already evicted."""
 
@@ -189,7 +193,7 @@ def test_openrouter_lookup_eviction_tolerates_concurrently_evicted_key(monkeypat
     cache = _RacyCache({"old-1": None})
     monkeypatch.setattr(cm, "_openrouter_specs", cache)
     monkeypatch.setattr(cm, "_OPENROUTER_LOOKUPS_MAX_SIZE", 1)
-    monkeypatch.setattr(_catalogue, "_fetch_models_catalogue", lambda *a, **k: {})
+    monkeypatch.setattr(_catalogue, "_fetch_models_catalogue", lambda *a, **k: _OTHER_MODELS)
     assert cm._openrouter_claude_spec("claude-new-model") is None
     assert "claude-new-model" in cache
 
@@ -200,7 +204,7 @@ def test_openrouter_lookup_cache_respects_cap_across_threads(monkeypatch: pytest
 
     monkeypatch.setattr(cm, "_openrouter_specs", {})
     monkeypatch.setattr(cm, "_OPENROUTER_LOOKUPS_MAX_SIZE", 16)
-    monkeypatch.setattr(_catalogue, "_fetch_models_catalogue", lambda *a, **k: {})
+    monkeypatch.setattr(_catalogue, "_fetch_models_catalogue", lambda *a, **k: _OTHER_MODELS)
     errors: list = []
 
     def worker(tag: int) -> None:
@@ -216,7 +220,7 @@ def test_openrouter_lookup_cache_respects_cap_across_threads(monkeypatch: pytest
     for t in threads:
         t.join()
     assert not errors
-    assert len(cm._openrouter_specs) <= 16
+    assert 0 < len(cm._openrouter_specs) <= 16
 
 
 # --------------------------------------------------------------------------------------------------------------------

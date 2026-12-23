@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
+from typing import Any
+
 import pytest
 
 from pyutilz.llm import _claude_models as cm
+from pyutilz.llm import openrouter_provider
 from pyutilz.llm.openrouter_provider import _catalogue
 
 _HAIKU_LISTING = {
@@ -54,6 +58,50 @@ def test_variants_and_aliases_are_not_the_models_own_price(monkeypatch: pytest.M
 def test_a_failed_catalogue_falls_back_to_the_default_row(monkeypatch: pytest.MonkeyPatch) -> None:
     _listing(monkeypatch, {})
     assert cm.claude_model_spec("claude-haiku-5-6") == cm.UNKNOWN_CLAUDE_MODEL
+
+
+class _Listing:
+    """The reply of openrouter.ai."""
+
+    def raise_for_status(self) -> None:
+        """Nothing: the status is 200."""
+
+    def json(self) -> dict[str, Any]:
+        """The catalogue as the API sends it."""
+        return {"data": [{"id": listing_id, **entry} for listing_id, entry in _HAIKU_LISTING.items()]}
+
+
+def test_a_catalogue_that_was_not_there_is_no_answer_about_the_model(monkeypatch: pytest.MonkeyPatch) -> None:
+    """On the event loop none is fetched, and a fetch can fail. Neither says that OpenRouter does not list the model, so the next lookup asks again."""
+    fetches = []
+
+    def fetch(_url: str, **_options: Any) -> _Listing:
+        fetches.append(1)
+        if len(fetches) == 1:
+            raise OSError("no route to host")
+        return _Listing()
+
+    monkeypatch.setattr(openrouter_provider, "_MODELS_CATALOGUE", None)
+    monkeypatch.setattr(openrouter_provider.httpx, "get", fetch)
+
+    async def on_the_loop() -> Any:
+        return cm.claude_model_listed_price("claude-haiku-5-6")
+
+    assert (asyncio.run(on_the_loop()), len(fetches)) == (None, 0)
+    assert (cm.claude_model_listed_price("claude-haiku-5-6"), len(fetches)) == (None, 1)
+    assert cm.claude_model_listed_price("claude-haiku-5-6") == pytest.approx((0.10, 0.50))
+    assert asyncio.run(on_the_loop()) == pytest.approx((0.10, 0.50))
+    assert len(fetches) == 2
+
+
+@pytest.mark.parametrize(("listed", "expected"), [("0.000000005", 0.05), ("0", 0.0), (None, 0.10)])
+def test_the_rate_of_cached_tokens_comes_from_the_listing_too(monkeypatch: pytest.MonkeyPatch, listed: str | None, expected: float) -> None:
+    """Without one the usual tenth of the input rate stands in."""
+    pricing = {"prompt": "0.0000001", "completion": "0.0000005", **({} if listed is None else {"input_cache_read": listed})}
+    _listing(monkeypatch, {"anthropic/claude-haiku-5.6": {"pricing": pricing}})
+    spec = cm.claude_model_spec("claude-haiku-5-6")
+    assert spec.cache_read_multiplier == pytest.approx(expected)
+    assert (spec.max_output, spec.context_window) == (cm.UNKNOWN_CLAUDE_MODEL.max_output, cm.UNKNOWN_CLAUDE_MODEL.context_window)
 
 
 def test_a_model_the_table_lists_is_never_looked_up(monkeypatch: pytest.MonkeyPatch) -> None:

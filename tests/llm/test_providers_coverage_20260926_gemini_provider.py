@@ -2,16 +2,10 @@ from __future__ import annotations
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
-import httpx
 import pytest
 
 
 class TestProv23GeminiTransport:
-    def test_httpx_transport_errors_are_retryable(self) -> None:
-        gp = pytest.importorskip("pyutilz.llm.gemini_provider")
-        assert httpx.ConnectError in gp._TRANSIENT_TRANSPORT_ERRORS or any(issubclass(httpx.ConnectError, t) for t in gp._TRANSIENT_TRANSPORT_ERRORS)
-        assert not issubclass(httpx.ConnectError, OSError), "the reason OSError alone did not cover it"
-
     def test_client_has_an_explicit_timeout(self) -> None:
         gp = pytest.importorskip("pyutilz.llm.gemini_provider")
         pytest.importorskip("google.genai")

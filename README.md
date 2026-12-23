@@ -161,13 +161,12 @@ input / output / cached-input / cache-write multipliers), and `price_call()` pri
 request at the tier once its own prompt crosses the threshold. The tier depends on each request's prompt, so it is
 charged per call and `get_session_cost()` reports it as `long_context_surcharge_usd` with a `long_context_calls`
 count; `estimate_cost()` applies it as well. For the OpenAI-compatible providers `get_session_cost()` also counts, in
-`calls_without_usage`, the answers that came without token counts; the totals do not include them. Tiers: xAI doubles
-every rate at >=200K prompt tokens; Gemini 2.5 Pro and 3.1 Pro bill input and cached input x2, output x1.5 above 200K;
-OpenAI gpt-6-astra / 6.1-sol / 6-sol / 6-luna, gpt-5.6-sol / terra / luna, gpt-5.5 and gpt-5.4 bill input, cached
-input and cache writes x2, output x1.5 above 272K
-(whole request assumed; OpenAI's page does not say). Cache writes: Anthropic 1.25x input (5 min) / 2x (1 h); OpenAI
-1.25x on GPT-5.6 and later, read from `cache_write_tokens` in the usage block; OpenRouter prices them from its
-catalogue per served model.
+`calls_without_usage`, the answers that came without token counts; the totals do not include them. Tiers: Claude
+Haiku 5.5 bills every rate x5 above 100K prompt tokens; xAI doubles every rate at >=200K; Gemini 2.5 Pro and 3.1 Pro
+bill input and cached input x2, output x1.5 above 200K; OpenAI gpt-6-astra / 6.1-sol / 6-sol / 6-luna, gpt-5.6-sol /
+terra / luna, gpt-5.5 and gpt-5.4 bill input, cached input and cache writes x2, output x1.5 above 272K (whole request
+assumed; OpenAI's page does not say). Cache writes: Anthropic 1.25x input (5 min) / 2x (1 h); OpenAI 1.25x on GPT-5.6
+and later, read from `cache_write_tokens` in the usage block; OpenRouter prices them from its catalogue per served model.
 
 **OpenRouter health-aware model selection** — two-stage lookup
 (offline catalogue → concurrent live `/endpoints` health check) drops
@@ -456,8 +455,8 @@ Remaining items from the 2026-05-07 audit are entire new API families;
 each needs an explicit shape decision (persistence semantics, polling
 patterns, separate auth keys) best made with a concrete use case:
 
-- **Anthropic Files API + Message Batches API** — Batches API gets a
-  50% pricing discount on offline workloads; highest financial ROI.
+- **Anthropic Files API**: upload a document or an image once and name it
+  in many requests.
 - **OpenAI Organisation usage API** (`/v1/organization/usage`,
   `/costs`) — opt-in `admin_api_key=` knob complementing the existing
   per-call rate-limit-header capture. Plus Responses API beta, Batches

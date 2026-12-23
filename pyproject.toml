@@ -274,7 +274,7 @@ nlp = [
 
 # LLM providers
 llm = [
-    "anthropic>=0.40",
+    "anthropic>=0.41",
     # The Gemini provider sends ThinkingConfig.thinking_level, which google-genai added in 1.51.0 (older
     # versions reject the field as an extra input). On Python 3.10 that release raises TypeError for every list
     # and dictionary, answers included, which 1.52.0 repaired. Both declare Requires-Python >=3.10. An unmarked entry

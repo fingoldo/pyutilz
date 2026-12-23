@@ -20,6 +20,7 @@ except ImportError:  # optional extra 'llm': absent in a core-only install
     httpx = None
 
 from pyutilz.core import jsonlib
+from pyutilz.llm._client_errors import is_transport_error
 from pyutilz.llm._retry import infinite_retry_kwargs, parse_retry_after, wait_honoring_retry_after  # noqa: F401 -- the last two are re-exported
 from pyutilz.llm.exceptions import (
     LLMProviderError,
@@ -279,8 +280,7 @@ def _is_retryable_http_error(exc: BaseException) -> bool:
     # matches neither branch above - so it used to escape this predicate entirely and fail the call outright.
     if isinstance(exc, LLMUnparseableResponseError):
         return True
-    # An address that is no http(s) address stays one.
-    return isinstance(exc, httpx.TransportError) and not isinstance(exc, httpx.UnsupportedProtocol)
+    return is_transport_error(exc)
 
 
 def parse_response_envelope(resp: Any, provider_name: str) -> dict[str, Any]:

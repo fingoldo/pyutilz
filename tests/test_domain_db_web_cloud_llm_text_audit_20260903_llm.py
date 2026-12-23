@@ -3,7 +3,7 @@
 Every test here is offline: no provider is ever contacted, all HTTP is stubbed.
 
 Finding ids map to test classes:
-  F01 Anthropic recorded the request-side ``thinking`` toggle as the reasoning-token COUNT.
+  F01 Anthropic recorded the request-side ``thinking`` toggle as the reasoning-token COUNT (tests/llm/test_anthropic_answer.py).
   F08 ClaudeCodeProvider's per-call state was plain shared state, cleared outside the semaphore.
   F09 ``last_json_mode_fallback`` was never reset, so it latched True for the rest of the context.
   F10 ``PerCallAttr`` raced when two threads first touched the same attribute.
@@ -13,7 +13,7 @@ Finding ids map to test classes:
   F14 The streaming path had no repair for endpoints refusing ``reasoning: {enabled: false}``.
   F19 Prefix pricing degenerated to a bare vendor prefix (``grok``).
   F20 OpenAI priced dated snapshot ids from gpt-5-mini while resolving limits by prefix.
-  F31 Anthropic/Gemini/Claude Code never reset per-call state at the top of generate().
+  F31 Anthropic/Gemini/Claude Code never reset per-call state at the top of generate() (for Anthropic: tests/llm/test_anthropic_answer.py).
   F32 ``last_rate_limits`` / ``last_organization_id`` were outside the per-call mechanism.
   F33 Gemini's cache-hit rate was looked up by exact model id.
   F34 Gemini raised LLMTruncationError without partial_text.
@@ -94,84 +94,6 @@ class _StubStream:
 
 def _sse(payload: dict) -> str:
     return "data: " + jsonlib.dumps(payload)
-
-
-# ── F01 ───────────────────────────────────────────────────────────────────
-
-
-class TestF01AnthropicReasoningTokens:
-    def _provider(self, monkeypatch, response):
-        anthropic_provider = pytest.importorskip("pyutilz.llm.anthropic_provider")
-        provider = anthropic_provider.AnthropicProvider.__new__(anthropic_provider.AnthropicProvider)
-        provider.model = "claude-sonnet-4-20250514"
-        provider._max_concurrent = 1
-        provider._call_count = 0
-        provider.total_input_tokens = 0
-        provider.total_output_tokens = 0
-        provider.total_cache_creation_input_tokens = 0
-        provider.total_cache_read_input_tokens = 0
-        provider.total_thinking_tokens = 0
-
-        class _Raw:
-            headers: dict = {}
-
-            @staticmethod
-            def parse():
-                return response
-
-        class _WithRaw:
-            @staticmethod
-            async def create(**kwargs):
-                return _Raw()
-
-        class _Messages:
-            with_raw_response = _WithRaw()
-
-        class _Client:
-            messages = _Messages()
-
-        provider.client = _Client()
-        monkeypatch.setattr(type(provider), "max_output_tokens", property(lambda self: 4096))
-        monkeypatch.setattr(provider, "fit_max_tokens_to_context", lambda mt, p, s=None: mt)
-        return provider
-
-    @staticmethod
-    def _response(thinking_chars: int):
-        class _Block:
-            def __init__(self, type_, **kw):
-                self.type = type_
-                for key, value in kw.items():
-                    setattr(self, key, value)
-
-        class _Usage:
-            input_tokens = 11
-            output_tokens = 7
-            cache_creation_input_tokens = 0
-            cache_read_input_tokens = 0
-
-        class _Response:
-            usage = _Usage()
-            stop_reason = "end_turn"
-            content = ([_Block("thinking", thinking="x" * thinking_chars)] if thinking_chars else []) + [_Block("text", text="answer")]
-
-        return _Response()
-
-    @pytest.mark.asyncio
-    async def test_reasoning_tokens_is_the_counted_estimate_not_the_request_toggle(self, monkeypatch):
-        provider = self._provider(monkeypatch, self._response(400))
-        assert await provider.generate.__wrapped__(provider, "prompt", thinking="high") == "answer"
-        # The bug bound the request-side toggle here, so this used to read "high".
-        assert provider._last_usage["reasoning_tokens"] == 100
-        assert provider._last_usage["reasoning_tokens"] == provider.last_thinking_tokens
-
-    @pytest.mark.asyncio
-    async def test_default_toggle_does_not_report_a_boolean_reasoning_count(self, monkeypatch):
-        provider = self._provider(monkeypatch, self._response(0))
-        await provider.generate.__wrapped__(provider, "prompt")
-        reasoning = provider._last_usage["reasoning_tokens"]
-        assert reasoning == 0 and not isinstance(reasoning, bool)
-        # Summing telemetry across calls must stay arithmetic, never bool/str concatenation.
-        assert sum([reasoning, reasoning]) == 0
 
 
 # ── F08 / F31: ClaudeCodeProvider per-call state ──────────────────────────
@@ -280,32 +202,6 @@ class TestF09DerivedReset:
 
 
 class TestF31ResetCalledByEveryProvider:
-    @pytest.mark.asyncio
-    async def test_anthropic_generate_resets_before_the_call(self, monkeypatch):
-        anthropic_provider = pytest.importorskip("pyutilz.llm.anthropic_provider")
-        provider = anthropic_provider.AnthropicProvider.__new__(anthropic_provider.AnthropicProvider)
-        provider.model = "claude-sonnet-4-20250514"
-        provider._max_concurrent = 1
-        provider.last_cache_read_input_tokens = 8000
-
-        boom = RuntimeError("upstream down")
-
-        class _Client:
-            class messages:  # noqa: N801 -- mirrors the anthropic SDK attribute path client.messages.with_raw_response
-                class with_raw_response:  # noqa: N801 -- see above; the shape under test is the SDK's, not this repo's
-                    @staticmethod
-                    async def create(**kwargs):
-                        raise boom
-
-        provider.client = _Client()
-        monkeypatch.setattr(type(provider), "max_output_tokens", property(lambda self: 4096))
-        monkeypatch.setattr(provider, "fit_max_tokens_to_context", lambda mt, p, s=None: mt)
-
-        with pytest.raises(RuntimeError):
-            await provider.generate.__wrapped__(provider, "prompt")
-        # The failed call must not leave the previous call's cache figure readable.
-        assert provider.last_cache_read_input_tokens == 0
-
     @pytest.mark.asyncio
     async def test_gemini_generate_resets_before_the_call(self, monkeypatch):
         gemini_provider = pytest.importorskip("pyutilz.llm.gemini_provider")

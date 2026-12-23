@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 from collections.abc import Mapping
@@ -9,22 +10,14 @@ from typing import Any
 
 from pyutilz.llm.config import get_llm_settings, resolve_api_key
 from pyutilz.llm.exceptions import LLMSafetyBlockError, LLMTruncationError
-from pyutilz.llm._retry import infinite_retry_kwargs, lazy_retry
+from pyutilz.llm._client_errors import is_transport_error
+from pyutilz.llm._retry import lazy_retry, retry_if
 from pyutilz.llm._messages import build_gemini_parts
 from pyutilz.llm._pricing import LongContextTier, Pricing, long_context_surcharge, price_call
 from pyutilz.llm._tls import tls_context
 from pyutilz.llm.base import LLMProvider, PerCallAttr, PerLoopHTTPClient, longest_prefix_lookup
 from pyutilz.llm._thinking import gemini_thinking_budget  # noqa: F401 -- re-exported: callers import it from here
 from pyutilz.llm._thinking import gemini_thinking_config
-
-try:
-    import httpx as _httpx
-
-    # google-genai talks through httpx, whose transport errors (ConnectError, ReadTimeout, RemoteProtocolError)
-    # are NOT OSError subclasses: a network blip used to fail the call outright instead of being retried.
-    _TRANSIENT_TRANSPORT_ERRORS: tuple[type[BaseException], ...] = (ConnectionError, TimeoutError, OSError, _httpx.TransportError)
-except ImportError:  # pragma: no cover -- httpx is a hard dependency of google-genai
-    _TRANSIENT_TRANSPORT_ERRORS = (ConnectionError, TimeoutError, OSError)
 
 logger = logging.getLogger(__name__)
 
@@ -80,20 +73,20 @@ except ImportError:
 _BLOCKING_FINISH_REASONS = ("SAFETY", "BLOCK", "PROHIBITED_CONTENT", "RECITATION", "SPII")
 
 
-def _generate_retry_policy() -> dict[str, Any]:
-    """Tenacity kwargs for ``GeminiProvider.generate``; built on first call (see ``lazy_retry``)."""
-    from tenacity import retry_if_exception, retry_if_exception_type
+def _may_pass(exc: BaseException) -> bool:
+    """Whether a call that failed with ``exc`` may succeed when it is repeated: a status that passes, or a connection that failed.
 
-    return {
-        "retry": retry_if_exception_type(_TRANSIENT_TRANSPORT_ERRORS) | retry_if_exception(_is_retryable_genai_error),
-        **infinite_retry_kwargs(),
-    }
+    The errors of a connection come from the HTTP client that the SDK has under it, and only some of them are an ``OSError``: neither the ``ReadTimeout``
+    of httpx nor a connection that the server closes, in any of the clients.
+    """
+    return isinstance(exc, (OSError, asyncio.TimeoutError)) or is_transport_error(exc) or _is_retryable_genai_error(exc)
 
 
 async def _close_sdk_client(client: Any) -> None:
-    """Close a ``genai.Client``, whose synchronous half has connections of its own."""
+    """Close a ``genai.Client``, whose synchronous half has connections of its own, and the HTTP client that it was given, which it leaves alone."""
     client.close()
     await client.aio.aclose()
+    await client.given_http_client.aclose()
 
 
 class GeminiProvider(LLMProvider):
@@ -224,14 +217,25 @@ class GeminiProvider(LLMProvider):
 
     def _new_client(self) -> Any:
         """An SDK client for this provider; each event loop gets one (see ``PerLoopHTTPClient``)."""
+        import httpx
+
         tls = tls_context()
+        # Left to itself the SDK takes aiohttp wherever that is installed. An aiohttp before 3.10 turned every error of the API into an AttributeError there,
+        # a later one has the SDK repeat a call by itself, and both send the key on when they are redirected. The semaphore limits the connections.
+        http_client = httpx.AsyncClient(verify=tls, limits=httpx.Limits())
         options = types.HttpOptions(
+            # v1 has no cached contents and no names such as gemini-flash-latest, and it is what the SDK asks for by itself from 3.0 on
+            # (https://aistudio.google.com/api-reference/api-versions).
+            api_version="v1beta",
             timeout=int(self._request_timeout_seconds * 1000),  # MILLISECONDS
-            # Without them the SDK reads the certificates three times per client. httpx looks for "verify", aiohttp and websockets look for "ssl".
+            httpx_async_client=http_client,
+            # For its synchronous client and for websockets, which would read the certificates again, each of them.
             client_args={"verify": tls},
-            async_client_args={"verify": tls, "ssl": tls},
+            async_client_args={"ssl": tls},
         )
-        return genai.Client(api_key=self.api_key, http_options=options)
+        client = genai.Client(api_key=self.api_key, http_options=options)
+        client.given_http_client = http_client
+        return client
 
     def _family_limit(self, limits: "tuple[tuple[str, int], ...]", default: int | None) -> int | None:
         """The limit of the first model-name prefix in ``limits`` that the configured model matches, else ``default``."""
@@ -450,7 +454,7 @@ class GeminiProvider(LLMProvider):
                 },
             )
 
-    @lazy_retry(_generate_retry_policy)
+    @lazy_retry(retry_if(_may_pass))
     async def generate(
         self,
         prompt: str,

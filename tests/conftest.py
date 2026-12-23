@@ -55,6 +55,8 @@ def pytest_configure(config):
         "ignore::PendingDeprecationWarning",
         "error::DeprecationWarning:pyutilz",
         "error::DeprecationWarning:pyutilz.*",
+        # What the SDK of Anthropic says about a model that is going to be switched off, in the name of the module that calls it. Its list grows.
+        "ignore:The model 'claude-:DeprecationWarning",
     ):
         config.addinivalue_line("filterwarnings", spec)
 
@@ -279,6 +281,8 @@ def _reset_process_lifetime_module_state():
         ("py_ci_shared.code_audit.console_unicode", "_UNREADABLE_INIT_WARNED"),
         ("pyutilz.dev.logginglib", "_log_throttle_last"),
         ("pyutilz.llm._claude_models", "_warned_unknown"),
+        ("pyutilz.llm._anthropic_request", "_LEARNED_THINKING_MODE"),
+        ("pyutilz.llm._anthropic_request", "_MODELS_REJECTING_TEMPERATURE"),
         ("py_ci_shared.code_audit._base", "_SRC_LINES_CACHE"),
         ("py_ci_shared.code_audit.comment_names_missing_symbol", "_COMMENT_TEXTS_CACHE"),
         ("pyutilz.dev.logginglib", "_log_throttle_counts"),

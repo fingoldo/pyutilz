@@ -152,7 +152,8 @@ class OpenAICompatibleProvider(RequestBodyMixin, _reasoning.ReasoningCaptureMixi
     def _new_client(self) -> httpx.AsyncClient:
         """An HTTP client for this provider; each event loop gets one (see ``PerLoopHTTPClient``)."""
         timeout = httpx.Timeout(self._get_timeout(self.model_name), connect=10.0)
-        return httpx.AsyncClient(base_url=self._base_url, headers=self._client_headers(), timeout=timeout, verify=tls_context())
+        # Without limits, because httpx stops at 100 connections by itself, whatever ``max_concurrent`` admits.
+        return httpx.AsyncClient(base_url=self._base_url, headers=self._client_headers(), timeout=timeout, verify=tls_context(), limits=httpx.Limits())
 
     def _get_timeout(self, model: str) -> float:  # unused-ok: Base-class hook returning a flat 120s default; per-model timeouts are an override's job (OpenRouter keys off model).
         """Return request timeout in seconds. Override for model-specific."""

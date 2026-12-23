@@ -403,6 +403,11 @@ class LLMProvider(ABC):
         ctx = self.context_window
         if ctx <= 0:
             return max_tokens
+        # A token stands for one byte at least, so the bytes say cheaply of most prompts that they fit. To tokenise a long one takes a noticeable part of a
+        # second, during which the event loop stands still, and a batch may have a hundred thousand of them.
+        most = sum(len(text.encode("utf-8", "surrogatepass")) for text in (prompt, system) if text)
+        if ctx - most - self._context_reserve_tokens(most) >= max_tokens:
+            return max_tokens
         from pyutilz.llm.token_counter import count_tokens
 
         # Providers name the active model differently (``model_name`` on OpenAI-compat/Gemini,

@@ -18,34 +18,22 @@ import pytest
 
 
 def test_anthropic_retry_classes_exist_and_status_code_predicate_holds():
-    """anthropic_provider.py's retry predicate names 4 SDK exception classes
-    (RateLimitError, APIConnectionError, APITimeoutError, APIStatusError) and, for the
-    APIStatusError branch, reads ``.status_code`` to decide retryability. If the installed SDK
-    ever renames/removes one of these classes, or APIStatusError stops exposing ``status_code``,
-    this fails loudly instead of the retry predicate silently going stale (the exact "SDK moved,
-    predicate didn't" shape the 2026-07-21 audit found for OverloadedError/ServiceUnavailableError/
-    DeadlineExceededError -- separate APIStatusError siblings, not InternalServerError subclasses)."""
+    """``_anthropic_answer.may_pass`` knows the errors of the SDK by two classes: ``APIStatusError`` with its ``status_code``, and ``APIConnectionError``,
+    which ``APITimeoutError`` has to belong to. If the installed SDK renames one of them, moves the timeout elsewhere or drops the attribute, this fails
+    loudly instead of the predicate silently going stale (the exact "SDK moved, predicate didn't" shape the 2026-07-21 audit found for
+    OverloadedError/ServiceUnavailableError/DeadlineExceededError -- separate APIStatusError siblings, not InternalServerError subclasses)."""
     anthropic = pytest.importorskip("anthropic")
-    names = ("RateLimitError", "APIConnectionError", "APITimeoutError", "APIStatusError")
-    missing = [n for n in names if not hasattr(anthropic, n)]
-    assert not missing, f"anthropic_provider.py's retry predicate references class(es) no longer in the installed SDK: {missing}"
+    httpx = pytest.importorskip("httpx")
+    from pyutilz.llm._anthropic_answer import may_pass
 
-    for n in names:
-        assert issubclass(getattr(anthropic, n), Exception), f"anthropic.{n} is no longer an Exception subclass"
-
-    # The retry predicate's lambda reads `.status_code` off any APIStatusError instance -- build a
-    # real one (via a fake httpx.Response, same as the SDK's own __init__ derives it) to confirm
-    # that attribute is still populated, not silently renamed/dropped.
-    import httpx
-
-    fake_response = httpx.Response(status_code=529, request=httpx.Request("POST", "https://api.anthropic.com/v1/messages"))
-    status_err = anthropic.APIStatusError("overloaded", response=fake_response, body=None)
-    assert getattr(status_err, "status_code", None) == 529, (
-        "anthropic.APIStatusError instances no longer expose a `.status_code` attribute matching "
-        "the response status -- anthropic_provider.py's retry predicate reads "
-        "`getattr(e, 'status_code', None)` and would silently always get None (never retrying any "
-        "APIStatusError) if this drifted."
-    )
+    request = httpx.Request("POST", "https://api.anthropic.com/v1/messages")
+    for status, passes in {400: False, 401: False, 404: False, 413: False, 429: True, 500: True, 503: True, 504: True, 529: True}.items():
+        error = anthropic.APIStatusError("x", response=httpx.Response(status, request=request), body=None)
+        assert may_pass(error) is passes, f"an anthropic.APIStatusError for HTTP {status} is taken for {'a permanent' if passes else 'a passing'} failure"
+    siblings = [cls for cls in vars(anthropic).values() if isinstance(cls, type) and issubclass(cls, anthropic.APIStatusError)]
+    assert anthropic.RateLimitError in siblings, "anthropic.RateLimitError is no APIStatusError any more, so may_pass does not see its status"
+    for name in ("APIConnectionError", "APITimeoutError"):
+        assert may_pass(getattr(anthropic, name)(request=request)), f"anthropic.{name} is not taken for a connection that failed"
 
 
 def test_gemini_retryable_error_classes_exist_in_installed_sdk():

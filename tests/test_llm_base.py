@@ -176,7 +176,8 @@ class TestFitMaxTokensToContext:
 
         monkeypatch.setattr("pyutilz.llm.token_counter.count_tokens", _undercounting_count_tokens)
 
-        fitted = prov.fit_max_tokens_to_context(prov.max_output_tokens, "irrelevant, count_tokens is patched")
+        # What the text says is irrelevant, count_tokens is patched. Its length is not: a prompt of so many tokens has at least as many bytes.
+        fitted = prov.fit_max_tokens_to_context(prov.max_output_tokens, "word " * real_input_tokens)
 
         # The clamp only sees the (under)estimated input; assert the REAL input would still fit alongside
         # the fitted budget - this is the actual failure mode: input+output must fit against the TRUE

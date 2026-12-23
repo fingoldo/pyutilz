@@ -62,29 +62,6 @@ def _make_anthropic():
     return p
 
 
-def _fake_anthropic_raw(input_tokens, output_tokens):
-    """Build a fake raw/parsed Anthropic response for generate()."""
-    usage = MagicMock()
-    usage.input_tokens = input_tokens
-    usage.output_tokens = output_tokens
-    usage.cache_creation_input_tokens = 0
-    usage.cache_read_input_tokens = 0
-
-    text_block = MagicMock()
-    text_block.type = "text"
-    text_block.text = "ok"
-
-    parsed = MagicMock()
-    parsed.usage = usage
-    parsed.stop_reason = "end_turn"
-    parsed.content = [text_block]
-
-    raw = MagicMock()
-    raw.parse.return_value = parsed
-    raw.headers = {}
-    return raw
-
-
 class _StubCompat(OpenAICompatibleProvider):
     _base_url = "https://test.example.com"
     _provider_name = "Stub"
@@ -111,23 +88,17 @@ def _make_compat():
 
 
 class TestAnthropicSessionCost:
-    @pytest.mark.asyncio
-    async def test_multi_call_counts_and_cumulative_tokens(self):
-        import asyncio as _asyncio
+    def test_multi_call_counts_and_cumulative_tokens(self, monkeypatch):
+        from tests.anthropic_server_support import MessagesServer, says
 
-        p = _make_anthropic()
-        p.semaphore = _asyncio.Semaphore(5)
-        p.client = MagicMock()
-        # Two calls with different usage: 100 then 50 input, 20 then 10 output.
-        raws = [_fake_anthropic_raw(100, 20), _fake_anthropic_raw(50, 10)]
-        create = AsyncMock(side_effect=raws)
-        p.client.messages = MagicMock()
-        p.client.messages.with_raw_response = MagicMock()
-        p.client.messages.with_raw_response.create = create
+        async def two(provider):
+            await provider.generate("hi 1", max_tokens=4096)
+            await provider.generate("hi 2", max_tokens=4096)
 
-        await p.generate("hi 1", max_tokens=4096)
-        await p.generate("hi 2", max_tokens=4096)
-
+        replies = [says("ok", usage={"input_tokens": given, "output_tokens": written}) for given, written in ((100, 20), (50, 10))]
+        with MessagesServer(*replies) as server:
+            p = server.provider(monkeypatch)
+            asyncio.run(two(p))
         cost = p.get_session_cost()
         # Previously calls was permanently 0 and tokens were last-call-only.
         assert cost["calls"] == 2

@@ -37,6 +37,29 @@ Every provider exposes the same core surface:
 
 A provider can be used from successive `asyncio.run` calls. Connections belong to the event loop that opened them, so each loop gets a client of its own (`PerLoopHTTPClient` in `_descriptors.py`), made with the same proxy, certificates and headers, and the end of the loop closes it. One `asyncio.run` around the whole job is still faster than one per item, because each loop opens its connections anew.
 
+## Claude: thinking, temperature and message batches
+
+`AnthropicProvider` works with every release of the `anthropic` package from 0.41 on. It streams each answer and returns it as a whole. A buffered request is silent until the last token is there, so a long answer runs into any timeout and is paid for all the same.
+
+**Thinking.** `thinking=False`, the default, turns it off, also on Sonnet 5 and 5.5, Opus 5 and Haiku 5.5, which think unless a request tells them not to. Fable, Mythos, Opus 5.5 and 5.6 and Sonnet 5.6 always think. `None` leaves the choice to the model. `True`, an effort such as `"high"` or a number of tokens turns it on; a model that takes only efforts gets the nearest one. Opus 5 without thinking sometimes writes `<thinking>` tags into its answer; `thinking="low"` avoids that.
+
+**Temperature.** Claude 4.7 and later models take none, and no model takes one while it thinks. The provider leaves it out there and says so once in the log. Up to Claude 4.6 it is sent, together with the header `anthropic-version: 2023-06-01`, because version `2026-10-21` of the API, which newer releases of the package ask for, refuses it for every model.
+
+**Message batches** cost half as much as single calls and end within a day:
+
+```python
+from pyutilz.llm import get_llm_provider
+
+p = get_llm_provider("anthropic", model="claude-sonnet-5-6")
+answers = await p.generate_message_batch([
+    {"id": "a", "prompt": "Summarise this: ..."},
+    {"id": "b", "prompt": "Translate this: ...", "thinking": "high"},
+])
+# [{'id': 'a', 'result': '...', 'usage': {...}, 'finish_reason': 'end_turn'}, {'id': 'b', ...}]
+```
+
+Each request takes the arguments of `generate`, and one that fails has an `error` in place of its `result`. The id of the batch is in the log and in `details["batch_ids"]` of every error. A batch goes on when the program stops waiting for it or ends, and `collect_message_batch(batch_id)` gets its answers for 29 days.
+
 ## OpenRouter health-aware model selection
 
 OpenRouter aggregates many upstream models behind one API, and upstream health varies. `list_openrouter_models()` does a two-stage lookup — an offline catalogue pass, then a concurrent live `/endpoints` health check — to drop degraded upstreams. `sort_by` orders the rows by `input_price`, `output_price`, `context`, `name`, `uptime`, `latency` or `throughput`; without it they keep the order of the catalogue. The cheapest healthy model:

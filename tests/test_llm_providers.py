@@ -195,10 +195,12 @@ class TestMaxOutputTokens:
         p.model_name = "gemini-2.5-flash"
         assert p.context_window == 1_048_576
 
-    def test_anthropic_context_window(self):
+    @pytest.mark.parametrize(("model", "window"), [("claude-haiku-4-5", 200_000), ("claude-sonnet-5", 1_000_000)])
+    def test_anthropic_context_window(self, model, window):
         from pyutilz.llm.anthropic_provider import AnthropicProvider
         p = AnthropicProvider.__new__(AnthropicProvider)
-        assert p.context_window == 200_000
+        p.model = model
+        assert p.context_window == window
 
 
 class TestClaudeCodeProvider:
