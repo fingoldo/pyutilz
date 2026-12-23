@@ -2,8 +2,9 @@
 rotation (``get_new_session``) and block-handling (``handle_blocking``) it drives."""
 
 import http
+import ssl
 from dataclasses import dataclass as _dataclass
-from typing import TYPE_CHECKING, Any, NamedTuple as _NamedTuple, Optional, Sequence
+from typing import TYPE_CHECKING, Any, Iterator, NamedTuple as _NamedTuple, Optional, Sequence
 
 # Imported for the ``Optional[requests.Response]`` return annotation on get_url() only -- every
 # actual call goes through ``_facade.requests`` so that patching ``pyutilz.web.web.requests``
@@ -13,7 +14,7 @@ if TYPE_CHECKING:  # runtime calls go through _facade.requests
 
 from pyutilz.text.secrets_scrub import log_excerpt, redact_secrets
 
-from ..exceptions import NoFreeProxyError, WebError
+from ..exceptions import NoFreeProxyError, OutcomeUnknownError, WebError
 from ._common import _close_session, _missing_bytes, logger
 from .proxy_pool import _draw_proxy, _port_of, _ProxySettings, _settings_in_force
 
@@ -58,6 +59,7 @@ class _RequestCtx:
     session_expired_statuses: Sequence
     ratelimited_sleep_interval: int
     ratelimited_proxy_sleep_interval: int
+    idempotent: bool
 
 
 def _needs_new_session(b_use_proxy: bool) -> bool:
@@ -190,7 +192,7 @@ def _handle_request_exception(e: Exception, ctx: _RequestCtx, snap: _FetchSnapsh
     # the loop exits) -- any exception not already covered by a sleep above (e.g. a bare ConnectionError whose message
     # matches none of the "proxy"/"timed out"/etc substrings) looped back to the top of `while` immediately,
     # firing up to max_retries requests back-to-back with zero backoff/jitter.
-    if n_attempt < n_attempts:
+    if n_attempt < n_attempts and not isinstance(e, OutcomeUnknownError):
         _pause(_facade.delay)
 
 
@@ -257,8 +259,8 @@ def _handle_error_status(res: Any, ctx: _RequestCtx, snap: _FetchSnapshot, heade
         return False
     logger.warning("Error %s while getting url %s: %s", res.status_code, shown_url, log_excerpt(res.text))
 
-    # if blocking or exit satuses are specified, we keep retrying on any error (after small pause)
-    if len(ctx.blocking_statuses) == 0 and len(ctx.exit_statuses) == 0:
+    # if blocking or exit satuses are specified, we keep retrying on any error (after small pause), but for a request that must not be carried out twice
+    if not ctx.idempotent or (len(ctx.blocking_statuses) == 0 and len(ctx.exit_statuses) == 0):
         # unless retry on this status is permitted explicitly
         if res.status_code not in ctx.retry_statuses:
             return True
@@ -293,6 +295,34 @@ def _handle_response(res: Any, ctx: _RequestCtx, snap: _FetchSnapshot, headers_t
     return True
 
 
+def _causes(error: Any) -> Iterator[BaseException]:
+    """``error`` and the errors inside it, from the outside in. ``requests`` and ``urllib3`` keep the inner one in an attribute or as the first argument."""
+    for _ in range(8):
+        if not isinstance(error, BaseException):
+            return
+        yield error
+        inner = (getattr(error, "reason", None), getattr(error, "original_error", None), *error.args[:1])
+        error = next((item for item in inner if isinstance(item, BaseException)), None)
+
+
+def _may_have_arrived(error: Exception, verb: str) -> bool:
+    """False when ``error`` proves that the server did not get the request, because no connection to it came about.
+
+    The type of the outer error is no proof: ``requests.exceptions.ProxyError`` also stands for a proxy that took the request and then broke the connection.
+    """
+    from urllib3.exceptions import ConnectTimeoutError, NewConnectionError  # comes with requests, which is an optional dependency itself
+
+    request = getattr(error, "request", None)
+    if request is not None and str(request.method).lower() != verb.lower():
+        return True  # the server has answered with a redirect, and it is the page behind it that could not be reached
+    for cause in _causes(error):
+        if isinstance(cause, (ConnectTimeoutError, NewConnectionError, ssl.SSLCertVerificationError)):
+            return False
+        if isinstance(cause, OSError) and str(cause).startswith("Tunnel connection failed"):
+            return False
+    return True
+
+
 def _send_request(
     url: str,
     verb: str,
@@ -302,28 +332,35 @@ def _send_request(
     data: Optional[dict],
     json: Optional[dict],
     b_use_session: bool,
+    idempotent: bool,
 ) -> Any:
     """Issue one request through the snapshotted session (or the module ``requests`` facade) with a timeout floor.
 
-    Raises :class:`WebError` when the connection ended before the whole body had arrived.
+    Raises :class:`WebError` when the connection ended before the whole body had arrived. Without ``idempotent`` every error that leaves open whether the
+    server got the request becomes an :class:`OutcomeUnknownError`.
     """
     obj = snap.sess if b_use_session else _facade.requests
     method = getattr(obj, verb)
 
     # requests treats timeout=None as "wait forever", which would hang the retry loop; the
     # urlopen call sites in this module apply the same 10s floor for exactly this reason.
-    res = method(
-        url,
-        headers=headers_to_use,
-        params=params,
-        data=data,
-        json=json,
-        proxies=snap.proxies,
-        timeout=_facade.timeout if _facade.timeout is not None else 10,
-    )
-    missing = _missing_bytes(res)
-    if missing:
-        raise WebError(f"connection broken: the last {missing} bytes of the answer did not arrive")
+    try:
+        res = method(
+            url,
+            headers=headers_to_use,
+            params=params,
+            data=data,
+            json=json,
+            proxies=snap.proxies,
+            timeout=_facade.timeout if _facade.timeout is not None else 10,
+        )
+        missing = _missing_bytes(res)
+        if missing:
+            raise WebError(f"connection broken: the last {missing} bytes of the answer did not arrive")
+    except Exception as e:
+        if idempotent or not _may_have_arrived(e, verb):
+            raise
+        raise OutcomeUnknownError(f"it is not known whether the server has carried out the request, which was sent before this happened: {redact_secrets(str(e))}") from e
     return res
 
 
@@ -358,6 +395,7 @@ def get_url(
     ratelimited_proxy_sleep_interval: int = 0,
     ratelimiting_statuses: Sequence = (429,),
     session_expired_statuses: Sequence = (),
+    idempotent: bool = True,
 ) -> Optional["requests.Response"]:
     """Fetch ``url`` (GET/POST/etc per ``verb``) with retries, proxy rotation and rate-limit/blocking handling.
 
@@ -373,16 +411,18 @@ def get_url(
     Returns the ``requests.Response`` of the last attempt that got one, whatever its status, or None when no attempt did. When the last attempt itself
     failed, a warning that begins with "Could not get url" says so, also if an earlier answer (a 429, say) is returned.
 
-    WARNING -- non-idempotent verbs: on any network exception, or any status in
+    WARNING -- requests with side effects: on any network exception, or any status in
     ``retry_statuses``, this function re-issues the EXACT SAME request (same ``verb``/``data``/
     ``json``), with no idempotency-key mechanism and no distinction between safe verbs
     (GET/HEAD/PUT/DELETE) and unsafe ones (POST/PATCH). If the server actually processed a POST
     but the response was lost in transit (realistic with proxy rotation, where a mid-response
-    connection drop is common), this cannot distinguish that from "request never reached the
-    server" and will resubmit it, which can create duplicate side effects (e.g. a duplicate
-    order/charge) against a non-idempotent endpoint. Pass a caller-generated idempotency-key
-    header via ``inject_headers``/``custom_headers`` (if the target API supports one) when using
-    ``verb="post"``/``"patch"`` against an endpoint with real side effects.
+    connection drop is common), it is submitted again, which can create duplicate side effects
+    (e.g. a duplicate order/charge). Pass ``idempotent=False`` for a request that must not be
+    carried out twice. It is then repeated only when no connection came about, so that nothing
+    was sent, and after a status that you list or that says "too many requests". When the
+    connection breaks later, :class:`~pyutilz.web.exceptions.OutcomeUnknownError` is raised at once.
+    If the target API supports an idempotency key, a header with one that you generate, given in
+    ``inject_headers``/``custom_headers``, makes every repetition safe.
     """
     n_attempts = max(1, max_retries)
     res = None
@@ -411,6 +451,7 @@ def get_url(
         session_expired_statuses=session_expired_statuses,
         ratelimited_sleep_interval=ratelimited_sleep_interval,
         ratelimited_proxy_sleep_interval=ratelimited_proxy_sleep_interval,
+        idempotent=idempotent,
     )
 
     for n_attempt in range(1, n_attempts + 1):
@@ -420,12 +461,14 @@ def get_url(
             if verbose:
                 _facade.report_params(url, snap.proxies, params, data, json, headers_to_use, _facade.timeout)
 
-            res = _send_request(url, verb, snap, headers_to_use, params, data, json, b_use_session)
+            res = _send_request(url, verb, snap, headers_to_use, params, data, json, b_use_session, idempotent)
             _count_ip_query()
 
         except Exception as e:  # noqa: PERF203 -- per-attempt retry loop; the try/except IS the retry mechanism
             failed = True
             _handle_request_exception(e, ctx, snap, n_attempt, n_attempts)
+            if isinstance(e, OutcomeUnknownError):
+                raise
         else:
             failed = False
             if _handle_response(res, ctx, snap, headers_to_use, last=n_attempt == n_attempts):

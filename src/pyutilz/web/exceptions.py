@@ -29,6 +29,13 @@ class NoFreeProxyError(WebError, TimeoutError):
     """Every proxy of the pool was in use or put aside after a failure, and none became free within the time the caller allowed."""
 
 
+class OutcomeUnknownError(WebError, RuntimeError):
+    """A request that must not be carried out twice was sent, but no complete answer came back: the server may have carried it out or not.
+
+    Not an ``OSError``, although a broken connection is the cause: whatever repeats a call after a network error would repeat this request too.
+    """
+
+
 class UnsafeURLError(WebError, ValueError):
     """Raised when a URL's scheme is not one the caller is permitted to open.
 

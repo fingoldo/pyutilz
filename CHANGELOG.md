@@ -38,6 +38,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `web.get_url(idempotent=False)` sends a request again only while it has not reached the server; when its answer is lost, `web.exceptions.OutcomeUnknownError` is raised.
 - `web.set_params(m_max_proxy_wait_seconds=...)` limits the wait for a free proxy; then `web.exceptions.NoFreeProxyError` is raised.
 - `text.secrets_scrub.log_excerpt` masks secrets in a text and cuts it for a log line.
 - `core.retry_after.retry_after_seconds`; `web.url_guard.is_credential_header`, `keeps_credentials` and `urlopen_checked(secret_headers=...)`.
@@ -95,6 +96,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `filemaker.post_filemaker_record` no longer creates a record several times when an answer is lost; it raises and says that the record may exist.
+- `filemaker.init` leaves the earlier settings in force when it fails.
 - `web.get_url` and the downloads no longer accept a body cut short when urllib3 1.26 is installed.
 - `web.get_url` no longer writes passwords and keys of the parameters and the body to the log.
 - `web.get_url` goes on through another port after a timeout, and `proxy_max_port` is drawn as well.
