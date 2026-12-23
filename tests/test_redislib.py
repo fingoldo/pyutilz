@@ -57,6 +57,7 @@ class TestConnect:
     def test_the_new_client_is_stored_and_returned(self, fake_redis):
         client = redislib.rconnect("host", 6379, 2, _FAKE_PASSWORD)
         assert redislib.rc is client
+        assert client.kwargs.pop("retry")._retries == 0, "the client repeats commands by itself"
         assert client.kwargs == {"host": "host", "port": 6379, "db": 2, "password": _FAKE_PASSWORD, "decode_responses": True}
 
     def test_a_name_instead_of_an_index_is_refused_before_any_state_changes(self, fake_redis):

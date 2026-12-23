@@ -476,6 +476,26 @@ class TestVectorRegistration:
             pool_mod._maybe_register_vector(pool, conn)
         pool.putconn.assert_called_once_with(conn, close=True)
 
+    def test_a_database_without_the_extension_is_asked_again_on_the_next_borrow(self):
+        conn = _conn()
+        pool = MagicMock()
+        missing = psycopg2.ProgrammingError("vector type not found in the database")
+        register = MagicMock(side_effect=[missing, None])
+        with patch("pyutilz.database.psycopg2_pool.register_vector", register):
+            pool_mod._maybe_register_vector(pool, conn)
+            assert conn not in pool_mod._vector_registered
+            pool_mod._maybe_register_vector(pool, conn)
+        assert conn in pool_mod._vector_registered
+        pool.putconn.assert_not_called()
+
+    def test_another_refusal_of_the_server_is_raised(self):
+        conn = _conn()
+        pool = MagicMock()
+        register = MagicMock(side_effect=psycopg2.ProgrammingError("permission denied for table pg_type"))
+        with patch("pyutilz.database.psycopg2_pool.register_vector", register), pytest.raises(psycopg2.ProgrammingError, match="permission denied"):
+            pool_mod._maybe_register_vector(pool, conn)
+        pool.putconn.assert_called_once_with(conn, close=True)
+
 
 class TestConnectionKeys:
     def test_the_key_is_the_backend_pid(self):
@@ -723,3 +743,85 @@ class TestPoolBoundaries:
             with managed_connection(DSN):
                 pass
         get.assert_called_once_with(DSN, 8)
+
+
+class TestErrorsOfOtherClassesInTheProbe:
+    """libpq reports some broken connections as a plain DatabaseError, neither OperationalError nor InterfaceError."""
+
+    ERROR = psycopg2.DatabaseError("SSL SYSCALL error: EOF detected")
+
+    def test_get_connection_gives_the_place_in_the_pool_back(self):
+        pool = MagicMock()
+        conn = pool.getconn.return_value = _conn()
+        _use_pool(pool)
+        with patch("pyutilz.database.psycopg2_pool._ensure_connection", side_effect=self.ERROR), pytest.raises(psycopg2.DatabaseError, match="EOF"):
+            get_connection(DSN)
+        pool.putconn.assert_called_once_with(conn, close=True)
+
+    def test_get_connection_from_pool_replaces_the_connection(self):
+        pool = MagicMock()
+        broken, fresh = _conn(pid=5), _conn(pid=6)
+        broken.reset.side_effect = psycopg2.InterfaceError("connection already closed")
+        pool.getconn.side_effect = [broken, fresh]
+        _use_pool(pool)
+        with patch("pyutilz.database.psycopg2_pool._ensure_connection", side_effect=[self.ERROR, None]), patch(
+            "pyutilz.database.psycopg2_pool.register_vector", None
+        ):
+            assert get_connection_from_pool(DSN) is fresh
+        pool.putconn.assert_called_once_with(broken, close=True)
+
+
+class TestAPoolThatAnotherThreadCloses:
+    def test_a_borrow_waits_until_the_reset_is_complete(self):
+        """Half way through a reset the pool has lost its DSN; without the lock this looked like a pool for another database."""
+        outcomes = []
+
+        def borrow():
+            try:
+                outcomes.append(get_connection_from_pool(DSN))
+            except ValueError as e:
+                outcomes.append(e)
+
+        with patch.object(pool_mod, "get_connection", return_value="a connection of a new pool"):
+            with pool_mod._pool_lock:
+                _use_pool(MagicMock(), dsn=None)
+                thread = threading.Thread(target=borrow)
+                thread.start()
+                thread.join(0.2)
+                _use_pool(None, dsn=None)
+            thread.join(5)
+        assert outcomes == ["a connection of a new pool"]
+
+    @staticmethod
+    def _closed_in_the_meantime():
+        pool = MagicMock(closed=True)
+
+        def getconn():
+            _use_pool(None, dsn=None)
+            raise psycopg2.pool.PoolError("connection pool is closed")
+
+        pool.getconn.side_effect = getconn
+        return pool
+
+    def test_a_light_borrow_falls_back_to_a_new_pool(self):
+        _use_pool(self._closed_in_the_meantime())
+        with patch.object(pool_mod, "get_connection", return_value="a connection of a new pool"):
+            assert get_connection_from_pool(DSN) == "a connection of a new pool"
+
+    def test_get_connection_creates_a_new_pool_without_a_pause(self):
+        _use_pool(self._closed_in_the_meantime())
+        with patch("pyutilz.database.psycopg2_pool.psycopg2.pool.ThreadedConnectionPool") as MockPool, patch(
+            "pyutilz.database.psycopg2_pool.register_vector", None
+        ), patch("pyutilz.database.psycopg2_pool.time.sleep") as pause:
+            assert get_connection(DSN) is MockPool.return_value.getconn.return_value
+        pause.assert_not_called()
+
+    @pytest.mark.parametrize("borrow", [get_connection, get_connection_from_pool])
+    def test_a_pool_with_no_free_connection_is_reported_at_once(self, borrow):
+        pool = MagicMock(closed=False)
+        pool.getconn.side_effect = psycopg2.pool.PoolError("connection pool exhausted")
+        _use_pool(pool)
+        with patch("pyutilz.database.psycopg2_pool.time.sleep") as pause, pytest.raises(psycopg2.pool.PoolError, match="exhausted"):
+            borrow(DSN)
+        pause.assert_not_called()
+        assert pool.getconn.call_count == 1

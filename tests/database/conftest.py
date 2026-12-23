@@ -9,11 +9,15 @@ answers a statement by its first word, and remembers all that it received.
 from __future__ import annotations
 
 import contextlib
+import os
 import re
 import select
+import signal
 import socket
 import struct
+import sys
 import threading
+import warnings
 
 import pytest
 
@@ -89,7 +93,7 @@ class _Session:
         login["password"] = self._receive_body()[:-1].decode()
         self.server.logins.append(login)
         parameters = b"".join(_message(b"S", f"{name}\0{value}\0".encode()) for name, value in _SESSION_PARAMETERS.items())
-        self.client.sendall(_message(b"R", struct.pack("!I", _LOGIN_OK)) + parameters + _message(b"K", struct.pack("!II", 1, 1)) + _message(b"Z", b"I"))
+        self.client.sendall(_message(b"R", struct.pack("!I", _LOGIN_OK)) + parameters + _message(b"K", struct.pack("!II", len(self.server.logins), 1)) + _message(b"Z", b"I"))
 
     def run(self) -> None:
         with contextlib.suppress(OSError):
@@ -194,6 +198,30 @@ class FakePostgres:
         """Refuse new connections and close the open ones."""
         self.refuse_connections()
         self.drop_connections()
+
+
+needs_fork = pytest.mark.skipif(not sys.platform.startswith("linux"), reason="needs os.fork, which is not safe with libpq on macOS")
+
+
+def in_a_forked_child(work) -> str:
+    """Run ``work`` in a forked child and return its answer as text, or the error that it raised."""
+    read_end, write_end = os.pipe()
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")  # Python 3.12 warns about a fork while the threads of the test server run
+        child = os.fork()
+    if child == 0:
+        signal.alarm(30)  # a child that hangs is killed, and the test fails on the missing answer
+        try:
+            answer = str(work())
+        except BaseException as e:
+            answer = repr(e)
+        os.write(write_end, answer.encode())
+        os._exit(0)
+    os.close(write_end)
+    with os.fdopen(read_end) as pipe:
+        answer = pipe.read()
+    os.waitpid(child, 0)
+    return answer
 
 
 @pytest.fixture

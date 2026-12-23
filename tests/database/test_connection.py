@@ -12,6 +12,7 @@ import sys
 from types import SimpleNamespace
 
 import pytest
+from conftest import in_a_forked_child, needs_fork
 
 from pyutilz.database.db import _common, connection
 
@@ -203,3 +204,39 @@ def test_without_the_extra_the_import_names_it(monkeypatch, missing):
     monkeypatch.setitem(sys.modules, missing, None)
     with pytest.raises(ImportError, match=r"pyutilz\[database\]"):
         spec.loader.exec_module(module)
+
+
+class TestForkedChild:
+    @pytest.fixture(autouse=True)
+    def _nothing_inherited(self, monkeypatch):
+        monkeypatch.setattr(connection, "_connect_on_first_use", False)
+        monkeypatch.setattr(connection, "_left_to_parents", [])
+
+    def test_it_connects_when_it_needs_a_cursor_and_not_before(self, db, postgres):
+        inherited = db.conn
+        connection._leave_connection_to_parent()
+        assert len(postgres.logins) == 1
+        assert db.safe_execute("select 5") == [(5,)]
+        assert db.conn is not inherited
+        assert inherited.closed == 0, "closing it would end the session of the parent"
+        inherited.close()
+
+    def test_its_engine_leaves_the_pooled_connections_to_the_parent(self, db):
+        with db.conn_alchemy.connect():
+            pass
+        engine, inherited = db.conn_alchemy, db.conn_alchemy.pool
+        connection._leave_connection_to_parent()
+        assert db.conn_alchemy is engine
+        assert (inherited.checkedin(), engine.pool.checkedin()) == (1, 0)
+        inherited.dispose()
+
+    def test_the_child_of_a_process_that_never_connected_is_told_to_do_so(self, fresh_db):
+        connection._leave_connection_to_parent()
+        with pytest.raises(AssertionError, match="connect_to_db"):
+            fresh_db.safe_execute("select 1")
+
+    @needs_fork
+    def test_parent_and_child_talk_over_connections_of_their_own(self, db, postgres):
+        assert in_a_forked_child(lambda: (db.safe_execute("select 5"), db.conn.info.backend_pid)) == "([(5,)], 2)"
+        assert db.safe_execute("select 6") == [(6,)]
+        assert db.conn.info.backend_pid == 1

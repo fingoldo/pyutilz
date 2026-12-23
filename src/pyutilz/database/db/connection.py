@@ -5,9 +5,10 @@ accessors built on it. The mutable connection state itself (``conn``/``cur``/``c
 ``pyutilz.database.db`` facade so every submodule reads and writes ONE namespace.
 """
 
+import os
 import select
 from time import monotonic
-from typing import Any, Callable, Dict, Optional, Union, cast
+from typing import Any, Callable, Dict, List, Optional, Union, cast
 
 from ._common import (
     logger,
@@ -46,6 +47,12 @@ _connect_lock = threading.RLock()
 
 # time.monotonic() of the last statement sent over the module connection, None while there has been none.
 _last_used_at: Optional[float] = None
+
+# True in a forked child whose parent was connected: the child connects when it needs its first cursor.
+_connect_on_first_use = False
+
+# What a forked child has inherited and must not close, see _leave_connection_to_parent.
+_left_to_parents: List[Any] = []
 
 
 @compiles(Insert, "postgresql")
@@ -252,6 +259,31 @@ def _connect_with_retries(max_retries: Optional[int], lost: Any = None) -> None:
         _facade.sleep(_CONNECT_RETRY_SLEEP_SECONDS)
 
 
+def _leave_connection_to_parent() -> None:
+    """Make a forked child open connections of its own.
+
+    The parent goes on using the inherited sockets. A statement of the child on such a socket would mix with those of the parent,
+    and closing it would end the parent's session, so the inherited connections are only kept, open and unused.
+    """
+    global _connect_lock, _thread_local, _last_used_at, _connect_on_first_use
+    _connect_lock = threading.RLock()  # another thread of the parent may have held the old one at the moment of the fork
+    _thread_local = threading.local()
+    _last_used_at = None
+    if _facade.conn is not None:
+        _left_to_parents.append((_facade.conn, _facade.cur))
+        _facade.conn = _facade.cur = None
+        _connect_on_first_use = True
+    engine = _facade.conn_alchemy
+    if engine is not None:
+        _left_to_parents.append(engine.pool)
+        engine.pool = engine.pool.recreate()
+
+
+_register_at_fork = getattr(os, "register_at_fork", None)  # Windows has no fork
+if _register_at_fork is not None:
+    _register_at_fork(after_in_child=_leave_connection_to_parent)
+
+
 def _reconnect_for_retry(lost: Any, max_retries: Optional[int]) -> None:
     """Reconnect after ``lost`` has failed, unless another thread has done so already.
 
@@ -376,6 +408,8 @@ def get_cursor(cursor_type: str, cursor_factory: Any = None, cursor_name: Option
     if cacheable and cursor_type in thread_cursors and _is_usable(thread_cursors[cursor_type]):
         cur = thread_cursors[cursor_type]
     else:
+        if _facade.conn is None and _connect_on_first_use:
+            _connect_with_retries(_facade.connect_max_retries)
         assert _facade.conn is not None, "get_cursor() requires connect_to_db() to have been called first"
         cur = _facade.conn.cursor(cursor_factory=cursor_factory, name=cursor_name, withhold=(False if cursor_name is None else True))
         if itersize:

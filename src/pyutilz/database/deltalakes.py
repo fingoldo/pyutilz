@@ -6,6 +6,7 @@ import hashlib
 import logging
 from typing import Any, Callable
 from urllib.parse import urlparse
+from urllib.request import url2pathname
 
 FileLock: Any
 Timeout: Any
@@ -30,6 +31,27 @@ def is_local_path(path: str) -> bool:
         return True
 
     return False
+
+
+def _table_directory(path: str) -> str:
+    """One spelling for the directory of a local table, whichever way ``path`` names it.
+
+    A ``file://`` URI becomes a path, a relative path an absolute one, and links are followed. normcase() is a no-op on POSIX; NTFS is
+    case-insensitive, so on Windows ``C:\\Data\\orders`` and ``c:\\data\\ORDERS`` are one table too.
+    """
+    uri = urlparse(path)
+    if uri.scheme == "file":
+        path = url2pathname(uri.path if uri.netloc in ("", "localhost") else f"//{uri.netloc}{uri.path}")
+    return os.path.normcase(os.path.realpath(path))
+
+
+def _run_operation(path: str, delta_op_func: Callable[[], Any]) -> Any:
+    """Call the operation; an error is logged with the path of the table and raised unchanged."""
+    try:
+        return delta_op_func()
+    except Exception as e:
+        logger.exception("Delta operation failed on %s: %s", path, e)
+        raise
 
 
 def _lock_dir() -> str:
@@ -107,43 +129,21 @@ def safe_delta_write(path: str, delta_op_func: Callable[[], Any], *, lock_timeou
         if FileLock is None:
             raise ImportError("safe_delta_write on a local path requires the 'filelock' package; pip install filelock")
 
-        # Regression fix: keying the lock filename on basename(path) alone means any two DISTINCT
-        # Delta tables that happen to share a basename (e.g. /data/region-us/orders and
-        # /data/region-eu/orders) map to the exact same OS-wide lock file in the shared temp
-        # directory, forcing one to block on the other's lock (up to lock_timeout, default 20
-        # minutes) despite having no real data-race between them. Hashing the full normalized
-        # path makes the lock filename unique per actual table.
-        #
-        # os.path.normcase() (2026-07-21 audit round 2): os.path.abspath() never changes case,
-        # but NTFS (Windows' default filesystem) is case-INSENSITIVE-but-preserving -- without
-        # this, "C:\Data\orders" and "c:\data\ORDERS" (the exact same table on disk) hash to two
-        # DIFFERENT lock files, so two writers could both acquire "their own" lock and commit to
-        # the same underlying Delta log concurrently, exactly the corruption this function exists
-        # to prevent. normcase() is a no-op on POSIX (case-sensitive filesystems) and lowercases +
-        # backslash-normalizes on Windows, so both spellings collapse to one lock file everywhere.
-        path_hash = hashlib.sha256(os.path.normcase(os.path.abspath(path)).encode("utf-8")).hexdigest()
+        # The name comes from the whole path: tables that only share their last folder name (/data/region-us/orders and
+        # /data/region-eu/orders) must not wait for each other, and all spellings of one table must take the same lock, or two
+        # writers commit to one Delta log at the same time.
+        path_hash = hashlib.sha256(_table_directory(path).encode("utf-8")).hexdigest()
         lock_file = os.path.join(_lock_dir(), f"{path_hash}{lock_suffix}")
-        lock = FileLock(lock_file)
-
         try:
-            with lock.acquire(timeout=lock_timeout):
-                logger.debug("Acquired lock for local Delta path: %s", path)
-                return delta_op_func()
+            held = FileLock(lock_file).acquire(timeout=lock_timeout)
         except Timeout:
-            # Regression fix: previously fell through to an implicit `return None` here,
-            # indistinguishable from delta_op_func() itself legitimately returning None (which
-            # write_deltalake() does, per this function's own docstring example) -- a caller
-            # could not tell "the write succeeded" apart from "the write was silently skipped
-            # because another process held the lock for the full timeout window".
+            # Raised, not returned as None: write_deltalake() returns None after a success, so the caller could not tell a skipped
+            # write from a completed one. Only the wait for the lock is in this try block, because the operation can raise a
+            # Timeout of a lock of its own after it has done a part of its work.
             logger.warning("Timeout while waiting for lock on %s. Skipping operation.", path)
             raise TimeoutError(f"safe_delta_write: could not acquire lock for {path!r} within {lock_timeout}s; operation was skipped") from None
-        except Exception as e:
-            logger.exception("Delta operation failed on %s: %s", path, e)
-            raise (e)
-    else:
-        logger.warning("Delta operation on non-local path: %s. Proceeding without lock.", path)
-        try:
-            return delta_op_func()
-        except Exception as e:
-            logger.exception("Delta operation failed on %s: %s", path, e)
-            raise
+        with held:
+            logger.debug("Acquired lock for local Delta path: %s", path)
+            return _run_operation(path, delta_op_func)
+    logger.warning("Delta operation on non-local path: %s. Proceeding without lock.", path)
+    return _run_operation(path, delta_op_func)

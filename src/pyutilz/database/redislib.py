@@ -16,21 +16,27 @@ logger=logging.getLogger(__name__)
 # Normal Imports
 # ----------------------------------------------------------------------------------------------------------------------------
 
-from typing import Any, Optional, Union
+from typing import Any, Dict, Optional, Tuple, Union
 
 from time import sleep
 from random import random
 redis: Any
 RedisAuthenticationError: Any
 RedisConnectionError: Any
+RedisNoBackoff: Any
+RedisRetry: Any
 try:
     import redis  # type: ignore[no-redef]
+    from redis.backoff import NoBackoff as RedisNoBackoff  # type: ignore[no-redef]
     from redis.exceptions import AuthenticationError as RedisAuthenticationError  # type: ignore[no-redef]
     from redis.exceptions import ConnectionError as RedisConnectionError  # type: ignore[no-redef]
+    from redis.retry import Retry as RedisRetry  # type: ignore[no-redef]
 except ImportError:  # optional extra 'database': absent in a core-only install
     redis = None
     RedisAuthenticationError = None
     RedisConnectionError = None
+    RedisNoBackoff = None
+    RedisRetry = None
 
 from pyutilz.database.exceptions import DatabaseConnectionError
 
@@ -42,9 +48,34 @@ rc: Optional[redis.Redis] = None
 # upper bound of the random pause between Redis retries.
 _REDIS_RETRY_JITTER_SECONDS = 1
 
+# Commands that only read, or that leave the same data behind when they run twice. The answer of a repeated write can differ from that of
+# the first run, which was lost: ``delete`` counts no key and ``hset`` no new field.
+_REPEATABLE_COMMANDS = frozenset(
+    """
+    bitcount bitpos client_list config_get dbsize dump echo exists expiretime geodist geohash geopos get getbit getrange hexists hget hgetall
+    hkeys hlen hmget hscan hstrlen hvals info keys lastsave lindex llen lpos lrange memory_usage mget object pexpiretime pfcount ping
+    pttl randomkey scan scard sdiff sinter sismember smembers smismember srandmember sscan strlen substr sunion time touch ttl type xinfo_groups
+    xinfo_stream xlen xrange xrevrange zcard zcount zlexcount zmscore zrange zrangebylex zrangebyscore zrank zrevrange zrevrangebylex
+    zrevrangebyscore zrevrank zscan zscore
+    delete expire expireat hdel hmset hset lset mset persist pexpire pexpireat pfadd psetex sadd set setbit setex setrange srem unlink zadd zrem
+    """.split()
+)
+
+# Parts of the messages of redis-py and of the server which say that the command did not run: there was no connection to send it over, it
+# was not sent completely, or the server takes no commands yet or no more clients.
+_NOT_RUN_MESSAGES = (
+    " connecting to ",
+    " while writing to socket",
+    "Too many connections",
+    "max number of clients reached",
+    "is loading the dataset in memory",
+)
+
 def rconnect(redis_host: str, redis_port: int, redis_db_name: Union[int, str], redis_db_pwd: str, decode_responses: bool = True) -> Any:
     """
     Create a Redis connection with the given credentials, store it as the module-level global ``rc``, and return it.
+
+    The client does not repeat a command by itself; :func:`rexecute` does so where that is safe.
 
     ``redis_db_name`` is a Redis database INDEX, not a name: Redis databases are numbered (0..15 by
     default), so the value must be an int or a string of digits. Anything else raises ValueError
@@ -65,7 +96,9 @@ def rconnect(redis_host: str, redis_port: int, redis_db_name: Union[int, str], r
     # connection with no close(), leaking its connection pool -- same bug class fixed in
     # web.init_vars()/get_new_session() this round.
     old_rc = rc
-    rc = redis.Redis(host=redis_host, port=redis_port, db=redis_db_index, password=redis_db_pwd, decode_responses=decode_responses)
+    # From version 6 on the client sends every command again by itself after a lost connection. Only rexecute() knows which ones may be repeated.
+    no_retry = RedisRetry(RedisNoBackoff(), 0)
+    rc = redis.Redis(host=redis_host, port=redis_port, db=redis_db_index, password=redis_db_pwd, decode_responses=decode_responses, retry=no_retry)
     if old_rc is not None:
         try:
             old_rc.close()
@@ -85,20 +118,50 @@ def rclose() -> None:
         finally:
             rc = None
 
-def rexecute(method_name: str, *args, max_retries: Any = None, **kwargs) -> Any:
-    """
-    Safely execute any Redis command, not worrying about temporary network/server issues.
+def _did_not_run(error: Exception) -> bool:
+    """True when the message of a connection error says that the server has not run the command."""
+    return any(part in str(error) for part in _NOT_RUN_MESSAGES)
 
-    Transient ConnectionErrors are retried with a small random backoff (up to ``max_retries``
-    times; ``None``, the default, retries indefinitely -- pass an int to bound it). A permanent
-    error (e.g. missing connection, unknown method, or authentication failure) is logged and
+
+def _is_repeatable(method_name: str, args: Tuple[Any, ...], kwargs: Dict[str, Any]) -> bool:
+    """True when a second run of the command changes nothing; its answer may only count less than the first one did."""
+    if method_name == "set" and (kwargs.get("nx") or kwargs.get("get") or any(args[4:])):
+        return False  # the second run meets the value of the first one: it reports the key as taken, or returns the new value for the old one
+    if method_name == "zadd" and (kwargs.get("incr") or any(args[2:])):
+        return False
+    return method_name in _REPEATABLE_COMMANDS
+
+
+def _log_failed_attempt(error: Exception, attempt: int) -> None:
+    """Log the first failure of a streak with its traceback, and each further one as a DEBUG line.
+
+    With ``max_retries=None`` a real outage would otherwise write about one full traceback per second for as long as it lasts,
+    which drowns every other log line and can use up the quota of a log aggregator.
+    """
+    if attempt == 1:
+        logger.error(error, exc_info=error)
+    else:
+        logger.debug("rexecute: still failing (attempt %d): %s", attempt, error)
+
+
+def rexecute(method_name: str, *args, max_retries: Any = None, replay: bool = False, **kwargs) -> Any:
+    """
+    Execute any Redis command, riding out temporary network and server problems.
+
+    A command that has not reached the server is sent again after a small random pause (up to ``max_retries``
+    times; ``None``, the default, retries indefinitely -- pass an int to bound it). When the connection breaks before the
+    answer arrives, the server may have run the command already. Commands that only read, and those that leave the same data
+    behind when they run twice (``set``, ``hset``, ``expire``, ``delete``, ...), are sent again in that case too. All others
+    (``incr``, ``rpush``, ``lpop``, ``set`` with ``nx=True``, ``eval``, ...) raise the error, since a second run would count twice
+    or lose an element; pass ``replay=True`` to have them sent again nevertheless.
+
+    A permanent error (e.g. missing connection, unknown method, or authentication failure) is logged and
     re-raised instead of retrying.
 
     WARNING: ``method_name``/``args``/``kwargs`` must never be built from external/user-controlled
     input -- this is a generic reflection-based dispatcher onto the ENTIRE redis-py client API
     (including e.g. ``eval``/``evalsha`` for arbitrary Lua, ``config_set``, ``flushall``,
-    ``flushdb``, ``shutdown``), with no allow-list. "Safely" in this docstring refers only to the
-    retry-on-transient-ConnectionError behaviour below, not command authorization.
+    ``flushdb``, ``shutdown``), with no allow-list.
     """
     if rc is None:
         raise DatabaseConnectionError("Redis connection is not established. Call rconnect(...) first.")
@@ -124,16 +187,14 @@ def rexecute(method_name: str, *args, max_retries: Any = None, **kwargs) -> Any:
         except RedisConnectionError as e:
             # Transient: retry with backoff, bounded by max_retries if given.
             attempt += 1
-            # Regression fix: this used to log a full ERROR-level traceback on EVERY attempt --
-            # with max_retries=None (the documented default, "retries indefinitely"), a real
-            # outage produced roughly one full traceback per second, forever, drowning out every
-            # other log signal and potentially blowing through a log-aggregator's ingestion
-            # quota. Only the first failure of a streak gets the full traceback; subsequent
-            # identical retries log a one-line DEBUG summary until success or the final give-up.
-            if attempt == 1:
-                logger.exception(e)
-            else:
-                logger.debug("rexecute: still failing (attempt %d): %s", attempt, e)
+            _log_failed_attempt(e, attempt)
+            if not (replay or _did_not_run(e) or _is_repeatable(method_name, args, kwargs)):
+                logger.error(
+                    "rexecute: the connection broke before the answer to %s arrived, so it may have run already and is not sent again; "
+                    "pass replay=True if repeating it does no harm",
+                    method_name,
+                )
+                raise
             if max_retries is not None and attempt >= max_retries:
                 logger.error("rexecute: giving up after %d attempts", attempt)
                 raise

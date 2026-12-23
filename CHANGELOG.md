@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Behaviour change
 
+- `redislib.rexecute` no longer repeats `incr`, `rpush`, `lpop`, `eval` and the like when only the answer was lost; `replay=True` allows it.
+- `redislib.rconnect` creates a client that does not repeat commands by itself, as redis-py 6 does by default.
+- `psycopg2_pool` keeps up to `pool_max` idle connections open instead of one.
 - `db.db_command` raises for a field that `source` does not have instead of writing NULL; pass None for a NULL.
 - `db.build_upsert_query` raises `ValueError` for arguments it used to ignore: history options without `history_table_name`, conflict updates without `conflict_fields`.
 - `db.safe_execute` raises `DuplicateTable` inside a transaction, which that error has already ended.
@@ -78,6 +81,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `psycopg2_pool`: a borrowed connection has no open transaction, so `autocommit = True` is accepted; the modes a borrower sets end when it is released.
+- `psycopg2_pool` works with a database that lacks the `vector` extension when pgvector is installed.
+- `psycopg2_pool` and `db`: a forked child process opens connections of its own instead of sharing the sockets of its parent.
+- `psycopg2_pool.managed_connection` logs a warning when the block caught a database error, since PostgreSQL then saves nothing of the block.
+- `safe_delta_write` takes one lock per table, whether it is given as a path, a `file://` URI or a link.
+- `safe_delta_write` no longer reports a `Timeout` raised by the operation itself as a skipped write.
 - `db.regjobs_poll` gave a running singleton job to a second node until the first one had sent a heartbeat.
 - `db.build_upsert_query` without a history table built a statement that PostgreSQL refuses, and ignored `returning_fields`.
 - `db.build_upsert_query` ignored `on_conflict_update_values` for fields that `on_conflict_update_fields` did not name.

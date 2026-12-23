@@ -204,8 +204,8 @@ def _feed_full_buffer(h: Any, arr: np.ndarray) -> None:
         h.update(d)
 
 
-def hash_array_summary(arr: np.ndarray, n_summary_rows: int = _DEFAULT_SUMMARY_ROWS) -> str:
-    """Stable content hash of an ndarray over its FULL content.
+def hash_array_summary(arr: Any, n_summary_rows: int = _DEFAULT_SUMMARY_ROWS) -> str:
+    """Stable content hash of an ndarray (or of anything ``np.asarray`` takes) over its FULL content.
 
     Hash inputs (in order, length-tagged so concatenation can't collide):
       1. ``_HASH_VERSION``

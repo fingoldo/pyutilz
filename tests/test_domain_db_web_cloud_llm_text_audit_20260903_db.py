@@ -104,6 +104,9 @@ class _FakeConn:
     def close(self):
         self.closed_count += 1
 
+    def get_transaction_status(self):
+        return 2  # inside a transaction in which nothing has failed
+
     @property
     def info(self):
         raise AttributeError("no info")
