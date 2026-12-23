@@ -21,6 +21,7 @@ try:
 except ImportError:  # optional extra 'llm': absent in a core-only install
     httpx = None
 
+from pyutilz.llm.config import clean_api_key
 from pyutilz.llm.openrouter_provider._catalogue import _fetch_models_catalogue, _pkg
 
 logger = logging.getLogger(__name__)
@@ -52,21 +53,20 @@ def _resolve_or_api_key(explicit: str | None) -> str | None:
     """Resolve an OR API key for free helper endpoints — explicit > env > settings.
 
     Returns ``None`` if nothing is configured. Helpers should treat ``None``
-    as "skip the optional auth-required step" rather than raise.
+    as "skip the optional auth-required step" rather than raise. A key that no
+    HTTP header can hold is a ``ValueError``, see ``clean_api_key``.
     """
-    if explicit:
-        return explicit
-    env_key = os.environ.get("OPENROUTER_API_KEY")
-    if env_key:
-        return env_key
+    for given in (explicit, os.environ.get("OPENROUTER_API_KEY")):
+        key = "" if given is None else clean_api_key("OpenRouter", given)
+        if key:
+            return key
+    stored = None
     try:
-        s = _pkg().get_llm_settings()
-        if s.openrouter_api_key:
-            return s.openrouter_api_key.get_secret_value()  # type: ignore[no-any-return]  # pydantic SecretStr on a settings object obtained from an untyped _pkg() lookup
+        stored = _pkg().get_llm_settings().openrouter_api_key
     except Exception as e:  # nosec B110 - best-effort optional-settings lookup; absence of settings must fall through to the "no key configured" None return, not raise
         logger.debug("Could not load OR API key from settings: %s", e)
-        pass
-    return None
+    key = clean_api_key("OpenRouter", stored.get_secret_value()) if stored else ""
+    return key if key else None
 
 
 def _sweep_health_cache_locked(now: float) -> None:

@@ -10,7 +10,7 @@ from typing import Any, Callable
 
 import pytest
 
-from pyutilz.llm._client_errors import as_provider_error, is_transport_error, raise_provider_error
+from pyutilz.llm._client_errors import as_provider_error, is_transport_error, is_unsendable, raise_provider_error, raise_with_text, section
 from pyutilz.llm.exceptions import LLMProviderError, LLMTruncationError
 
 httpx = pytest.importorskip("httpx")
@@ -70,8 +70,9 @@ def test_a_client_error_is_both(name):
     assert {key: error.__dict__[key] for key in shared} == shared
     assert getattr(error, "errno", None) == getattr(original, "errno", None)
     assert isinstance(error.message, str) and error.message in str(original)
-    assert error.details.get("status_code") == status
-    assert set(error.details) <= {"status_code", "error"}, "Google has the body of the reply there"
+    theirs = original.__dict__.get("details")
+    # That of Google has the body of the reply, that of Anthropic an object, which is no part of the answer.
+    assert error.details == {**(theirs if isinstance(theirs, dict) else {}), **({} if status is None else {"status_code": status})}
 
 
 @pytest.mark.parametrize("name", list(CLIENT_ERRORS))
@@ -81,6 +82,69 @@ def test_the_error_gets_through_a_process_pool(name):
     back = pickle.loads(pickle.dumps(error))  # nosec B301 - made here
     assert type(back) is type(error)
     assert (str(back), back.args, back.details) == (str(error), error.args, error.details)
+
+
+@pytest.mark.parametrize("status", [301, 302, 307, 308])
+def test_a_redirect_names_its_goal(status):
+    """No provider follows one, and the text of an SDK is the status alone."""
+    response = httpx.Response(status, request=REQUEST, headers={"location": "https://new.example/v1"})
+    error = as_provider_error(httpx.HTTPStatusError("moved", request=REQUEST, response=response))
+    assert str(error) == "moved (a redirect to https://new.example/v1, which is not followed)"
+    assert str(pickle.loads(pickle.dumps(error))) == str(error)  # nosec B301 - made here
+    with pytest.raises(httpx.HTTPStatusError) as caught:
+        response.raise_for_status()
+    assert "https://new.example/v1" in str(caught.value) and str(as_provider_error(caught.value)) == str(caught.value), "httpx names it itself"
+
+
+@pytest.mark.parametrize(("status", "headers"), [(307, {}), (400, {"location": "https://new.example/v1"})], ids=["no goal", "no redirect"])
+def test_nothing_else_is_called_a_redirect(status, headers):
+    response = httpx.Response(status, request=REQUEST, headers=headers)
+    assert str(as_provider_error(httpx.HTTPStatusError("no", request=REQUEST, response=response))) == "no"
+
+
+class TestAnErrorWithAnExplanation:
+    def test_it_is_still_the_error_of_the_client(self):
+        with pytest.raises(httpx.ReadTimeout) as caught:
+            raise_with_text(httpx.ReadTimeout("slow", request=REQUEST), "The batch b1 is late.", {"batch_ids": ["b1"]})
+        error: Any = caught.value
+        assert isinstance(error, LLMProviderError)
+        assert (str(error), error.message, error.details) == ("The batch b1 is late.", "The batch b1 is late.", {"batch_ids": ["b1"]})
+        back = pickle.loads(pickle.dumps(error))  # nosec B301 - made here
+        assert (type(back), str(back), back.message, back.details) == (type(error), str(error), error.message, error.details)
+
+    def test_what_is_known_already_stays(self):
+        with pytest.raises(LLMProviderError) as caught:
+            raise_with_text(_google_unavailable(), "The service is down.", {"batch_ids": []})
+        assert (caught.value.details["status_code"], caught.value.details["batch_ids"]) == (503, [])
+        assert caught.value.details["error"]["message"] == "try later"
+
+    def test_any_other_error_becomes_the_cause(self):
+        reason = KeyError("id")
+        with pytest.raises(LLMProviderError, match="no such field") as caught:
+            raise_with_text(reason, "no such field", {"batch_ids": ["b1"]})
+        assert caught.value.__cause__ is reason and caught.value.details == {"batch_ids": ["b1"]}
+
+
+@pytest.mark.parametrize("value", [None, "a text", ["a list"], 5, {}, {"error": None}, {"error": "a text"}, {"error": ["a list"]}], ids=str)
+def test_a_part_that_is_no_object_is_an_empty_one(value):
+    assert section(value, "error") == {}
+    assert section({"error": {"type": "x"}}, "error") == {"type": "x"}
+
+
+@pytest.mark.parametrize(
+    ("name", "text", "never"),
+    [
+        ("UnsupportedProtocol", "Request URL is missing an 'http://' or 'https://' protocol.", True),
+        ("LocalProtocolError", "Illegal header value b'sk\\nx'", True),
+        ("LocalProtocolError", "Too much data for declared Content-Length", False),
+        ("ConnectError", "refused", False),
+        ("ReadTimeout", "Illegal header", False),
+    ],
+)
+def test_a_request_that_can_never_go_out_is_not_a_connection_that_failed(name, text, never):
+    error = getattr(httpx, name)(text)
+    assert is_unsendable(error) is never
+    assert is_transport_error(error) is not never
 
 
 @pytest.mark.parametrize(

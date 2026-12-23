@@ -39,9 +39,9 @@ A provider can be used from successive `asyncio.run` calls. Connections belong t
 
 ## Claude: thinking, temperature and message batches
 
-`AnthropicProvider` works with every release of the `anthropic` package from 0.41 on. It streams each answer and returns it as a whole. A buffered request is silent until the last token is there, so a long answer runs into any timeout and is paid for all the same.
+`AnthropicProvider` works with every release of the `anthropic` package from 0.41 on. It streams each answer and returns it as a whole. A buffered request is silent until the last token is there, so a long answer runs into any timeout and is paid for all the same. An answer that breaks off is asked for again; Anthropic bills the lost one too, so `get_session_cost()` counts it under `interrupted_calls` and adds an estimate of its cost.
 
-**Thinking.** `thinking=False`, the default, turns it off, also on Sonnet 5 and 5.5, Opus 5 and Haiku 5.5, which think unless a request tells them not to. Fable, Mythos, Opus 5.5 and 5.6 and Sonnet 5.6 always think. `None` leaves the choice to the model. `True`, an effort such as `"high"` or a number of tokens turns it on; a model that takes only efforts gets the nearest one. Opus 5 without thinking sometimes writes `<thinking>` tags into its answer; `thinking="low"` avoids that.
+**Thinking.** `thinking=False`, the default, turns it off, also on Sonnet 5 and 5.5, Opus 5 and Haiku 5.5, which think unless a request tells them not to. Fable, Mythos, Opus 5.5 and 5.6 and Sonnet 5.6 always think. `None` leaves the choice to the model. `True`, an effort such as `"high"` or a number of tokens turns it on; a model that takes only efforts gets the nearest one. An unknown word turns it off, with a warning. Opus 5 without thinking sometimes writes `<thinking>` tags into its answer; `thinking="low"` avoids that.
 
 **Temperature.** Claude 4.7 and later models take none, and no model takes one while it thinks. The provider leaves it out there and says so once in the log. Up to Claude 4.6 it is sent, together with the header `anthropic-version: 2023-06-01`, because version `2026-10-21` of the API, which newer releases of the package ask for, refuses it for every model.
 
@@ -58,7 +58,7 @@ answers = await p.generate_message_batch([
 # [{'id': 'a', 'result': '...', 'usage': {...}, 'finish_reason': 'end_turn'}, {'id': 'b', ...}]
 ```
 
-Each request takes the arguments of `generate`, and one that fails has an `error` in place of its `result`. The id of the batch is in the log and in `details["batch_ids"]` of every error. A batch goes on when the program stops waiting for it or ends, and `collect_message_batch(batch_id)` gets its answers for 29 days.
+Each request takes the arguments of `generate`, and one that fails has an `error` in place of its `result`. A batch goes on when the program stops waiting for it or ends, and `collect_message_batch(batch_id)` gets its answers for 29 days. The id is in `details["batch_ids"]` of every error. The logger `pyutilz.llm.anthropic_provider` has it at the level INFO when the batch is made, and at WARNING when the wait for it is cancelled, by Ctrl+C for example. Where both are lost, `p.client.messages.batches.list()` asks the API for the batches of the workspace.
 
 ## OpenRouter health-aware model selection
 

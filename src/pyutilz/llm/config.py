@@ -120,18 +120,33 @@ def get_llm_settings(env_file: Union[str, _Unset, None] = _UNSET_ENV_FILE) -> "L
         return _cached_settings
 
 
+def clean_api_key(provider: str, api_key: str) -> str:
+    """``api_key`` without the white space around it: a key read from a file or a console often ends in a line break.
+
+    No HTTP header can hold one, nor any control character, nor a letter beyond ASCII. With such a key every request would fail like a broken connection
+    and be repeated for hours, and some clients show the key in their error.
+
+    Raises:
+        ValueError: there is one inside of the key. The text does not show the key.
+    """
+    key = api_key.strip()
+    if not (key.isascii() and key.isprintable()):
+        raise ValueError(
+            f"The {provider} API key holds a line break, another control character or a letter that is not ASCII, such as a typographic quote. "
+            "No HTTP header can carry that; the key was probably copied over two lines or together with other text."
+        )
+    return key
+
+
 def resolve_api_key(provider: str, variable: str, api_key: Optional[str], stored: Any) -> str:
     """The key for ``provider``: ``api_key`` when the caller gave one, else ``stored``, the ``SecretStr`` that the settings hold, or None.
 
-    White space around the key is removed. A key read from a file or a console often ends in a line break, which no HTTP header can hold: every request
-    would fail like a broken connection, and be repeated for hours.
-
     Raises:
-        ValueError: there is no key. The text says where one is looked for.
+        ValueError: there is no key, and the text says where one is looked for; or the key cannot be one, see :func:`clean_api_key`.
     """
-    key = "" if api_key is None else api_key.strip()
+    key = "" if api_key is None else clean_api_key(provider, api_key)
     if not key and stored is not None:
-        key = str(stored.get_secret_value()).strip()
+        key = clean_api_key(provider, str(stored.get_secret_value()))
     if not key:
         raise ValueError(
             f"{provider} API key not provided: pass api_key=, set {variable} in the environment, "

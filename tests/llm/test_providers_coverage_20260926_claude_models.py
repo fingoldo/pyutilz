@@ -1,5 +1,6 @@
 from __future__ import annotations
 import logging
+from dataclasses import replace
 import pytest
 from pyutilz.llm._claude_models import CLAUDE_CODE_ALIASES, CLAUDE_MODELS, UNKNOWN_CLAUDE_MODEL, claude_model_spec, resolve_claude_model
 from pyutilz.llm.anthropic_provider import AnthropicProvider
@@ -22,6 +23,9 @@ class TestProv2Prov3ModelTable:
             ("claude-opus-4-5-20251101", (5.0, 25.0), 64_000, 200_000),
             ("claude-3-haiku-20240307", (0.25, 1.25), 4_096, 200_000),
             ("claude-3-5-haiku-20241022", (0.80, 4.0), 8_192, 200_000),
+            ("claude-mythos-preview", (25.0, 125.0), 128_000, 1_000_000),
+            ("claude-3-5-sonnet-20241022", (3.0, 15.0), 8_192, 200_000),
+            ("claude-3-sonnet-20240229", (3.0, 15.0), 4_096, 200_000),
         ],
     )
     def test_real_ids_resolve(self, model: str, price: tuple, max_out: int, ctx: int) -> None:
@@ -52,11 +56,54 @@ class TestTheNamesOfOneModel:
     """Other platforms and Claude Code have names of their own for a model. One that is not recognised is priced and sized like an unknown model."""
 
     @pytest.mark.parametrize("suffix", ["", "-v1:0", "[1m]", "-v1:0[1m]"])
-    @pytest.mark.parametrize("prefix", ["", "anthropic/", "anthropic.", "us.anthropic.", "eu.anthropic.", "apac.anthropic.", "global.anthropic.", "us-gov.anthropic."])
-    def test_the_platform_the_place_and_the_window(self, prefix: str, suffix: str) -> None:
-        expected = ("claude-haiku-4-5", CLAUDE_MODELS["claude-haiku-4-5"])
-        assert resolve_claude_model(f"{prefix}claude-haiku-4-5-20251001{suffix}") == expected
-        assert resolve_claude_model(f"{prefix}claude-haiku-4-5{suffix}") == expected
+    @pytest.mark.parametrize(
+        ("prefix", "factor"),
+        [
+            ("", 1.0),
+            ("anthropic/", 1.0),
+            ("anthropic.", 1.0),
+            ("global.anthropic.", 1.0),
+            ("us.anthropic.", 1.1),
+            ("eu.anthropic.", 1.1),
+            ("apac.anthropic.", 1.1),
+            ("us-gov.anthropic.", 1.2),
+        ],
+    )
+    def test_the_platform_the_place_and_the_window(self, prefix: str, factor: float, suffix: str) -> None:
+        """The place has a price of its own, and nothing else depends on it."""
+        row = CLAUDE_MODELS["claude-haiku-4-5"]
+        for name in ("claude-haiku-4-5-20251001", "claude-haiku-4-5"):
+            found = resolve_claude_model(f"{prefix}{name}{suffix}")
+            assert found is not None and found[0] == "claude-haiku-4-5"
+            assert (found[1].input_per_1m, found[1].output_per_1m) == pytest.approx((1.0 * factor, 5.0 * factor))
+            assert replace(found[1], input_per_1m=row.input_per_1m, output_per_1m=row.output_per_1m) == row
+
+    @pytest.mark.parametrize(("place", "factor"), [("eu", 1.0), ("us-gov", 1.2)])
+    def test_up_to_4_1_only_the_cloud_of_the_us_government_is_dearer(self, place: str, factor: float) -> None:
+        for model in ("claude-opus-4-1", "claude-3-haiku"):
+            row, found = CLAUDE_MODELS[model], resolve_claude_model(f"{place}.anthropic.{model}-v1:0")
+            assert found is not None
+            assert (found[1].input_per_1m, found[1].output_per_1m) == pytest.approx((row.input_per_1m * factor, row.output_per_1m * factor))
+
+    @pytest.mark.parametrize(
+        ("name", "key"),
+        [
+            ("vertex_ai/claude-haiku-4-5@20251001", "claude-haiku-4-5"),
+            ("openrouter/anthropic/claude-haiku-4.5", "claude-haiku-4-5"),
+            ("bedrock/us.anthropic.claude-haiku-4-5-20251001-v1:0", "claude-haiku-4-5"),
+            ("arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.anthropic.claude-haiku-4-5-20251001-v1:0", "claude-haiku-4-5"),
+            ("Anthropic/Claude-Opus-5.6 ", "claude-opus-5-6"),
+            ("anthropic/claude-4.5-haiku-20251001", "claude-haiku-4-5"),
+            ("claude-4-sonnet-20250514", "claude-sonnet-4"),
+            ("anthropic/claude-3.5-sonnet", "claude-3-5-sonnet"),
+            ("claude-3-5-sonnet-latest", "claude-3-5-sonnet"),
+            ("claude-opus-4-0", "claude-opus-4"),
+            ("claude-sonnet-4-0", "claude-sonnet-4"),
+        ],
+    )
+    def test_a_gateway_has_names_of_its_own(self, name: str, key: str) -> None:
+        found = resolve_claude_model(name)
+        assert found is not None and found[0] == key
 
     @pytest.mark.parametrize("alias", CLAUDE_CODE_ALIASES)
     def test_an_alias_of_claude_code_with_the_long_window(self, alias: str) -> None:

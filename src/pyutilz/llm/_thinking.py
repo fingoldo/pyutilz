@@ -13,6 +13,7 @@ function would have been a rename disguised as a refactor.
 from __future__ import annotations
 
 import logging
+import numbers
 import re
 from collections.abc import Collection
 from typing import Any
@@ -62,7 +63,8 @@ def levels_named_in(refusal: str) -> tuple[str, ...]:
 
 def thinking_tokens(thinking: bool | str | int | None) -> int | None:
     """The number of tokens that a caller allows for thinking, or None when ``thinking`` is a switch or a level."""
-    return thinking if isinstance(thinking, int) and not isinstance(thinking, bool) and thinking > 0 else None
+    number: Any = thinking  # an integer of numpy is no ``int``, but it is a number of tokens too
+    return int(number) if not isinstance(number, bool) and isinstance(number, numbers.Integral) and int(number) > 0 else None
 
 
 def thinking_budget(thinking: bool | str | int | None) -> int | None:

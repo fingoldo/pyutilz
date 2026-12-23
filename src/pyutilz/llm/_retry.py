@@ -21,7 +21,7 @@ from typing import Any, Callable, TypeVar, cast
 
 from pyutilz.core.env_number import env_int, env_number
 from pyutilz.core.retry_after import retry_after_seconds
-from pyutilz.llm._client_errors import raise_provider_error
+from pyutilz.llm._client_errors import raise_provider_error, section, status_of
 
 logger = logging.getLogger(__name__)
 
@@ -95,28 +95,24 @@ MAX_CONSECUTIVE_TIMEOUTS: int = env_int("PYUTILZ_LLM_MAX_CONSECUTIVE_TIMEOUTS", 
 
 #: Exception class names that mean "the attempt waited for the model and gave up", across httpx and the SDKs.
 _READ_TIMEOUT_NAMES = frozenset({"ReadTimeout", "APITimeoutError", "DeadlineExceeded", "TimeoutError"})
+#: Those from before the model has the request. An SDK has one class for all timeouts, and the one of its HTTP client is the cause of that.
+_EARLIER_TIMEOUT_NAMES = frozenset({"ConnectTimeout", "PoolTimeout", "WriteTimeout"})
 
 
 def _is_read_timeout(exc: BaseException | None) -> bool:
     """True for a read-side timeout (httpx ``ReadTimeout``, SDK timeout errors, builtin ``TimeoutError``).
 
-    Matched by class name through the MRO rather than by import, for the same reason as ``_is_billing_pause``.
+    Matched by class name through the MRO rather than by import: this module is imported by every provider, including ones with no HTTP client at all.
     A ``ConnectTimeout`` is not one: it fails fast and says nothing about a route that has gone silent.
     """
-    if exc is None:
+    if exc is None or type(exc.__cause__).__name__ in _EARLIER_TIMEOUT_NAMES:
         return False
     return any(cls.__name__ in _READ_TIMEOUT_NAMES for cls in type(exc).__mro__)
 
 
 def _is_billing_pause(exc: BaseException | None) -> bool:
-    """True for an HTTP 402 from any provider.
-
-    Duck-typed through ``getattr`` rather than importing httpx: this module is imported by every
-    provider, including ones with no HTTP client at all, and a hard dependency here would be a new
-    import edge for the sake of one status code.
-    """
-    response = getattr(exc, "response", None)
-    return getattr(response, "status_code", None) == 402
+    """True for an HTTP 402 from any provider."""
+    return exc is not None and status_of(exc) == 402
 
 
 def parse_retry_after(resp: Any) -> float | None:
@@ -137,8 +133,22 @@ def parse_retry_after(resp: Any) -> float | None:
 
 
 def requested_pause(exc: BaseException | None) -> float | None:
-    """The pause that the reply behind ``exc`` asks for, see :func:`parse_retry_after`."""
-    return parse_retry_after(getattr(exc, "response", None))
+    """The pause that the reply behind ``exc`` asks for: in its headers, see :func:`parse_retry_after`, or in its body, as Google does."""
+    in_headers = parse_retry_after(getattr(exc, "response", None))
+    return _pause_in_body(getattr(exc, "details", None)) if in_headers is None else in_headers
+
+
+def _pause_in_body(body: Any) -> float | None:
+    """Seconds from the ``retryDelay`` that Google puts into the body of a 429, such as ``"13s"``; None when there is none.
+
+    It stands in one of the ``details`` of the error, a ``google.rpc.RetryInfo``: "Clients should wait at least this long between retrying the same request"
+    (https://github.com/googleapis/googleapis/blob/master/google/rpc/error_details.proto).
+    """
+    details = section(body, "error").get("details")
+    for detail in details if isinstance(details, list) else []:
+        if isinstance(detail, dict) and "retryDelay" in detail:
+            return retry_after_seconds(str(detail["retryDelay"]).rstrip("s"))
+    return None
 
 
 def wait_honoring_retry_after(base_wait: Any) -> Any:
@@ -162,12 +172,21 @@ def _waits_for_top_up(exc: BaseException | None) -> bool:
     return getattr(getattr(exc, "response", None), "wait_for_top_up", False) is True
 
 
+def _is_told_not_to_repeat(exc: BaseException | None) -> bool:
+    """Whether the server says in ``x-should-retry`` that the request is not to be sent again. The SDKs of Anthropic and OpenAI obey that header, too."""
+    headers = getattr(getattr(exc, "response", None), "headers", None)
+    if not headers or str(headers.get("x-should-retry")).lower() != "false":
+        return False
+    logger.info("Not repeating the call after %s: the server asks not to (x-should-retry: false)", type(exc).__name__)
+    return True
+
+
 def _stop_policy(retry_state: Any) -> bool:
-    """The shared attempt cap, plus a total deadline, a consecutive-timeout cap and a billing-pause cut-off."""
+    """The shared attempt cap, plus a total deadline, a consecutive-timeout cap, a billing-pause cut-off and the wish of the server."""
     exc = retry_state.outcome.exception() if retry_state.outcome else None
     if _waits_for_top_up(exc):
         return False
-    if _over_the_deadline(retry_state, exc):
+    if _is_told_not_to_repeat(exc) or _over_the_deadline(retry_state, exc):
         return True
     return _over_a_cap(retry_state, exc)
 
@@ -184,9 +203,15 @@ def _next_pause(retry_state: Any, exc: BaseException | None) -> float:
 
 
 def _over_the_deadline(retry_state: Any, exc: BaseException | None) -> bool:
-    """Whether the next attempt would start after the deadline of the call, or the grace for an empty account has passed."""
+    """Whether the next attempt would start after the deadline of the call, or the grace for an empty account has passed.
+
+    A method that takes ``until`` as a keyword, a moment of ``time.monotonic()``, has a deadline of its caller in it.
+    """
     elapsed = retry_state.seconds_since_start or 0.0
     pause = _next_pause(retry_state, exc)
+    until = (getattr(retry_state, "kwargs", None) or {}).get("until")
+    if until is not None and time.monotonic() + pause > until:
+        return True
     if MAX_CALL_SECONDS and elapsed + pause >= MAX_CALL_SECONDS:
         logger.error(
             "Giving up after %.0fs across %d attempt(s): the call deadline is %.0fs (PYUTILZ_LLM_MAX_CALL_SECONDS, 0 = none), "
@@ -334,6 +359,7 @@ def lazy_retry(factory: Callable[[], dict[str, Any]]) -> Callable[[_F], _F]:
 
     Decoration-time construction imports tenacity (and any SDK the policy names) at class definition, which makes the
     module unimportable without the optional extra. The policy is built once and cached; retry behaviour is unchanged.
+    No attempt but the first starts after ``until``, if the function takes that keyword, a moment of ``time.monotonic()``.
     """
 
     def decorate(fn: _F) -> _F:

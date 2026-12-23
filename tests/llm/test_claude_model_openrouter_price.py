@@ -94,6 +94,58 @@ def test_a_catalogue_that_was_not_there_is_no_answer_about_the_model(monkeypatch
     assert len(fetches) == 2
 
 
+#: The models of Anthropic that OpenRouter listed on 2026-12-23, without their variants.
+OPENROUTER_NAMES = (
+    *("opus-5.6", "sonnet-5.6", "fable-5.2", "mythos-5.2", "haiku-5.5", "opus-5.5", "sonnet-5.5", "fable-5.1", "mythos-5.1", "opus-5", "sonnet-5", "fable-5"),
+    *("mythos-5", "opus-4.8", "opus-4.7", "opus-4.6", "sonnet-4.6", "opus-4.5", "sonnet-4.5", "haiku-4.5", "opus-4.1"),
+)
+
+
+@pytest.mark.parametrize("name", OPENROUTER_NAMES)
+def test_the_name_that_openrouter_has_for_a_model_finds_its_row(name: str) -> None:
+    """With a dot in the version it found none, so those models had the price of an unknown one."""
+    key = f"claude-{name.replace('.', '-')}"
+    assert cm.resolve_claude_model(f"anthropic/claude-{name}") == (key, cm.CLAUDE_MODELS[key])
+
+
+@pytest.mark.parametrize(
+    ("name", "factor"),
+    [
+        ("claude-haiku-5.6", 1.0),
+        ("claude-haiku-5-6-20270101", 1.0),
+        ("vertex_ai/claude-haiku-5-6@20270101", 1.0),
+        ("bedrock/us.anthropic.claude-haiku-5-6-20270101-v1:0", 1.1),
+        ("us-gov.anthropic.claude-haiku-5-6-20270101-v1:0", 1.2),
+    ],
+)
+def test_every_name_of_a_listed_model_finds_the_listing(monkeypatch: pytest.MonkeyPatch, name: str, factor: float) -> None:
+    _listing(monkeypatch, _HAIKU_LISTING)
+    assert cm.claude_model_listed_price(name) == pytest.approx((0.10 * factor, 0.50 * factor))
+    spec = cm.claude_model_spec(name)
+    assert (spec.input_per_1m, spec.max_output) == (pytest.approx(0.10 * factor), 128_000)
+
+
+_ALL_LEVELS = ("low", "medium", "high", "xhigh", "max")
+
+
+@pytest.mark.parametrize(
+    ("says", "temperature", "off", "levels", "assumed"),
+    [
+        ({"supported_parameters": ["max_tokens"], "reasoning": {"mandatory": True, "supported_efforts": list(_ALL_LEVELS)}}, False, None, _ALL_LEVELS, False),
+        ({"supported_parameters": ["temperature"], "reasoning": {"mandatory": False, "supported_efforts": ["high", "low"]}}, True, "disabled", ("low", "high"), False),
+        ({"supported_parameters": ["temperature"]}, True, None, _ALL_LEVELS, True),
+        ({"supported_parameters": None, "reasoning": None}, False, None, _ALL_LEVELS, True),
+        ({}, False, None, _ALL_LEVELS, True),
+    ],
+    ids=["always thinks", "takes a temperature", "says nothing about thinking", "null", "nothing"],
+)
+def test_what_the_listing_says_about_the_model_counts(monkeypatch: pytest.MonkeyPatch, says, temperature, off, levels, assumed) -> None:
+    """Where it says nothing the shape of the newest models stands in, and the log tells that from a fact."""
+    _listing(monkeypatch, {"anthropic/claude-haiku-5.6": {**_HAIKU_LISTING["anthropic/claude-haiku-5.6"], **says}})
+    spec = cm.claude_model_spec("claude-haiku-5-6")
+    assert (spec.takes_temperature, spec.thinking_off, spec.effort_levels, spec.assumed) == (temperature, off, levels, assumed)
+
+
 @pytest.mark.parametrize(("listed", "expected"), [("0.000000005", 0.05), ("0", 0.0), (None, 0.10)])
 def test_the_rate_of_cached_tokens_comes_from_the_listing_too(monkeypatch: pytest.MonkeyPatch, listed: str | None, expected: float) -> None:
     """Without one the usual tenth of the input rate stands in."""

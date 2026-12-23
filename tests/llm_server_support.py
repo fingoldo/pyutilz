@@ -8,8 +8,12 @@ is told, for a client that cannot be replaced.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import http.server
+import importlib
 import math
+import queue
+import socket
 import threading
 import time
 from typing import Any, Callable, Dict, NamedTuple
@@ -20,6 +24,12 @@ from pyutilz.core import jsonlib
 
 httpx = pytest.importorskip("httpx")
 tenacity = pytest.importorskip("tenacity")
+
+# anyio, which is under httpx, loads its half for asyncio with the first connection of the process, and that binds ``asyncio.sleep`` as it is at the moment.
+# In a test with :class:`VirtualTime` it would be the replaced one, for all tests that follow. The pytest plugin of newer releases has loaded it by then, that of the
+# last release for Python 3.8 has not.
+with contextlib.suppress(ImportError):
+    importlib.import_module("anyio._backends._asyncio")
 
 USAGE = {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
 
@@ -39,6 +49,13 @@ def _let_tenacity_sleep_by_name() -> None:
 
 
 _let_tenacity_sleep_by_name()
+
+
+def without_proxies(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Take the proxies of the machine out of the environment: a server on the loopback address is not to be asked for through one."""
+    for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"):
+        monkeypatch.delenv(name, raising=False)
+        monkeypatch.delenv(name.lower(), raising=False)
 
 
 def make_provider(monkeypatch: pytest.MonkeyPatch, name: str, **kwargs: Any) -> Any:
@@ -239,7 +256,8 @@ class Asked(NamedTuple):
 class Reply(NamedTuple):
     """What a :class:`ScriptedServer` sends, ``delay`` seconds after the request: a body of one or more pieces.
 
-    Without ``whole`` the connection breaks after the last piece, and with a ``status`` of 0 before the first byte.
+    Without ``whole`` the connection breaks after the last piece, and with a ``status`` of 0 before the first byte. With ``held`` it stays open after the last
+    piece, without the end of the body, until the client closes it, for ten seconds at most.
     """
 
     status: int
@@ -248,6 +266,7 @@ class Reply(NamedTuple):
     headers: dict[str, str] = {}
     whole: bool = True
     delay: float = 0.0
+    held: bool = False
 
 
 #: Makes the reply to a request out of its body. Evaluated at import, also by Python 3.8.
@@ -255,12 +274,16 @@ Answer = Callable[[Dict[str, Any]], Reply]
 
 
 class ScriptedServer(LoopbackServer):
-    """Answers with the next of ``replies``, the last one again and again, and keeps what was ``asked``."""
+    """Answers with the next of ``replies``, the last one again and again, and keeps what was ``asked``.
+
+    ``hung_up`` gets an entry for each connection that was ``held``: whether the client has closed it.
+    """
 
     def __init__(self, *replies: Answer) -> None:
         super().__init__(_AnswersAsTold)
         self._replies = list(replies)
         self.asked: list[Asked] = []
+        self.hung_up: queue.Queue[bool] = queue.Queue()
 
     def answer(self, asked: Asked) -> Reply:
         """The reply to one request."""
@@ -278,27 +301,47 @@ class _AnswersAsTold(http.server.BaseHTTPRequestHandler):
     server: ScriptedServer
 
     def do_POST(self) -> None:
-        self._serve(jsonlib.loads(self.rfile.read(int(self.headers["content-length"]))))
+        raw = self.rfile.read(int(self.headers["content-length"]))
+        try:
+            body = jsonlib.loads(raw)
+        except ValueError:
+            # Such as a NaN. The vendors refuse it like this.
+            self._serve({}, Reply(400, [b'{"type": "error", "error": {"type": "invalid_request_error", "message": "the body is not valid JSON"}}']))
+            return
+        self._serve(body)
 
     def do_GET(self) -> None:
         self._serve({})
 
-    def _serve(self, body: dict[str, Any]) -> None:
+    def _serve(self, body: dict[str, Any], refusal: Reply | None = None) -> None:
         asked = Asked(self.path, {name.lower(): value for name, value in self.headers.items()}, body)
         self.server.asked.append(asked)
-        reply = self.server.answer(asked)
+        reply = self.server.answer(asked) if refusal is None else refusal
         time.sleep(reply.delay)
-        self.close_connection = not reply.whole or reply.status == 0
+        self.close_connection = not reply.whole or reply.held or reply.status == 0
         if reply.status == 0:
             return
+        chunked = "content-length" not in reply.headers
         self.send_response(reply.status)
-        for name, value in {"content-type": reply.content_type, "transfer-encoding": "chunked", **reply.headers}.items():
+        for name, value in {"content-type": reply.content_type, **({"transfer-encoding": "chunked"} if chunked else {}), **reply.headers}.items():
             self.send_header(name, value)
         self.end_headers()
         for piece in reply.pieces:
-            self.wfile.write(b"%x\r\n%s\r\n" % (len(piece), piece))
-        if reply.whole:
+            self.wfile.write(b"%x\r\n%s\r\n" % (len(piece), piece) if chunked else piece)
+        if reply.held:
+            self.server.hung_up.put(self._client_hangs_up(10.0))
+        elif reply.whole and chunked:
             self.wfile.write(b"0\r\n\r\n")
+
+    def _client_hangs_up(self, seconds: float) -> bool:
+        """Whether the client closes the connection within ``seconds``."""
+        self.connection.settimeout(seconds)
+        try:
+            return self.connection.recv(1) == b""
+        except socket.timeout:
+            return False
+        except OSError:
+            return True  # closed without a word
 
     def log_message(self, *_args: Any) -> None:
         """Nothing: the output of a test is no access log."""

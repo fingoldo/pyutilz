@@ -364,7 +364,7 @@ class _ResponseWithText:
 
 class TestGenerateOutcomeSurvivors:
     """generate turns the response into text or a typed error: a truncation keeps the partial text and logs a failed salvage,
-    empty or unreadable text raises a safety error with its details, and a response without candidates records 'unknown'
+    empty or unreadable text raises a safety error with its details, and that of a response without candidates says 'unknown'
     (gemini_provider.py 435-545). The per-call finish reason is read inside the coroutine, where it is set."""
 
     def _run(self, p, response):
@@ -387,11 +387,14 @@ class TestGenerateOutcomeSurvivors:
         assert text == "answer"
         assert finish == "STOP"
 
-    def test_a_response_without_candidates_records_unknown_and_still_returns_text(self):
+    def test_a_response_without_candidates_records_unknown(self):
+        """The prompt was read, and nothing says why there is no answer. The SDK has no text for such a response."""
         p = _make_provider()
-        text, finish = self._run(p, _ResponseWithText([], text="answer"))
-        assert text == "answer"
-        assert finish == "unknown"
+        response = _ResponseWithText([], text=None)
+        response.usage_metadata = SimpleNamespace(prompt_token_count=3, candidates_token_count=None, thoughts_token_count=None, cached_content_token_count=None)
+        with pytest.raises(LLMSafetyBlockError) as exc:
+            self._run(p, response)
+        assert exc.value.details["finish_reason"] == "unknown"
 
     def test_a_truncated_answer_raises_with_its_partial_text(self):
         from pyutilz.llm.exceptions import LLMTruncationError

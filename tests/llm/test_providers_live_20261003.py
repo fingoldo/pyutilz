@@ -36,8 +36,9 @@ class TestClaudeTableMatchesTheModelsEndpoint:
         assert not caplog.records
         assert resolve_claude_model("claude-sonnet-5-5") is not None
 
-    def test_sonnet_4_5_context_is_the_listed_1m(self) -> None:
-        assert claude_model_spec("claude-sonnet-4-5-20250929").context_window == 1_000_000
+    def test_sonnet_4_5_has_the_window_of_the_platform_that_still_serves_it(self) -> None:
+        """The API listed 1,000,000 tokens (2026-10-03), but the model is retired there since 2026-11-30, and Bedrock takes 200,000."""
+        assert claude_model_spec("anthropic.claude-sonnet-4-5-20250929-v1:0").context_window == 200_000
 
     @pytest.mark.parametrize(
         ("model", "asked", "sent"),

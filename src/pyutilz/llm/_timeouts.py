@@ -16,6 +16,8 @@ try:
 except ImportError:  # optional extra 'llm': absent in a core-only install
     httpx = None
 
+from pyutilz.llm._client_errors import section
+
 logger = logging.getLogger(__name__)
 
 #: Seconds for making a connection. A server that cannot be reached would otherwise hold a call for as long as an answer may take, which is up to 50 minutes.
@@ -25,17 +27,11 @@ CONNECT_TIMEOUT_S = 10.0
 _SHORT_EFFORTS = frozenset({"none", "minimal", "low"})
 
 
-def _section(body: dict[str, Any], name: str) -> dict[str, Any]:
-    """The object ``name`` of a request body, or an empty one when the body has none."""
-    section = body.get(name)
-    return section if isinstance(section, dict) else {}
-
-
 def _separate_reasoning_budget(body: dict[str, Any]) -> float:
     """Tokens of reasoning ``body`` budgets outside ``max_tokens``, or 0 when it states none."""
     total = 0.0
-    for section, key in (("reasoning", "max_tokens"), ("thinking", "budget_tokens")):
-        value = _section(body, section).get(key)
+    for name, key in (("reasoning", "max_tokens"), ("thinking", "budget_tokens")):
+        value = section(body, name).get(key)
         if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
             continue
         total += float(value)
@@ -81,7 +77,7 @@ class DerivedTimeoutMixin:
 
     def _thinks_for_long(self, body: dict[str, Any]) -> bool:
         """Whether ``body`` lets the model think at length without a number of tokens, from which the derived timeout would follow."""
-        reasoning, thinking = _section(body, "reasoning"), _section(body, "thinking")
+        reasoning, thinking = section(body, "reasoning"), section(body, "thinking")
         effort = body.get("reasoning_effort", reasoning.get("effort"))
         if isinstance(effort, str):
             return effort not in _SHORT_EFFORTS

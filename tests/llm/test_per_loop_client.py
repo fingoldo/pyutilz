@@ -14,7 +14,7 @@ import pytest
 
 from pyutilz.dev.logginglib import reset_log_throttles
 from pyutilz.llm._descriptors import PerLoopHTTPClient
-from tests.llm_server_support import COMPATIBLE_PROVIDERS, LoopbackServer, Server, answer, ask, gemini_provider, make_provider
+from tests.llm_server_support import COMPATIBLE_PROVIDERS, LoopbackServer, Server, answer, ask, gemini_provider, make_provider, without_proxies
 
 httpx = pytest.importorskip("httpx")
 
@@ -31,9 +31,7 @@ KINDS = {
 @pytest.fixture(autouse=True)
 def direct_and_without_a_second_attempt(monkeypatch):
     """No proxy of the machine, and no retry that would hide a request lost to the connection of a finished loop."""
-    for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"):
-        monkeypatch.delenv(name, raising=False)
-        monkeypatch.delenv(name.lower(), raising=False)
+    without_proxies(monkeypatch)
     monkeypatch.setattr("pyutilz.llm._retry.MAX_RETRY_ATTEMPTS", 1)
 
 

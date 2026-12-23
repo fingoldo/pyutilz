@@ -22,6 +22,9 @@ the Opus fallback, twice its real rate), Sonnet 4.5's context is 1M, and the eff
 Read again 2026-12-23 for the 5.2 and 5.6 models, the cached reads of Sonnet 5.5, the long prompts of Haiku 5.5, and:
     https://platform.claude.com/docs/en/build-with-claude/thinking/turn-off   (what turns thinking off, and where nothing does)
     https://platform.claude.com/docs/en/api/migration-2026-10-21              (which models take a ``temperature``)
+    https://platform.claude.com/docs/en/build-with-claude/thinking/reference/configuration   (thinking types, longest output, ``temperature``)
+    https://platform.claude.com/docs/en/build-with-claude/claude-on-amazon-bedrock-legacy    (names on Bedrock, what a regional endpoint costs)
+    https://www.anthropic.com/glasswing                                       (the price of Mythos Preview)
 """
 
 from __future__ import annotations
@@ -32,6 +35,7 @@ import threading
 from dataclasses import dataclass, replace
 from typing import Any
 
+from pyutilz.llm._client_errors import section
 from pyutilz.llm._pricing import LongContextTier
 
 logger = logging.getLogger(__name__)
@@ -63,6 +67,10 @@ class ClaudeModelSpec:
     takes_temperature: bool = False
     # Dearer rates for every token of a request whose prompt is longer than the threshold.
     long_prompt: LongContextTier | None = None
+    # The prices above are those of the Claude API and of the global endpoint of a cloud. An endpoint that keeps a request in its region costs more.
+    regional_multiplier: float = 1.10
+    # What stands here is a guess by the newest models, because nobody lists this one.
+    assumed: bool = False
 
 
 _1M = 1_000_000
@@ -70,9 +78,9 @@ _200K = 200_000
 
 #: What the models up to 4.6 have in common: they think only when asked to, and take a temperature.
 _UP_TO_4_6: dict[str, Any] = {"thinking_off": "", "takes_temperature": True}
-#: Up to 4.5 thinking takes a budget, and up to 4.1 there are no structured outputs either.
+#: Up to 4.5 thinking takes a budget, and up to 4.1 there are no structured outputs either and a regional endpoint costs the same.
 _UP_TO_4_5: dict[str, Any] = {**_UP_TO_4_6, "adaptive_thinking": False}
-_UP_TO_4_1: dict[str, Any] = {**_UP_TO_4_5, "supports_effort": False, "supports_structured_output": False}
+_UP_TO_4_1: dict[str, Any] = {**_UP_TO_4_5, "supports_effort": False, "supports_structured_output": False, "regional_multiplier": 1.0}
 
 # Keys are the dateless API IDs (from 4.6 on the dateless ID IS the pinned snapshot) or, for older models,
 # the alias a dated snapshot extends: ``claude-opus-4-5`` matches ``claude-opus-4-5-20251101``.
@@ -84,6 +92,7 @@ CLAUDE_MODELS: dict[str, ClaudeModelSpec] = {
     "claude-mythos-5-1": ClaudeModelSpec(10.0, 50.0, 128_000, _1M, cache_read_multiplier=0.025),
     "claude-fable-5": ClaudeModelSpec(10.0, 50.0, 128_000, _1M),
     "claude-mythos-5": ClaudeModelSpec(10.0, 50.0, 128_000, _1M),
+    "claude-mythos-preview": ClaudeModelSpec(25.0, 125.0, 128_000, _1M, effort_levels=("low", "medium", "high", "max")),
     "claude-opus-5-6": ClaudeModelSpec(4.0, 20.0, 128_000, _1M, cache_read_multiplier=0.05),
     "claude-opus-5-5": ClaudeModelSpec(4.0, 20.0, 128_000, _1M, cache_read_multiplier=0.05),
     "claude-opus-5": ClaudeModelSpec(5.0, 25.0, 128_000, _1M, thinking_off="disabled"),
@@ -98,15 +107,17 @@ CLAUDE_MODELS: dict[str, ClaudeModelSpec] = {
     "claude-haiku-5-5": ClaudeModelSpec(0.10, 0.50, 128_000, _1M, thinking_off="disabled", long_prompt=LongContextTier(100_000, 5.0, 5.0, 5.0, 5.0)),
     # Extended-thinking-only generation. Opus 4.5 is the one of them that also takes ``effort``.
     "claude-opus-4-5": ClaudeModelSpec(5.0, 25.0, 64_000, _200K, effort_levels=("low", "medium", "high"), **_UP_TO_4_5),
-    # ``GET /v1/models`` reports ``max_input_tokens: 1000000`` for claude-sonnet-4-5-20250929 (2026-10-03).
-    "claude-sonnet-4-5": ClaudeModelSpec(3.0, 15.0, 64_000, _1M, supports_effort=False, **_UP_TO_4_5),
     "claude-haiku-4-5": ClaudeModelSpec(1.0, 5.0, 64_000, _200K, supports_effort=False, **_UP_TO_4_5),
-    # Retired on the first-party API (still served on Bedrock / Google Cloud).
+    # Retired on the first-party API (still served on Bedrock / Google Cloud). Sonnet 4.5, which had a window of 1,000,000 tokens there, has 200,000 on
+    # Bedrock (https://platform.claude.com/docs/en/build-with-claude/claude-on-amazon-bedrock-legacy).
+    "claude-sonnet-4-5": ClaudeModelSpec(3.0, 15.0, 64_000, _200K, supports_effort=False, **_UP_TO_4_5),
     "claude-opus-4-1": ClaudeModelSpec(15.0, 75.0, 32_000, _200K, **_UP_TO_4_1),
     "claude-opus-4": ClaudeModelSpec(15.0, 75.0, 32_000, _200K, **_UP_TO_4_1),
     "claude-sonnet-4": ClaudeModelSpec(3.0, 15.0, 64_000, _200K, **_UP_TO_4_1),
     "claude-3-7-sonnet": ClaudeModelSpec(3.0, 15.0, 64_000, _200K, **_UP_TO_4_1),
+    "claude-3-5-sonnet": ClaudeModelSpec(3.0, 15.0, 8_192, _200K, **_UP_TO_4_1),
     "claude-3-5-haiku": ClaudeModelSpec(0.80, 4.0, 8_192, _200K, **_UP_TO_4_1),
+    "claude-3-sonnet": ClaudeModelSpec(3.0, 15.0, 4_096, _200K, **_UP_TO_4_1),
     "claude-3-haiku": ClaudeModelSpec(0.25, 1.25, 4_096, _200K, **_UP_TO_4_1),
     "claude-3-opus": ClaudeModelSpec(15.0, 75.0, 4_096, _200K, **_UP_TO_4_1),
 }
@@ -114,7 +125,7 @@ CLAUDE_MODELS: dict[str, ClaudeModelSpec] = {
 # Used for an ID the table does not know, always with a warning. The current-generation shape: every model
 # released after this table was written is adaptive, 1M-context and at least 64K-output, and the price is the
 # current Opus tier, so an unknown model is neither silently capped at a legacy limit nor priced at zero.
-UNKNOWN_CLAUDE_MODEL = ClaudeModelSpec(4.0, 20.0, 64_000, _1M)
+UNKNOWN_CLAUDE_MODEL = ClaudeModelSpec(4.0, 20.0, 64_000, _1M, assumed=True)
 
 # ``claude-haiku-5-5`` is listed above since Anthropic documents its price. A model the table lacks is priced from the OpenRouter catalogue (the live
 # listing of the same model, :func:`_openrouter_claude_spec`); only when that lists no row either does the unknown-model default apply. The default's
@@ -130,13 +141,21 @@ CLAUDE_CODE_ALIASES: dict[str, str] = {
     "haiku": "claude-haiku-4-5",
     "fable": "claude-fable-5-1",
 }
+#: The other name of a model that the API had two for.
+_OTHER_NAMES = {"claude-opus-4-0": "claude-opus-4", "claude-sonnet-4-0": "claude-sonnet-4"}
 
 # A suffix that still names the SAME model: a snapshot date, ``-latest``, a Vertex ``@date`` or a Bedrock ``-v1:0``.
-_SNAPSHOT_SUFFIX = re.compile(r"^(?:-\d{8}|-latest)?(?:-v\d+(?::\d+)?)?$")
+_SNAPSHOT_SUFFIX = re.compile(r"(?:-\d{8}|-latest)?(?:-v\d+(?::\d+)?)?$")
 #: On Bedrock the place where a model runs stands first: ``us.``, ``eu.``, ``apac.``, ``global.``, ``us-gov.``.
-_PLATFORM_PREFIX = re.compile(r"^(?:[a-z][a-z-]*\.)?anthropic[./]")
+_PLATFORM_PREFIX = re.compile(r"^(?:([a-z][a-z-]*)\.)?anthropic\.")
 #: With ``[1m]``, as in ``opus[1m]``, Claude Code is asked for the window of a million tokens. The models that have one have it in the table.
 _WINDOW_SUFFIX = re.compile(r"\[[^\[\]]*\]$")
+#: OpenRouter writes ``claude-haiku-4.5`` for ``claude-haiku-4-5``, and ``claude-4.5-haiku-20251001`` for its snapshot. Up to 3.7 the API had this order too.
+_DOT_IN_A_VERSION = re.compile(r"(?<=\d)\.(?=\d)")
+_VERSION_FIRST = re.compile(r"^claude-((?:[4-9]|[1-9]\d)(?:-\d{1,2})?)-([a-z]+)")
+#: What the endpoints of AWS GovCloud cost, compared with the global one, for every model that AWS has there. Read 2026-12-23 in
+#: https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonBedrockFoundationModels/current/us-gov-west-1/index.json
+_GOVCLOUD_MULTIPLIER = 1.20
 
 _warned_unknown: set[str] = set()
 
@@ -146,18 +165,13 @@ def resolve_claude_model(model: str) -> tuple[str, ClaudeModelSpec] | None:
 
     Matches the key exactly or followed by a snapshot suffix only. Deliberately NOT a bare longest-prefix match:
     ``claude-opus-4`` is a prefix of ``claude-opus-4-9``, and pricing a future model from the legacy $15/$75 row
-    without a word is the failure this table exists to stop.
+    without a word is the failure this table exists to stop. The prices are those of the place that the name states, see :func:`_at_place`.
     """
-    name = _normalised_name(model)
+    place, name = _place_and_name(model)
     name = CLAUDE_CODE_ALIASES.get(name, name)
+    name = _OTHER_NAMES.get(name, name)
     spec = CLAUDE_MODELS.get(name)
-    if spec is not None:
-        return name, spec
-    best: tuple[str, ClaudeModelSpec] | None = None
-    for key, candidate in CLAUDE_MODELS.items():
-        if name.startswith(key) and _SNAPSHOT_SUFFIX.match(name[len(key) :]) and (best is None or len(key) > len(best[0])):
-            best = (key, candidate)
-    return best
+    return None if spec is None else (name, _at_place(spec, place))
 
 
 #: OpenRouter lookups already made, by the normalised model name; None is a name the catalogue does not list.
@@ -167,13 +181,34 @@ _openrouter_specs: dict[str, tuple[str, ClaudeModelSpec] | None] = {}
 _openrouter_specs_lock = threading.Lock()
 
 
-def _normalised_name(model: str) -> str:
-    """The lower-case name the table and the OpenRouter listing are both matched by, without the prefix of a platform and the mark for a long window."""
-    return _WINDOW_SUFFIX.sub("", _PLATFORM_PREFIX.sub("", (model or "").strip().lower())).replace("@", "-")
+def _place_and_name(model: str) -> tuple[str, str]:
+    """The place that a name states for the endpoint, empty where it states none, and the name by which the table and the OpenRouter listing are searched.
+
+    A gateway puts its own name in front, as in ``anthropic/claude-haiku-4.5`` or an ARN, Bedrock the place and the vendor, Vertex the date behind an ``@``.
+    """
+    name = _WINDOW_SUFFIX.sub("", (model or "").strip().lower().rsplit("/", 1)[-1])
+    prefix = _PLATFORM_PREFIX.match(name)
+    place = prefix[1] if prefix is not None and prefix[1] else ""
+    name = _DOT_IN_A_VERSION.sub("-", _PLATFORM_PREFIX.sub("", name).replace("@", "-"))
+    return place, _SNAPSHOT_SUFFIX.sub("", _VERSION_FIRST.sub(r"claude-\2-\1", name))
+
+
+def _at_place(spec: ClaudeModelSpec, place: str) -> ClaudeModelSpec:
+    """``spec`` with the prices of an endpoint in ``place``. The rates of cached tokens and of long prompts are multiples, so they follow.
+
+    A Bedrock name without a place does not tell which endpoint it goes to. It gets the prices of the global one.
+    """
+    if place in ("", "global"):
+        return spec
+    multiplier = _GOVCLOUD_MULTIPLIER if place == "us-gov" else spec.regional_multiplier
+    return replace(spec, input_per_1m=spec.input_per_1m * multiplier, output_per_1m=spec.output_per_1m * multiplier)
 
 
 def _listing_spec(entry: dict) -> ClaudeModelSpec | None:
-    """The spec of one OpenRouter listing entry: per-token prices scaled to per 1M, the ceiling and context it states; None without prices."""
+    """The spec of one OpenRouter listing entry: per-token prices scaled to per 1M, the ceiling and context it states, and what the model takes.
+
+    None without prices. An entry that is silent about thinking or the parameters leaves both to the shape of the newest models.
+    """
     pricing = entry.get("pricing") or {}
     try:
         input_per_1m = float(pricing["prompt"]) * _1M
@@ -188,15 +223,28 @@ def _listing_spec(entry: dict) -> ClaudeModelSpec | None:
     max_output = int(stated_max if stated_max is not None else UNKNOWN_CLAUDE_MODEL.max_output)
     stated_context = entry.get("context_length")
     context = int(stated_context if stated_context is not None else UNKNOWN_CLAUDE_MODEL.context_window)
-    return ClaudeModelSpec(input_per_1m, output_per_1m, max_output, context, cache_read_multiplier=cache_read)
+    parameters, reasoning = entry.get("supported_parameters") or (), section(entry, "reasoning")
+    levels = tuple(level for level in ClaudeModelSpec.effort_levels if level in (reasoning.get("supported_efforts") or ()))
+    return ClaudeModelSpec(
+        input_per_1m,
+        output_per_1m,
+        max_output,
+        context,
+        cache_read_multiplier=cache_read,
+        effort_levels=levels if levels else ClaudeModelSpec.effort_levels,
+        # Every model that can be told not to think takes this value but Sonnet 5.5, and that one counts as mandatory in the listing.
+        thinking_off="disabled" if reasoning.get("mandatory") is False else None,
+        takes_temperature="temperature" in parameters,
+        assumed=not parameters or "mandatory" not in reasoning,
+    )
 
 
 def _openrouter_claude_spec(name: str) -> tuple[str, ClaudeModelSpec] | None:
     """The OpenRouter listing of Claude model ``name`` as ``(listing id, spec)``, or None.
 
-    Matches only ``anthropic/<name>`` (dots read as dashes, so ``claude-haiku-5.5`` is ``claude-haiku-5-5``), with an optional
-    snapshot suffix. Variants such as ``:batch`` and aliases such as ``~anthropic/claude-haiku-latest`` are NOT the model's own
-    price and never match. Without a catalogue the answer holds for this call only: a fetch can fail, and on the event loop there is none.
+    ``name`` is one of :func:`_place_and_name`, and the ids of the listing are read by the same rules. Matches only ``anthropic/<name>``:
+    variants such as ``:batch`` and aliases such as ``~anthropic/claude-haiku-latest`` are NOT the model's own
+    price. Without a catalogue the answer holds for this call only: a fetch can fail, and on the event loop there is none.
     """
     try:
         # EAFP, not `in` + index: another thread may evict the key between the two steps.
@@ -214,10 +262,7 @@ def _openrouter_claude_spec(name: str) -> tuple[str, ClaudeModelSpec] | None:
         return None
     found = None
     for listing_id, entry in catalogue.items():
-        if not listing_id.startswith("anthropic/"):
-            continue
-        bare = listing_id[len("anthropic/") :].replace(".", "-")
-        if bare != name and not (bare.startswith(name) and _SNAPSHOT_SUFFIX.match(bare[len(name) :])):
+        if not listing_id.startswith("anthropic/") or _place_and_name(listing_id)[1] != name:
             continue
         spec = _listing_spec(entry)
         if spec is not None:
@@ -231,16 +276,23 @@ def _openrouter_claude_spec(name: str) -> tuple[str, ClaudeModelSpec] | None:
     return found
 
 
+def _listed_claude_model(model: str) -> tuple[str, ClaudeModelSpec] | None:
+    """OpenRouter's listing of ``model`` as ``(listing id, spec)``, with the prices of the place that the name states; None when it is not listed."""
+    place, name = _place_and_name(model)
+    listed = _openrouter_claude_spec(name)
+    return None if listed is None else (listed[0], _at_place(listed[1], place))
+
+
 def claude_model_listed_price(model: str) -> tuple[float, float] | None:
     """``(input, output)`` USD per 1M for ``model``: its table row, else OpenRouter's listing of it; None when neither lists it.
 
     Unlike :func:`claude_model_spec` there is no default, so a caller that prices a call can tell "not listed" from a price.
+    A Bedrock name with a place in front, such as ``us.anthropic.claude-opus-5-6``, gets the higher prices of a regional endpoint.
     """
-    resolved = resolve_claude_model(model)
-    if resolved is not None:
-        return resolved[1].input_per_1m, resolved[1].output_per_1m
-    listed = _openrouter_claude_spec(_normalised_name(model))
-    return None if listed is None else (listed[1].input_per_1m, listed[1].output_per_1m)
+    found = resolve_claude_model(model)
+    if found is None:
+        found = _listed_claude_model(model)
+    return None if found is None else (found[1].input_per_1m, found[1].output_per_1m)
 
 
 def claude_model_spec(model: str, *, provider_label: str = "Claude") -> ClaudeModelSpec:
@@ -248,7 +300,7 @@ def claude_model_spec(model: str, *, provider_label: str = "Claude") -> ClaudeMo
     resolved = resolve_claude_model(model)
     if resolved is not None:
         return resolved[1]
-    listed = _openrouter_claude_spec(_normalised_name(model))
+    listed = _listed_claude_model(model)
     if listed is not None:
         if model not in _warned_unknown:
             _warned_unknown.add(model)

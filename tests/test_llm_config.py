@@ -138,6 +138,23 @@ class TestEnvFileSentinel:
         config_module.clear_llm_settings_cache()
 
 
+#: What a header cannot hold: a key that was pasted over two lines, or with the quote or the space of a text processor.
+UNWRITABLE_KEYS = ["first-half\nother-half", "first-half\r\nother-half", "first-half\tother-half", "first-half\u2019", "first-half\x00", "first\u00a0half"]
+#: Everything that takes a key: the module, and what is done with it.
+CLIENTS = {
+    "Anthropic": ("pyutilz.llm.anthropic_provider", lambda module, key: module.AnthropicProvider(api_key=key)),
+    "Gemini": ("pyutilz.llm.gemini_provider", lambda module, key: module.GeminiProvider(api_key=key)),
+    "OpenAI": ("pyutilz.llm.openai_provider", lambda module, key: module.OpenAIProvider(api_key=key)),
+    "DeepSeek": ("pyutilz.llm.deepseek_provider", lambda module, key: module.DeepSeekProvider(api_key=key)),
+    "xAI": ("pyutilz.llm.xai_provider", lambda module, key: module.XAIProvider(api_key=key)),
+    "OpenRouter": ("pyutilz.llm.openrouter_provider", lambda module, key: module.OpenRouterProvider(api_key=key)),
+    "health": ("pyutilz.llm.openrouter_provider", lambda module, key: module._resolve_or_api_key(key)),
+    "speech": ("pyutilz.llm.openrouter_speech", lambda module, key: module.OpenRouterSpeech(api_key=key)),
+    "decisions": ("pyutilz.llm.openrouter_decisions", lambda module, key: module.OpenRouterDecisionsClient(api_key=key)),
+    "batch": ("pyutilz.llm.openrouter_batch", lambda module, key: module.OpenRouterBatchClient(api_key=key)),
+}
+
+
 class TestResolveApiKey:
     """Where a key comes from, and what the error says when there is none."""
 
@@ -152,6 +169,34 @@ class TestResolveApiKey:
     )
     def test_the_callers_key_comes_first_and_white_space_is_removed(self, given, stored, key):
         assert config_module.resolve_api_key("DeepSeek", "DEEPSEEK_API_KEY", given, self._stored(stored)) == key
+
+    @pytest.mark.parametrize("key", UNWRITABLE_KEYS)
+    def test_a_key_that_no_header_can_hold_is_refused_and_not_shown(self, key):
+        """It would fail with every request, for hours, with an error that does not name the key."""
+        for given, stored in [(key, None), (None, key)]:
+            with pytest.raises(ValueError, match="The DeepSeek API key holds a line break, another control character or a letter that is not ASCII") as caught:
+                config_module.resolve_api_key("DeepSeek", "DEEPSEEK_API_KEY", given, self._stored(stored))
+            assert "half" not in str(caught.value)
+
+    @pytest.mark.parametrize("client", list(CLIENTS))
+    def test_every_client_looks_at_its_key(self, monkeypatch, client):
+        pytest.importorskip("httpx")
+        path, make = CLIENTS[client]
+        module = pytest.importorskip(path)
+        if client == "Gemini":
+            pytest.importorskip("google.genai")
+        with pytest.raises(ValueError, match="API key holds a line break"):
+            make(module, UNWRITABLE_KEYS[0])
+
+    @pytest.mark.parametrize("lookup", ["fetch_credits", "fetch_generation_provider"])
+    def test_a_lookup_that_never_raises_says_what_is_wrong_with_the_key_and_not_the_key(self, caplog, lookup):
+        pytest.importorskip("httpx")
+        speech = importlib.import_module("pyutilz.llm.openrouter_speech")
+        first = [] if lookup == "fetch_credits" else ["gen-1700000000-abcdefghij"]
+        with caplog.at_level("WARNING", logger="pyutilz.llm.openrouter_speech"):
+            assert getattr(speech, lookup)(*first, UNWRITABLE_KEYS[0]) is None
+        (text,) = caplog.messages
+        assert "The OpenRouter API key holds a line break" in text and "half" not in text
 
     def test_the_advice_of_the_error_works(self, monkeypatch, tmp_path):
         """A .env file in the working directory is not read, so the text must not send anybody there."""

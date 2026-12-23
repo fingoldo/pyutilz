@@ -6,12 +6,14 @@ Free functions, because the rules are the same whoever asks: ``AnthropicProvider
 from __future__ import annotations
 
 import logging
+import re
 from typing import Any
 
 from pyutilz.dev.logginglib import ONCE, log_throttle
 from pyutilz.llm._claude_models import claude_model_spec
+from pyutilz.llm._client_errors import section
 from pyutilz.llm._messages import build_anthropic_content
-from pyutilz.llm._thinking import CLAUDE_EFFORT_ORDER, CLAUDE_EFFORTS, MIN_THINKING_BUDGET, THINKING_BUDGETS, claude_effort, thinking_budget, thinking_level
+from pyutilz.llm._thinking import CLAUDE_EFFORT_ORDER, CLAUDE_EFFORTS, MIN_THINKING_BUDGET, claude_effort, thinking_budget, thinking_level
 from pyutilz.llm.base import normalize_thinking
 
 logger = logging.getLogger("pyutilz.llm.anthropic_provider")
@@ -42,6 +44,15 @@ _MODELS_REJECTING_TEMPERATURE: set[str] = set()
 #: for the same reason as ``_MODELS_REJECTING_TEMPERATURE``: a cache of an API fact, never configuration.
 _LEARNED_THINKING_MODE: dict[str, bool] = {}
 
+#: How the API refuses a kind of thinking: '"thinking.type.enabled" is not supported for this model. Use "thinking.type.adaptive" and ...'
+#: (https://platform.claude.com/docs/en/build-with-claude/extended-thinking/troubleshooting), 'adaptive thinking is not supported on this model'
+#: (https://platform.claude.com/docs/en/build-with-claude/thinking-troubleshooting). The words between the name and "not supported" must name no other kind.
+_REFUSED_THINKING = re.compile(
+    r"thinking\.type[^a-z]{1,8}(enabled|adaptive)\b(?:(?!thinking\.type).)*?(?:not supported|unsupported)|\b(adaptive) thinking is not supported", re.DOTALL
+)
+#: How it refuses an effort altogether. Claude Code 2.1.357 looks for these two sentences.
+_REFUSED_EFFORT = ("does not support the effort parameter", "output_config.effort: extra inputs are not permitted")
+
 
 def _is_temperature_rejection(status: int | None, text: str) -> bool:
     """Is this the specific 400 that says the model will not accept `temperature`?
@@ -53,20 +64,18 @@ def _is_temperature_rejection(status: int | None, text: str) -> bool:
     return status == 400 and "temperature" in text and any(words in text for words in ("deprecated", "not supported", "unsupported", "not permitted"))
 
 
-def _thinking_mode_rejection(status: int | None, text: str) -> bool | None:
-    """The thinking mode a 400 says this model needs instead: True adaptive, False manual budget, None if not that 400.
+def _refused_thinking(status: int | None, text: str) -> str | None:
+    """The kind of thinking that a 400 says this model does not take: ``enabled``, which has a budget, or ``adaptive``. None if it is not that 400.
 
-    https://platform.claude.com/docs/en/build-with-claude/extended-thinking: a model that only thinks adaptively fails
-    with a message that starts ``"thinking.type.enabled" is not supported``; a budget-only model sent ``adaptive`` also
-    400s (https://platform.claude.com/docs/en/build-with-claude/thinking-troubleshooting).
+    A model without an effort thinks within a budget only, so the refusal of an effort is one of ``adaptive``. That of ``disabled`` or ``between_tools``
+    says nothing about the two, although it advises to use one of them.
     """
     if status != 400:
         return None
-    if "thinking.type.enabled" in text and "not supported" in text:
-        return True
-    if "thinking.type.adaptive" in text and ("not supported" in text or "unsupported" in text):
-        return False
-    return None
+    if any(words in text for words in _REFUSED_EFFORT):
+        return "adaptive"
+    named = _REFUSED_THINKING.search(text)
+    return None if named is None else named[1] or named[2]
 
 
 def learn_from_refusal(fields: dict[str, Any], status: int | None, text: str) -> bool:
@@ -82,10 +91,11 @@ def learn_from_refusal(fields: dict[str, Any], status: int | None, text: str) ->
             logger.info("%s rejects `temperature`; asking again without it and omitting it for the rest of this process", model)
             _MODELS_REJECTING_TEMPERATURE.add(model)
         return True
-    wants_adaptive = _thinking_mode_rejection(status, text) if "thinking" in fields else None
+    refused = _refused_thinking(status, text)
     # The mode that THIS request was sent in counts. Another one may have learned the right mode in the meantime, and this one still has to be built anew.
-    if wants_adaptive is None or (fields["thinking"]["type"] == "adaptive") == wants_adaptive:
+    if refused is None or section(fields, "thinking").get("type") != refused:
         return False
+    wants_adaptive = refused == "enabled"
     if _LEARNED_THINKING_MODE.get(model) != wants_adaptive:
         logger.info("%s rejects this thinking mode; using %s thinking for the rest of this process", model, "adaptive" if wants_adaptive else "budgeted")
         _LEARNED_THINKING_MODE[model] = wants_adaptive
@@ -111,15 +121,19 @@ def anthropic_temperature(temperature: float | None, *, model: str, thinks: bool
 
     From 4.7 on a model takes nothing but the default, 1, and so does any other while it thinks. A field that would be refused is left out rather than sent:
     callers pass a low temperature for determinism, or this library's own default, and cannot know which model answers that with a 400.
+    A model that nobody lists is taken for one of the newest, and the log says that this is an assumption.
     """
     if temperature is None or model in _MODELS_REJECTING_TEMPERATURE:
         return None
-    takes_one = claude_model_spec(model, provider_label="Anthropic").takes_temperature
-    if takes_one and not thinks:
-        return temperature
-    if temperature != 1 and log_throttle(f"llm.anthropic.temperature:{model}:{thinks}", ONCE):
-        when = " while it thinks" if takes_one else ""
-        logger.info("%s takes no temperature%s; %s is not sent, and it answers at its default of 1", model, when, temperature)
+    spec = claude_model_spec(model, provider_label="Anthropic")
+    if spec.takes_temperature and not thinks:
+        return float(temperature)  # JSON does not take the numbers of numpy
+    if temperature != 1 and log_throttle(f"llm.anthropic.temperature:{model}", ONCE):
+        if spec.assumed:
+            logger.warning("%s is not in the Claude model table and is assumed to take no temperature, like the newest models; %s is not sent", model, temperature)
+        else:
+            when = " while it thinks" if spec.takes_temperature else ""
+            logger.info("%s takes no temperature%s; %s is not sent, and it answers at its default of 1", model, when, temperature)
     return None
 
 
@@ -131,9 +145,20 @@ def _thinking_off(model: str) -> dict[str, Any] | None:
     """
     if not model:
         return None
-    kind = claude_model_spec(model, provider_label="Anthropic").thinking_off
-    if kind is None and log_throttle(f"llm.anthropic.always_thinks:{model}", ONCE):
-        logger.info("%s cannot answer without thinking, so thinking=False has no effect on it; thinking='low' makes it think least", model)
+    spec = claude_model_spec(model, provider_label="Anthropic")
+    if spec.thinking_off is None and log_throttle(f"llm.anthropic.always_thinks:{model}", ONCE):
+        if spec.assumed:
+            logger.warning("%s is not in the Claude model table and is assumed to think always, like the newest models; thinking=False has no effect on it", model)
+        else:
+            logger.info("%s cannot answer without thinking, so thinking=False has no effect on it; thinking='low' makes it think least", model)
+    return {"type": spec.thinking_off} if spec.thinking_off else None
+
+
+def _no_such_effort(effort: str | None, model: str) -> dict[str, Any] | None:
+    """What is sent for a word that names no effort: what keeps ``model`` from thinking, or nothing where that is not possible or not necessary."""
+    kind = claude_model_spec(model, provider_label="Anthropic").thinking_off if model else ""
+    outcome = "nothing is sent, so it thinks as it does by default" if kind is None else "leaving extended thinking off"
+    logger.warning("Unknown thinking effort %r for %s; %s. Known: %s", effort, model if model else "the request", outcome, sorted(CLAUDE_EFFORTS))
     return {"type": kind} if kind else None
 
 
@@ -150,7 +175,7 @@ def anthropic_thinking_field(thinking: bool | str | int | None, max_tokens: int,
     :func:`anthropic_thinking_request` adds alongside this fragment. ``None`` leaves the choice to the model, while ``False`` sends
     what turns thinking off where the model would think unasked.
 
-    Returns None for an effort the budget table does not know, rather than guessing: silently substituting a
+    A word that names no effort leaves reasoning off, as ``False`` does, rather than guessing: silently substituting a
     different budget than the caller asked for is worse than leaving reasoning off, because the cost shows up on the
     bill either way while the caller believes their setting took effect. The budget is carved OUT of ``max_tokens``,
     so one at or above it would leave no room for the answer and the API would reject the request; ``model`` only
@@ -161,19 +186,12 @@ def anthropic_thinking_field(thinking: bool | str | int | None, max_tokens: int,
     enabled, effort = normalize_thinking(thinking)
     if not enabled:
         return _thinking_off(model)
+    if effort is not None and effort not in CLAUDE_EFFORTS:
+        return _no_such_effort(effort, model)
     if uses_adaptive_thinking(model):
-        if effort is not None and effort not in CLAUDE_EFFORTS:
-            claude_effort(effort, model=model)  # warns
-            return None
         return {"type": "adaptive"}
     budget = thinking_budget(thinking)
-    if budget is None:
-        logger.warning(
-            "Unknown thinking effort %r for %s; leaving extended thinking off. Known: %s",
-            effort,
-            model if model else "the request",
-            sorted(THINKING_BUDGETS),
-        )
+    if budget is None:  # only for the type checker: every effort has one
         return None
     headroom = max_tokens - MIN_THINKING_BUDGET
     if headroom < MIN_THINKING_BUDGET:
@@ -204,13 +222,14 @@ def anthropic_thinking_request(thinking: bool | str | int | None, max_tokens: in
     if field is None:
         return {}
     out: dict[str, Any] = {"thinking": field}
-    if not normalize_thinking(thinking)[0]:
+    if field["type"] not in ("adaptive", "enabled"):
         return out
-    spec = claude_model_spec(model, provider_label="Anthropic")
+    spec, adaptive = claude_model_spec(model, provider_label="Anthropic"), field["type"] == "adaptive"
     levels = spec.effort_levels if spec.effort_levels else CLAUDE_EFFORT_ORDER
-    _enabled, effort = thinking_level(thinking, model, levels) if field["type"] == "adaptive" else normalize_thinking(thinking)
+    _enabled, effort = thinking_level(thinking, model, levels) if adaptive else normalize_thinking(thinking)
     level = claude_effort(effort, model=model)
-    if level is not None and spec.supports_effort:
+    # Of the models that think within a budget only Opus 4.5 takes an effort, and its row says both. One that turned out to be such a model has a wrong row.
+    if level is not None and spec.supports_effort and (adaptive or not spec.adaptive_thinking):
         out["output_config"] = {"effort": _supported_effort(level, spec.effort_levels, model)}
     return out
 

@@ -31,6 +31,7 @@ from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Dict, Mapping, Optional, Sequence, Set, Tuple, Type
 
 from ._tls import lookup_client
+from .config import clean_api_key
 from .exceptions import LLMProviderError
 
 httpx: Any
@@ -526,7 +527,7 @@ def fetch_credits(api_key: str, client: Any = None) -> Optional[Dict[str, float]
         return None
     try:
         with lookup_client(client, timeout=15.0) as http:
-            resp = http.get(f"{BASE_URL}/credits", headers={"Authorization": f"Bearer {api_key}"})
+            resp = http.get(f"{BASE_URL}/credits", headers={"Authorization": f"Bearer {clean_api_key('OpenRouter', api_key)}"})
         resp.raise_for_status()
         data = resp.json()["data"]
         total, used = float(data["total_credits"]), float(data["total_usage"])
@@ -549,7 +550,8 @@ def fetch_generation_provider(generation_id: str, api_key: str, client: Any = No
         return None
     try:
         with lookup_client(client, timeout=15.0) as http:
-            resp = http.get(f"{BASE_URL}/generation", params={"id": generation_id}, headers={"Authorization": f"Bearer {api_key}"})
+            headers = {"Authorization": f"Bearer {clean_api_key('OpenRouter', api_key)}"}
+            resp = http.get(f"{BASE_URL}/generation", params={"id": generation_id}, headers=headers)
         resp.raise_for_status()
         data = resp.json()["data"]
         provider = str(data.get("provider_name") or "")
@@ -695,7 +697,8 @@ class OpenRouterSpeech:
         max_audio_bytes: int = MAX_AUDIO_BYTES,
         max_call_s: float = MAX_CALL_S,
     ) -> None:
-        if not api_key:
+        key = clean_api_key("OpenRouter", api_key) if api_key else ""
+        if not key:
             raise ValueError("OpenRouter API key not provided")
         if client is None and httpx is None:
             raise ImportError("OpenRouterSpeech needs httpx: install the optional extra 'llm'")
@@ -708,7 +711,7 @@ class OpenRouterSpeech:
         self.max_call_s = max_call_s
         self._sleep = sleep
         self._owns_client = client is None
-        self._client = client if client is not None else httpx.Client(headers={"Authorization": f"Bearer {api_key}"}, timeout=httpx.Timeout(timeout_s, connect=10.0))
+        self._client = client if client is not None else httpx.Client(headers={"Authorization": f"Bearer {key}"}, timeout=httpx.Timeout(timeout_s, connect=10.0))
 
     def __enter__(self) -> "OpenRouterSpeech":
         """Return the client so it can be used in a with-statement."""

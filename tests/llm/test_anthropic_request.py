@@ -7,9 +7,10 @@ import logging
 import threading
 from typing import Any
 
+import numpy as np
 import pytest
 
-from pyutilz.llm import _anthropic_request
+from pyutilz.llm import _anthropic_request, _claude_models
 from pyutilz.llm._claude_models import claude_model_spec
 from pyutilz.llm.exceptions import LLMProviderError
 from tests.anthropic_server_support import MessagesServer, Reply, fails, says, told
@@ -34,6 +35,13 @@ UNTHINKING = {
 def three_attempts(monkeypatch: pytest.MonkeyPatch) -> None:
     """A defect that lets a call fail again and again shows after seconds. The policy would go on for two hours."""
     monkeypatch.setattr("pyutilz.llm._retry.MAX_RETRY_ATTEMPTS", 3)
+
+
+@pytest.fixture
+def unlisted(monkeypatch: pytest.MonkeyPatch) -> str:
+    """The name of a model that neither the table nor OpenRouter has."""
+    monkeypatch.setattr(_claude_models, "_openrouter_claude_spec", lambda _name: None)
+    return "claude-nova-9"
 
 
 def sent(monkeypatch: pytest.MonkeyPatch, model: str, prompt: str = "q", *, init: Any = None, **arguments: Any) -> dict[str, Any]:
@@ -85,6 +93,50 @@ class TestThinkingAndTemperature:
             run(twice(server.provider(monkeypatch, model)))
         assert len([record for record in caplog.records if said in record.getMessage()]) == 1
 
+    def test_a_temperature_that_is_not_sent_is_one_line_for_a_model(self, monkeypatch, caplog):
+        """Whatever number it is, and whether the model thinks or not: a program that varies them would fill its log."""
+
+        async def several(provider: Any) -> None:
+            for temperature, thinking in [(0.2, "low"), (0.3, False), (np.float32(0.4), None)]:
+                await provider.generate("q", temperature=temperature, thinking=thinking)
+
+        with caplog.at_level(logging.INFO, logger="pyutilz.llm.anthropic_provider"), MessagesServer() as server:
+            run(several(server.provider(monkeypatch, "claude-sonnet-5")))
+        assert len([text for text in caplog.messages if "takes no temperature" in text]) == 1
+
+    def test_the_numbers_of_numpy_are_sent_as_numbers(self, monkeypatch):
+        body = sent(monkeypatch, "claude-haiku-4-5", temperature=np.float32(0.25), max_tokens=np.int64(500))
+        assert (body["temperature"], body["max_tokens"]) == (0.25, 500)
+        body = sent(monkeypatch, "claude-haiku-4-5", thinking=np.int64(2000), max_tokens=np.int64(5000))
+        assert body["thinking"] == {"type": "enabled", "budget_tokens": 2000}
+
+    @pytest.mark.parametrize(
+        ("model", "off", "outcome"),
+        [
+            ("claude-sonnet-5", _DISABLED, "leaving extended thinking off"),
+            ("claude-sonnet-5-5", _BETWEEN_TOOLS, "leaving extended thinking off"),
+            ("claude-opus-5-6", None, "nothing is sent, so it thinks as it does by default"),
+            ("claude-sonnet-4-6", None, "leaving extended thinking off"),
+            ("claude-haiku-4-5", None, "leaving extended thinking off"),
+        ],
+    )
+    def test_a_word_that_names_no_effort_turns_thinking_off_where_that_is_possible(self, monkeypatch, caplog, model, off, outcome):
+        with caplog.at_level(logging.WARNING, logger="pyutilz.llm.anthropic_provider"):
+            body = sent(monkeypatch, model, thinking="hihg")
+        assert (body.get("thinking"), "output_config" in body) == (off, False)
+        (text,) = caplog.messages
+        assert text.startswith(f"Unknown thinking effort 'hihg' for {model}; {outcome}. Known: ")
+
+    def test_a_model_that_nobody_lists_is_taken_for_a_new_one_and_the_log_says_so(self, monkeypatch, caplog, unlisted):
+        """That is an assumption, unlike the same line about a model of the table, so it is a warning."""
+        with caplog.at_level(logging.WARNING, logger="pyutilz.llm.anthropic_provider"):
+            body = sent(monkeypatch, unlisted, temperature=0.2, thinking=False)
+        assert set(body) == {"model", "max_tokens", "messages", "stream"}
+        assert [record.getMessage() for record in caplog.records if record.name == "pyutilz.llm.anthropic_provider"] == [
+            f"{unlisted} is not in the Claude model table and is assumed to think always, like the newest models; thinking=False has no effect on it",
+            f"{unlisted} is not in the Claude model table and is assumed to take no temperature, like the newest models; 0.2 is not sent",
+        ]
+
     def test_the_default_temperature_of_the_api_is_left_out_without_a_word(self, monkeypatch, caplog):
         with caplog.at_level(logging.INFO, logger="pyutilz.llm.anthropic_provider"):
             assert "temperature" not in sent(monkeypatch, "claude-sonnet-5", temperature=1)
@@ -108,6 +160,36 @@ class TestTheVersionOfTheApi:
             own = server.provider(monkeypatch).client.default_headers["anthropic-version"]
         assert seen == {own}
 
+
+#: Sentences with which the API refuses adaptive thinking, or the effort that belongs to it.
+REFUSED_ADAPTIVE = [
+    "adaptive thinking is not supported on this model",
+    "This model does not support the effort parameter.",
+    "output_config.effort: Extra inputs are not permitted",
+]
+_ALWAYS_THINKS = 'Use "thinking.type.adaptive" and to minimize thinking, set "output_config.effort" to "low".'
+#: Refusals that say nothing about the kind of thinking that the request asks for: the model, what is asked of it, and the text of the API.
+REFUSED_FOR_SOMETHING_ELSE = [
+    ("claude-haiku-4-5", {"temperature": 0.2}, "prompt is too long"),
+    ("claude-haiku-4-5", {"temperature": 0.2}, "temperature: must be at most 1"),
+    ("claude-haiku-4-5", {"thinking": "high"}, '"thinking.type.adaptive" is not supported for this model.'),
+    ("claude-sonnet-5", {"thinking": False}, f'"thinking.type.disabled" is not supported for this model. {_ALWAYS_THINKS}'),
+    ("claude-sonnet-5-5", {"thinking": False}, f'"thinking.type.between_tools" is not supported for this model. {_ALWAYS_THINKS}'),
+    ("claude-opus-5", {"thinking": "high"}, f'"thinking.type.disabled" is not supported for this model. {_ALWAYS_THINKS}'),
+    (
+        "claude-opus-5",
+        {"thinking": "high"},
+        (
+            '"thinking.type.disabled" is not supported for this model. Thinking defaults to adaptive mode when not specified; '
+            'use "thinking.type.enabled" with "budget_tokens" for extended thinking.'
+        ),
+    ),
+    (
+        "claude-opus-5",
+        {"thinking": "xhigh"},
+        "output_config.effort 'xhigh' is not supported when thinking is disabled on this model. Use effort 'high' or below, or enable thinking.",
+    ),
+]
 
 REFUSED_TEMPERATURE = ["`temperature` is deprecated for this model.", "temperature is not supported with this model", "temperature: Extra inputs are not permitted"]
 
@@ -150,11 +232,23 @@ class TestWhatARefusalTeaches:
             assert run(provider.generate("q", thinking="high", max_tokens=20_000)) == "ok"
             assert [body["thinking"]["type"] for body in server.bodies] == [refused] * 4 + [accepted] * 5
 
-    @pytest.mark.parametrize("text", ["prompt is too long", "temperature: must be at most 1", '"thinking.type.adaptive" is not supported for this model.'])
-    def test_any_other_refusal_is_the_answer(self, monkeypatch, text):
-        """The last one speaks about a mode that this request was not in."""
+    @pytest.mark.parametrize("text", REFUSED_ADAPTIVE)
+    def test_a_model_that_takes_a_budget_alone_gets_no_effort_either(self, monkeypatch, unlisted, text):
+        """The next request would be refused for that, and the model could not be used at all."""
+
+        def answer(body: dict[str, Any]) -> Reply:
+            return (says("ok") if body["thinking"]["type"] == "enabled" else fails(400, "invalid_request_error", text))(body)
+
+        with MessagesServer(answer) as server:
+            provider = server.provider(monkeypatch, unlisted)
+            assert run(provider.generate("q", thinking="low", max_tokens=20_000)) == "ok"
+            assert [body["thinking"] for body in server.bodies] == [_ADAPTIVE, {"type": "enabled", "budget_tokens": 2048}]
+            assert ["output_config" in body for body in server.bodies] == [True, False]
+
+    @pytest.mark.parametrize(("model", "arguments", "text"), REFUSED_FOR_SOMETHING_ELSE)
+    def test_any_other_refusal_is_the_answer(self, monkeypatch, model, arguments, text):
         with MessagesServer(fails(400, "invalid_request_error", text)) as server:
-            outcome, _about = run(told(server.provider(monkeypatch, "claude-haiku-4-5"), temperature=0.2))
+            outcome, _about = run(told(server.provider(monkeypatch, model), max_tokens=60_000, **arguments))
             assert isinstance(outcome, LLMProviderError) and text in str(outcome)
             assert len(server.bodies) == 1
         assert not _anthropic_request._LEARNED_THINKING_MODE and not _anthropic_request._MODELS_REJECTING_TEMPERATURE
@@ -162,6 +256,15 @@ class TestWhatARefusalTeaches:
 
 class TestTheRestOfTheRequest:
     SCHEMA = {"type": "object", "properties": {"a": {"type": "integer"}}, "required": ["a"], "additionalProperties": False}
+
+    @pytest.mark.parametrize(("arguments", "thinking"), [({}, _DISABLED), ({"thinking": False}, _DISABLED), ({"thinking": None}, None), ({"thinking": "low"}, _ADAPTIVE)])
+    def test_generate_json_asks_for_what_generate_asks_for(self, monkeypatch, arguments, thinking):
+        """Unasked it left the choice to the model, which then thinks, and that is billed."""
+        with MessagesServer(says("{}")) as server:
+            run(server.provider(monkeypatch).generate_json("q", **arguments))
+            run(server.provider(monkeypatch).generate("q", **arguments))
+            first, second = server.bodies
+        assert first.get("thinking") == second.get("thinking") == thinking
 
     @pytest.mark.parametrize("wrapped", [False, True])
     def test_a_schema_goes_next_to_the_effort(self, monkeypatch, wrapped):
@@ -187,6 +290,5 @@ class TestTheRestOfTheRequest:
     def test_and_as_long_as_the_prompt_leaves_room_for(self, monkeypatch):
         count_bytes(monkeypatch)
         prompt = "x" * 120_000
-        room = 200_000 - 120_000
-        assert 20_000 < sent(monkeypatch, "claude-haiku-4-5", prompt)["max_tokens"] < room, "what is reserved for a wrong count is taken off too"
+        assert sent(monkeypatch, "claude-haiku-4-5", prompt)["max_tokens"] == 44_000, "of 200,000: the prompt can be three tenths longer than it was counted"
         assert sent(monkeypatch, "claude-haiku-4-5", prompt, max_tokens=500)["max_tokens"] == 500

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import re
 from collections.abc import Mapping
@@ -11,9 +12,10 @@ from typing import Any
 from pyutilz.dev.logginglib import ONCE, log_throttle
 from pyutilz.llm import _model_names
 from pyutilz.llm.config import get_llm_settings, resolve_api_key
-from pyutilz.llm.exceptions import LLMSafetyBlockError, LLMTruncationError
+from pyutilz.llm.exceptions import LLMSafetyBlockError, LLMTruncationError, LLMUnparseableResponseError
 from pyutilz.llm._client_errors import is_transport_error
 from pyutilz.llm._gemini_models import GEMINI_MODELS, GeminiModelSpec, gemini_model_spec, gemini_row_name, known_gemini_model, nearest_gemini_model
+from pyutilz.llm._openai_compat_http import status_is_transient, unparseable_reply
 from pyutilz.llm._retry import lazy_retry, retry_if
 from pyutilz.llm._messages import build_gemini_parts
 from pyutilz.llm._pricing import Pricing, long_context_surcharge, price_call
@@ -52,18 +54,14 @@ try:
     from google.genai.errors import ClientError as _GenaiClientError, ServerError as _GenaiServerError
 
     def _is_retryable_genai_error(exc: BaseException) -> bool:  # unused-ok: ImportError fallback stub for the real predicate above it: with google.genai absent there is nothing to classify, and the signature must mat
-        """5xx (ServerError) always retryable; ClientError only for a 429 that can clear -- other 4xx
-        (400 bad request, 401/403 auth) are permanent and must not be retried.
+        """Whether an error of the API has a status that passes. The rule is the one of all providers, see ``status_is_transient``.
 
-        A 429 whose quota is ``limit: 0`` is permanent too: measured live 2026-10-03, a free-tier key calling
+        A 429 whose quota is ``limit: 0`` is permanent: measured live 2026-10-03, a free-tier key calling
         gemini-3.1-pro-preview gets ``RESOURCE_EXHAUSTED ... generate_content_free_tier_requests, limit: 0`` with a
         five-hour ``retryDelay``, and retrying it kept the call asleep forever instead of failing it.
         """
-        if isinstance(exc, _GenaiServerError):
-            return True
-        if isinstance(exc, _GenaiClientError):
-            return getattr(exc, "code", None) == 429 and not _ZERO_QUOTA.search(str(exc))
-        return False
+        code = getattr(exc, "code", None) if isinstance(exc, (_GenaiServerError, _GenaiClientError)) else None
+        return isinstance(code, int) and status_is_transient(code) and not (code == 429 and _ZERO_QUOTA.search(str(exc)))
 except ImportError:
 
     def _is_retryable_genai_error(exc: BaseException) -> bool:  # unused-ok: ImportError fallback stub for the real predicate above it: with google.genai absent there is nothing to classify, and th
@@ -77,19 +75,24 @@ _BLOCKING_FINISH_REASONS = ("SAFETY", "BLOCK", "PROHIBITED_CONTENT", "RECITATION
 
 
 def _may_pass(exc: BaseException) -> bool:
-    """Whether a call that failed with ``exc`` may succeed when it is repeated: a status that passes, or a connection that failed.
+    """Whether a call that failed with ``exc`` may succeed when it is repeated: a status that passes, a connection that failed, or a reply without an answer.
 
     The errors of a connection come from the HTTP client that the SDK has under it, and only some of them are an ``OSError``: neither the ``ReadTimeout``
     of httpx nor a connection that the server closes, in any of the clients.
     """
-    return isinstance(exc, (OSError, asyncio.TimeoutError)) or is_transport_error(exc) or _is_retryable_genai_error(exc)
+    return isinstance(exc, (OSError, asyncio.TimeoutError, LLMUnparseableResponseError)) or is_transport_error(exc) or _is_retryable_genai_error(exc)
 
 
 async def _close_sdk_client(client: Any) -> None:
-    """Close a ``genai.Client``, whose synchronous half has connections of its own, and the HTTP client that it was given, which it leaves alone."""
+    """Close a ``genai.Client``, whose synchronous half has connections of its own, and the HTTP client that it was given, which it leaves alone.
+
+    A client that a caller has assigned has none from here.
+    """
     client.close()
     await client.aio.aclose()
-    await client.given_http_client.aclose()
+    http_client = getattr(client, "given_http_client", None)
+    if http_client is not None:
+        await http_client.aclose()
 
 
 class GeminiProvider(LLMProvider):
@@ -190,6 +193,10 @@ class GeminiProvider(LLMProvider):
             async_client_args={"ssl": tls},
         )
         client = genai.Client(api_key=self.api_key, http_options=options)
+        if getattr(client, "vertexai", False) is True:
+            # Switched on in the environment. Vertex AI has other versions, and there the SDK asks for the right one by itself.
+            client.close()
+            client = genai.Client(api_key=self.api_key, http_options=options.model_copy(update={"api_version": None}))
         client.given_http_client = http_client
         return client
 
@@ -418,6 +425,24 @@ class GeminiProvider(LLMProvider):
                 },
             )
 
+    async def _response_to(self, contents: Any, config: Any) -> Any:
+        """What the API answers to one request, as an object of the SDK.
+
+        Raises:
+            LLMUnparseableResponseError: the status is 200, but the body is empty or no JSON, such as the page of a proxy. The SDK makes a response with
+                nothing in it out of an empty one. A prompt that is blocked has a reason in its feedback, and tokens that were read.
+        """
+        try:
+            # Native async client (google-genai's own .aio surface) instead of offloading the
+            # sync client to a dedicated ThreadPoolExecutor: avoids consuming a thread-pool
+            # worker per concurrent call and integrates more naturally with asyncio cancellation.
+            response = await self.client.aio.models.generate_content(model=self.model_name, contents=contents, config=config)
+        except json.JSONDecodeError as exc:
+            raise unparseable_reply(f"Gemini returned a non-JSON body: {exc}", exc.doc) from exc
+        if not any(getattr(response, name, None) for name in ("candidates", "prompt_feedback", "usage_metadata")):
+            raise LLMUnparseableResponseError("Gemini returned a response with nothing in it", status_code=200)
+        return response
+
     @lazy_retry(retry_if(_may_pass))
     async def generate(
         self,
@@ -459,14 +484,7 @@ class GeminiProvider(LLMProvider):
             contents = build_gemini_parts(prompt, images)
             config = self._build_generate_config(budget, temperature, system, json_mode, json_schema, thinking)
 
-            # Native async client (google-genai's own .aio surface) instead of offloading the
-            # sync client to a dedicated ThreadPoolExecutor: avoids consuming a thread-pool
-            # worker per concurrent call and integrates more naturally with asyncio cancellation.
-            response = await self.client.aio.models.generate_content(
-                model=self.model_name,
-                contents=contents,
-                config=config,
-            )
+            response = await self._response_to(contents, config)
 
             if response.candidates:
                 self._last_finish_reason = str(getattr(response.candidates[0], "finish_reason", "unknown"))

@@ -186,6 +186,35 @@ def test_the_pause_that_a_server_asks_for_is_kept_inside_the_deadline(monkeypatc
 
 
 @pytest.mark.parametrize("stream", [False, True], ids=["buffered", "streamed"])
+@pytest.mark.parametrize(("wish", "calls"), [("false", 1), ("False", 1), ("true", 3), ("maybe", 3)])
+def test_a_server_that_asks_not_to_be_asked_again_is_not(monkeypatch, caplog, stream, wish, calls):
+    monkeypatch.setattr("pyutilz.llm._retry.MAX_RETRY_ATTEMPTS", 3)
+    server = Server(reply(503, {"error": {"message": "busy"}}, headers={"x-should-retry": wish}))
+    with caplog.at_level("INFO", logger="pyutilz.llm._retry"), pytest.raises(httpx.HTTPStatusError, match="busy"):
+        run(ask(server.serve(make_provider(monkeypatch, "OpenAI")), stream))
+    assert len(server.bodies) == calls
+    assert ("the server asks not to (x-should-retry: false)" in caplog.text) is (calls == 1)
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["buffered", "streamed"])
+@pytest.mark.parametrize(
+    ("error", "words", "calls"),
+    [
+        ("UnsupportedProtocol", "Request URL is missing an 'http://' or 'https://' protocol.", 1),
+        ("LocalProtocolError", "Illegal header value b'x'", 1),
+        ("ConnectError", "refused", 3),
+    ],
+)
+def test_a_request_that_can_never_go_out_is_not_tried_again(monkeypatch, stream, error, words, calls):
+    monkeypatch.setattr("pyutilz.llm._retry.MAX_RETRY_ATTEMPTS", 3)
+    server = Server(getattr(httpx, error)(words))
+    with pytest.raises(LLMProviderError) as caught:
+        run(ask(server.serve(make_provider(monkeypatch, "OpenAI")), stream))
+    assert isinstance(caught.value, getattr(httpx, error))
+    assert len(server.bodies) == calls
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["buffered", "streamed"])
 def test_an_empty_account_has_a_grace_period(monkeypatch, clock, stream):
     began = clock.now
     server = Server(reply(402, {"error": {"message": "no credit"}}))

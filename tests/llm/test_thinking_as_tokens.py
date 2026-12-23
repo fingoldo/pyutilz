@@ -8,6 +8,7 @@ from __future__ import annotations
 import logging
 from typing import Any
 
+import numpy as np
 import pytest
 
 from pyutilz.dev.logginglib import reset_log_throttles
@@ -79,6 +80,19 @@ def test_what_the_request_says(monkeypatch: pytest.MonkeyPatch, name: str, think
     assert {key: value for key, value in body.items() if key in ("thinking", "reasoning", "reasoning_effort")} == _FIELDS[name][thinking]
 
 
+@pytest.mark.parametrize("number", [np.int64(1_500), np.uint16(1_500)], ids=["int64", "uint16"])
+@pytest.mark.parametrize("name", list(_FIELDS))
+def test_a_whole_number_of_numpy_is_a_number_too(monkeypatch: pytest.MonkeyPatch, name: str, number: Any) -> None:
+    """It is no `int`, so it counted as an unknown level: thinking was off, or the request could not be written as JSON."""
+    VirtualTime(monkeypatch)
+    server = Server(answer({"content": "ok"}))
+
+    assert run(ask(server.serve(make_provider(monkeypatch, name)), False, thinking=number)) == "ok"
+
+    (body,) = server.bodies
+    assert {key: value for key, value in body.items() if key in ("thinking", "reasoning", "reasoning_effort")} == _FIELDS[name][1_500]
+
+
 @pytest.mark.parametrize("name", list(_FIELDS))
 def test_a_level_in_place_of_the_number_is_said_once(monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, name: str) -> None:
     VirtualTime(monkeypatch)
@@ -147,8 +161,9 @@ def test_anthropic(model: str, thinking: Any, max_tokens: int, expected: dict[st
 )
 def test_claude_code_gets_both(thinking: Any, effort: str | None, tokens: int) -> None:
     """The command line takes an effort, for the models that think adaptively, and its environment a number, for the others."""
-    assert claude_code_effort(thinking) == effort
-    assert claude_code_thinking_tokens(thinking) == tokens
+    for same in [thinking, np.int64(thinking)] if type(thinking) is int else [thinking]:
+        assert claude_code_effort(same) == effort
+        assert claude_code_thinking_tokens(same) == tokens
 
 
 @pytest.mark.parametrize(

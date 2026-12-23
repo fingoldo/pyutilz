@@ -908,7 +908,7 @@ class LLMProvider(ABC):
         from pyutilz.llm.token_counter import count_tokens
 
         status = status_of(exc)
-        if status is not None and status >= 400 and not status_is_transient(status):
+        if status is not None and status >= 300 and not status_is_transient(status):
             raise_provider_error(exc)
         name = self._provider_display_name
         if log_throttle(f"llm.count_tokens:{name}", ONCE):

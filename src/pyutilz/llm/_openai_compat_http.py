@@ -290,6 +290,11 @@ def _is_retryable_http_error(exc: BaseException) -> bool:
     return is_transport_error(exc)
 
 
+def unparseable_reply(what: str, body: str, status: int = 200) -> LLMUnparseableResponseError:
+    """The error for a reply that is not what the API promises: ``what`` it is, and how its ``body`` begins."""
+    return LLMUnparseableResponseError(f"{what}; it begins with: {log_excerpt(body, 100)}", status_code=status, body_excerpt=body[:500])
+
+
 def parse_response_envelope(resp: Any, provider_name: str) -> dict[str, Any]:
     """`resp.json()` as a dict, or `LLMUnparseableResponseError` so the retry decorator can see it.
 
@@ -308,11 +313,7 @@ def parse_response_envelope(resp: Any, provider_name: str) -> dict[str, Any]:
     try:
         data = resp.json()
     except (ValueError, _JSONDecodeError) as exc:
-        raise LLMUnparseableResponseError(
-            f"{provider_name} returned a non-JSON body with status {resp.status_code}: {exc}; it begins with: {log_excerpt(body, 100)}",
-            status_code=resp.status_code,
-            body_excerpt=body[:500],
-        ) from exc
+        raise unparseable_reply(f"{provider_name} returned a non-JSON body with status {resp.status_code}: {exc}", body, resp.status_code) from exc
     if not isinstance(data, dict):
         raise LLMUnparseableResponseError(
             f"{provider_name} returned JSON of type {type(data).__name__}, not the expected object",

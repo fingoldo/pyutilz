@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import ssl
 from typing import Any
 
 import pytest
@@ -11,6 +12,7 @@ from pyutilz.llm.anthropic_provider import AnthropicProvider, anthropic_thinking
 from pyutilz.llm.exceptions import LLMProviderError
 from tests.anthropic_server_support import MessagesServer, fails, says
 from tests.llm_server_support import run
+from tests.token_encoding_support import count_bytes
 
 
 class TestTheThinkingFields:
@@ -99,11 +101,28 @@ class TestTokenCounts:
         assert asked.body == {"model": "claude-sonnet-5", "messages": [{"role": "user", "content": "hello"}], "system": "be brief"}
 
     def test_a_refusal_is_raised_and_an_outage_is_bridged(self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
+        count_bytes(monkeypatch)
         with MessagesServer() as server:
             provider = server.provider(monkeypatch)
             server.instead["count_tokens"] = [fails(404, "not_found_error", "model: claude-x"), fails(529, "overloaded_error")]
             with pytest.raises(LLMProviderError, match="model: claude-x"):
                 run(provider.count_tokens("hello"))
             with caplog.at_level(logging.WARNING):
-                assert run(provider.count_tokens("hello world")) > 0
+                assert run(provider.count_tokens("hello world")) == len("hello world")
         assert any("falling back" in record.getMessage() for record in caplog.records)
+
+
+def test_every_client_shares_the_certificates_that_are_read_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    """That is most of the time that making a client takes, and every event loop makes one."""
+    with MessagesServer() as server:
+        provider = server.provider(monkeypatch)
+    reads = []
+    real = ssl.SSLContext.load_verify_locations
+
+    def counting(self: ssl.SSLContext, *args: Any, **kwargs: Any) -> None:
+        reads.append(args or kwargs)
+        real(self, *args, **kwargs)
+
+    monkeypatch.setattr(ssl.SSLContext, "load_verify_locations", counting)
+    assert provider._new_client() is not provider.client
+    assert reads == []

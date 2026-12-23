@@ -1,5 +1,7 @@
 """Behaviour of the lazily-built tenacity policy in ``pyutilz.llm._retry``."""
 
+from __future__ import annotations
+
 import pytest
 from tenacity import stop_after_attempt, wait_fixed
 
@@ -74,6 +76,29 @@ def test_retry_property_exposes_the_tenacity_retrying_object():
             return 1
 
     assert Client().method.retry.stop.max_attempt_number == 7
+
+
+@pytest.mark.parametrize(("left", "calls"), [(None, 4), (0.0, 1), (12.0, 3), (1000.0, 4)], ids=["no deadline", "none left", "for two pauses", "enough"])
+def test_no_attempt_but_the_first_starts_after_the_deadline_of_the_caller(monkeypatch, left, calls):
+    """A method that takes ``until`` has a caller with a time of its own. The pauses here are of five seconds."""
+    from pyutilz.llm import _retry
+
+    now = [1000.0]
+    monkeypatch.setattr("time.monotonic", lambda: now[0])
+    monkeypatch.setattr(_retry, "MAX_RETRY_ATTEMPTS", 4)
+    attempts = []
+
+    def sleep(seconds: float) -> None:
+        now[0] += seconds
+
+    @lazy_retry(lambda: {"stop": _retry._stop_policy, "wait": wait_fixed(5), "sleep": sleep, "reraise": True})
+    def always_fails(*, until: float | None) -> None:
+        attempts.append(now[0])
+        raise ValueError("busy")
+
+    with pytest.raises(ValueError, match="busy"):
+        always_fails(until=None if left is None else now[0] + left)
+    assert len(attempts) == calls
 
 
 @pytest.mark.parametrize("cap, given_up", [(4, [False, False, False, True, True]), (0, [False] * 5)])

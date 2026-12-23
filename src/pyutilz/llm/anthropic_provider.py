@@ -5,12 +5,22 @@ What goes into a request is in ``_anthropic_request``, how a reply is read in ``
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import Mapping
 from typing import Any, ClassVar
 
 from pyutilz.llm.config import get_llm_settings, resolve_api_key
-from pyutilz.llm._anthropic_answer import StreamedMessage, answer_text, may_pass, message_texts, plain, tokens_used
+from pyutilz.llm._anthropic_answer import (
+    StreamedMessage,
+    answer_text,
+    is_streamed,
+    may_pass,
+    message_in_one_piece,
+    message_texts,
+    plain,
+    tokens_used,
+)
 from pyutilz.llm._anthropic_batches import MessageBatchesMixin
 from pyutilz.llm._anthropic_request import (
     _LEARNED_THINKING_MODE as _LEARNED_THINKING_MODE,
@@ -33,9 +43,21 @@ from pyutilz.llm.exceptions import LLMStreamInterruptedError
 logger = logging.getLogger(__name__)
 
 
+#: How long a stream may take to end once the model has said why it stopped. Reading it to its end keeps the connection for the next request.
+_SECONDS_AFTER_THE_ANSWER = 0.5
+
+
 async def _close_sdk_client(client: Any) -> None:
     """Close an ``anthropic.AsyncAnthropic``."""
     await client.close()
+
+
+async def _next_event(events: Any) -> Any:
+    """The next event of a stream, None at its end."""
+    try:
+        return await events.__anext__()
+    except StopAsyncIteration:
+        return None
 
 
 class AnthropicProvider(MessageBatchesMixin, LLMProvider):
@@ -88,6 +110,8 @@ class AnthropicProvider(MessageBatchesMixin, LLMProvider):
     last_thinking_tokens_estimated: PerCallAttr = PerCallAttr(lambda: False)
     # The refusal details the API attaches to `stop_reason == "refusal"` (`{"type", "category"}`), else None.
     last_stop_details: PerCallAttr = PerCallAttr(lambda: None)
+    # How many answers broke off in the middle. They are in the totals of the session: what a caller has paid for does not depend on what became of it.
+    _interrupted_calls = 0
     # Response-scoped, same reasoning as every attribute above (audit F32).
     last_rate_limits: PerCallAttr = PerCallAttr(dict)
     last_organization_id: PerCallAttr = PerCallAttr(lambda: None)
@@ -143,7 +167,8 @@ class AnthropicProvider(MessageBatchesMixin, LLMProvider):
         # default (2 internal retries) multiplied every tenacity attempt, so a sustained 529
         # produced several times the upstream calls PYUTILZ_LLM_MAX_RETRIES documents. An explicit
         # timeout replaces the SDK default, matching every other provider's pinned timeout.
-        http_client = anthropic.DefaultAsyncHttpxClient(verify=tls_context())
+        # No redirect is followed: the host that it names would get the prompt, and before 2.0 of the SDK the key as well.
+        http_client = anthropic.DefaultAsyncHttpxClient(verify=tls_context(), follow_redirects=False)
         return anthropic.AsyncAnthropic(api_key=self.api_key, max_retries=0, timeout=self._request_timeout_seconds, http_client=http_client)
 
     @property
@@ -272,8 +297,8 @@ class AnthropicProvider(MessageBatchesMixin, LLMProvider):
         json_schema: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """The request for one set of ``generate``'s arguments. A batch builds its requests here too, so an item of it is what the single call would send."""
-        # The API requires ``max_tokens``. The ceiling of the model is a documented value, no number of ours.
-        wanted = self.max_output_tokens if max_tokens is None or max_tokens <= 0 else max_tokens
+        # The API requires ``max_tokens``. The ceiling of the model is a documented value, no number of ours. JSON does not take the integers of numpy.
+        wanted = self.max_output_tokens if max_tokens is None or max_tokens <= 0 else int(max_tokens)
         fitted = self.fit_max_tokens_to_context(wanted, prompt, system)
         return message_fields(
             self.model, prompt, wanted if fitted is None else fitted,
@@ -297,23 +322,57 @@ class AnthropicProvider(MessageBatchesMixin, LLMProvider):
         return await self._create(self._request_fields(**question))
 
     async def _create(self, fields: dict[str, Any]) -> dict[str, Any]:
-        """One request, and the whole message that it streams back. The headers of the reply carry the rate limits and the id of the organization."""
+        """One request, and the whole message that it streams back. The headers of the reply carry the rate limits and the id of the organization.
+
+        The answer is there, and paid for, as soon as the model has said why it stopped. What goes wrong with the connection after that is no failure.
+        """
         message = StreamedMessage()
-        async with await self.client.messages.create(**sdk_arguments(fields), stream=True, timeout=self._long_timeout) as events:
-            self._capture_response_headers(events.response.headers)
-            try:
-                async for event in events:
-                    message.add(plain(event))
-            except ValueError as exc:
-                raise self._broken_off(message, f"an event of it cannot be read ({exc})") from exc
-        if not message.complete:
-            raise self._broken_off(message, "it ended without a stop reason")
+        try:
+            async with await self.client.messages.create(**sdk_arguments(fields), stream=True, timeout=self._long_timeout) as events:
+                self._capture_response_headers(events.response.headers)
+                if not is_streamed(events.response):
+                    return await message_in_one_piece(events.response)
+                await self._read_events(events, message)
+            if not message.complete:
+                raise self._broken_off(message, "it ended without a stop reason")
+        except (Exception, asyncio.CancelledError) as exc:
+            if not message.complete or isinstance(exc, asyncio.CancelledError):
+                self._note_failed_attempt(exc, message)
+                raise
+            logger.debug("The end of the stream after Anthropic's whole answer is missing (%s: %s)", type(exc).__name__, exc)
         return message.message()
+
+    async def _read_events(self, events: Any, message: StreamedMessage) -> None:
+        """Take the events of a stream into ``message``. Some servers keep the connection open after the last one, so nobody waits for long then."""
+        reading = events.__aiter__()
+        try:
+            while True:
+                following = _next_event(reading)
+                event = await (asyncio.wait_for(following, _SECONDS_AFTER_THE_ANSWER) if message.complete else following)
+                if event is None:
+                    return
+                message.add(plain(event))
+        except ValueError as exc:
+            raise self._broken_off(message, f"an event of it cannot be read ({exc})") from exc
 
     @staticmethod
     def _broken_off(message: StreamedMessage, how: str) -> LLMStreamInterruptedError:
         """The error for a stream that did not come to its end. What has arrived is no answer, but the caller has paid for it."""
         return LLMStreamInterruptedError(f"The stream of Anthropic's answer broke off: {how}", partial_text="".join(message_texts(message.message())))
+
+    def _note_failed_attempt(self, exc: BaseException, message: StreamedMessage) -> None:
+        """Keep what a failed request tells all the same: the limits in the headers of a refusal, and what an answer has cost that broke off.
+
+        Such an answer counts as a call, and the error gets its text as ``partial_text``.
+        """
+        response = getattr(exc, "response", None)
+        if response is not None:
+            self._capture_response_headers(response.headers)
+        begun = message.begun()
+        if begun is not None:
+            self._account(begun)
+            self._interrupted_calls += 1
+            exc.__dict__.setdefault("partial_text", "".join(message_texts(begun)))
 
     def _account(self, message: dict[str, Any]) -> None:
         """Keep what ``message`` has cost and why it ended: for this call in the ``last_*`` attributes, for the session in the totals."""
@@ -341,11 +400,26 @@ class AnthropicProvider(MessageBatchesMixin, LLMProvider):
             self._long_context_surcharge_usd += surcharge
             self._long_context_calls += 1
 
-    # generate_json is inherited: LLMProvider's forwards images, thinking and json_schema to generate() exactly as the
-    # override that used to live here did (the code audit flagged the two bodies as duplicates).
+    async def generate_json(
+        self,
+        prompt: str,
+        system: str | None = None,
+        temperature: float | None = 0.3,
+        max_tokens: int = 0,
+        images: list[str] | None = None,
+        thinking: bool | str | int | None = False,
+        *,
+        json_schema: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Generate structured JSON output, see ``LLMProvider.generate_json``.
+
+        ``thinking`` means what it means for ``generate``: None leaves the choice to the model, and False, the default, turns it off. The inherited method
+        takes None for "not given" and does not pass it on, so None would turn thinking off here.
+        """
+        return await self._generate_json_via(prompt, system, temperature, max_tokens, images=images, thinking=thinking, json_schema=json_schema)
 
     def _capture_response_headers(self, headers: Any) -> None:
-        """Snapshot rate-limit headers + org id from the latest response.
+        """Snapshot rate-limit headers + org id from the latest response, that of a refusal included.
 
         ``check_account_limits()`` reads from this snapshot rather than
         raising NotImplementedError when at least one call has been made.
@@ -431,15 +505,15 @@ class AnthropicProvider(MessageBatchesMixin, LLMProvider):
             out["organization_id"] = org
         return out
 
-    def _rates(self, prompt_tokens: int = 0) -> Pricing:
-        """The prices of a request whose whole prompt has ``prompt_tokens`` tokens, the cached ones included.
+    def _rates(self, prompt_tokens: int = 0, spec: ClaudeModelSpec | None = None) -> Pricing:
+        """The prices of a request whose whole prompt has ``prompt_tokens`` tokens, the cached ones included: of ``spec``, by default this model.
 
         Cache writes bill 1.25x input (5-minute) or 2x (1-hour); cache reads bill the model's own multiplier: 0.1x on most models, 0.05x on
         Opus and Sonnet from 5.5 on, 0.025x on Fable and Mythos from 5.1 on (https://platform.claude.com/docs/en/about-claude/pricing). A flat 0.10
         overstated a cached Fable 5.1 session's reads fourfold. Haiku 5.5 has dearer rates for a long prompt; the other models bill the full
         1M window at the same ones (pricing page, 2026-12-23).
         """
-        spec = self._spec
+        spec = self._spec if spec is None else spec
         rate_in, rate_out = spec.input_per_1m, spec.output_per_1m
         reads, writes = rate_in * spec.cache_read_multiplier, rate_in * CACHE_WRITE_5M_MULT
         tier = spec.long_prompt
@@ -465,20 +539,23 @@ class AnthropicProvider(MessageBatchesMixin, LLMProvider):
         input_cost, output_cost = price_call(rates, prompt, output_tokens, cache_read=cache_read, cache_write=cache_write_5m)
         return input_cost + cache_write_1h * rates.input * CACHE_WRITE_1H_MULT / 1_000_000, output_cost
 
-    def _message_cost_usd(self, used: dict[str, Any]) -> tuple[float, float]:
-        """What one message has cost in USD, and how much of that is there only because its prompt is a long one."""
+    def _message_cost_usd(self, used: dict[str, Any], spec: ClaudeModelSpec | None = None) -> tuple[float, float]:
+        """What one message has cost in USD, and how much of that is there only because its prompt is a long one. ``spec``: the model, if it is another one."""
         one_hour = used["cache_creation_1h_input_tokens"]
         counts = (used["input_tokens"], used["output_tokens"], used["cache_creation_input_tokens"] - one_hour, one_hour, used["cache_read_input_tokens"])
         prompt = used["input_tokens"] + used["cache_creation_input_tokens"] + used["cache_read_input_tokens"]
-        cost = sum(self._cost_usd(*counts, rates=self._rates(prompt)))
-        return cost, cost - sum(self._cost_usd(*counts))
+        cost = sum(self._cost_usd(*counts, rates=self._rates(prompt, spec)))
+        return cost, cost - sum(self._cost_usd(*counts, rates=self._rates(spec=spec)))
 
     def estimate_cost(self, input_tokens: int, output_tokens: int) -> float:
         """Estimate cost in USD (cache-miss pricing), at the rates for a long prompt where the model has them."""
         return sum(price_call(self._rates(input_tokens), input_tokens, output_tokens))
 
     def get_session_cost(self) -> dict[str, Any]:
-        """Return cumulative usage including cache + thinking accounting (see ``_rates`` for the rates)."""
+        """Return cumulative usage including cache + thinking accounting (see ``_rates`` for the rates).
+
+        ``interrupted_calls``: how many of the ``calls`` broke off in the middle of the answer. The count of their output is estimated from the text that came.
+        """
         total_input = getattr(self, "total_input_tokens", 0)
         total_output = getattr(self, "total_output_tokens", 0)
         creation = getattr(self, "total_cache_creation_input_tokens", 0)
@@ -489,6 +566,7 @@ class AnthropicProvider(MessageBatchesMixin, LLMProvider):
         surcharge = getattr(self, "_long_context_surcharge_usd", 0.0)
         return {
             "calls": getattr(self, "_call_count", 0),
+            "interrupted_calls": self._interrupted_calls,
             "prompt_tokens": total_input,
             "completion_tokens": total_output,
             "thinking_tokens": getattr(self, "total_thinking_tokens", 0),

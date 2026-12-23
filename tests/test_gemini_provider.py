@@ -99,10 +99,11 @@ class TestIsRetryableGenaiError:
     def test_connection_style_errors_not_classified_here(self):
         assert _is_retryable_genai_error(ConnectionError("x")) is False
 
-    def test_server_error_always_retryable(self):
+    def test_server_error_retryable(self):
         errors = pytest.importorskip("google.genai.errors")
 
         err = errors.ServerError.__new__(errors.ServerError)
+        err.code = 503
         assert _is_retryable_genai_error(err) is True
 
     def test_client_error_429_retryable(self):
@@ -168,7 +169,8 @@ class TestGenerate:
     async def test_no_candidates_sets_unknown_finish_reason_then_empty_text_blocks(self):
         p = _make_provider()
         p.client = MagicMock()
-        p.client.aio.models.generate_content = AsyncMock(return_value=self._response(text="", candidates=False))
+        usage = SimpleNamespace(prompt_token_count=10, candidates_token_count=None, thoughts_token_count=None, cached_content_token_count=None)
+        p.client.aio.models.generate_content = AsyncMock(return_value=self._response(text="", usage=usage, candidates=False))
         with pytest.raises(LLMSafetyBlockError):
             await p.generate("prompt")
         assert p._last_finish_reason == "unknown"

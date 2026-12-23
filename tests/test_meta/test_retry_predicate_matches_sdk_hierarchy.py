@@ -32,8 +32,10 @@ def test_anthropic_retry_classes_exist_and_status_code_predicate_holds():
         assert may_pass(error) is passes, f"an anthropic.APIStatusError for HTTP {status} is taken for {'a permanent' if passes else 'a passing'} failure"
     siblings = [cls for cls in vars(anthropic).values() if isinstance(cls, type) and issubclass(cls, anthropic.APIStatusError)]
     assert anthropic.RateLimitError in siblings, "anthropic.RateLimitError is no APIStatusError any more, so may_pass does not see its status"
-    for name in ("APIConnectionError", "APITimeoutError"):
-        assert may_pass(getattr(anthropic, name)(request=request)), f"anthropic.{name} is not taken for a connection that failed"
+    for name, cause in {"APIConnectionError": httpx.ConnectError("refused"), "APITimeoutError": httpx.ReadTimeout("silent")}.items():
+        failed = getattr(anthropic, name)(request=request)
+        failed.__cause__ = cause  # as the SDK has it. Without one the error says that the request cannot be sent, see _anthropic_answer.never_goes_out
+        assert may_pass(failed), f"anthropic.{name} is not taken for a connection that failed"
 
 
 def test_gemini_retryable_error_classes_exist_in_installed_sdk():
@@ -48,16 +50,9 @@ def test_gemini_retryable_error_classes_exist_in_installed_sdk():
 
     from pyutilz.llm.gemini_provider import _is_retryable_genai_error
 
-    server_err = errors_mod.ServerError.__new__(errors_mod.ServerError)
-    assert _is_retryable_genai_error(server_err) is True, "ServerError must always be retryable"
-
-    client_err_429 = errors_mod.ClientError.__new__(errors_mod.ClientError)
-    client_err_429.code = 429
-    assert _is_retryable_genai_error(client_err_429) is True, "ClientError with code=429 (rate limit) must be retryable"
-
-    client_err_400 = errors_mod.ClientError.__new__(errors_mod.ClientError)
-    client_err_400.code = 400
-    assert _is_retryable_genai_error(client_err_400) is False, "ClientError with code=400 (bad request) must NOT be retryable"
+    for name, status, passes in (("ServerError", 503, True), ("ServerError", 501, False), ("ClientError", 429, True), ("ClientError", 400, False)):
+        error = getattr(errors_mod, name)(status, {"error": {"code": status, "message": "x", "status": "y"}})
+        assert _is_retryable_genai_error(error) is passes, f"a {name} for HTTP {status} is taken for {'a permanent' if passes else 'a passing'} failure"
 
 
 def test_redis_authentication_error_is_a_connection_error_subclass():

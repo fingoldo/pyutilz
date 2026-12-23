@@ -102,6 +102,7 @@ class TestMaxRetryAttemptsEnvFallback:
         state.outcome.exception.return_value = ValueError("transient")
         state.seconds_since_start = 3600
         state.attempt_number = 20
+        state.kwargs = {}
         assert shared._STOP(state) is False
 
 
@@ -243,6 +244,7 @@ class TestBillingPausesGetAGraceWindow:
         state.outcome.exception.return_value = _HttpError(status_code)
         state.seconds_since_start = elapsed
         state.attempt_number = attempt
+        state.kwargs = {}
         return state
 
     def test_a_402_inside_the_window_keeps_retrying(self):

@@ -90,6 +90,14 @@ class TestEveryOverrideAcceptsIt:
             parameter = inspect.signature(cls.generate_json).parameters["thinking"]
             assert parameter.default is None, f"{cls.__name__} makes it mandatory"
 
+    def test_the_default_means_what_it_means_in_generate(self):
+        """None is not passed on by the shared method, so there the default of `generate` counts. A provider with a method of its own
+        has to have the same one: the choice of the model where `generate` turns thinking off is another price for the same question."""
+        from pyutilz.llm.anthropic_provider import AnthropicProvider
+
+        defaults = [inspect.signature(getattr(AnthropicProvider, name)).parameters["thinking"].default for name in ("generate", "generate_json")]
+        assert defaults == [False, False]
+
     def test_images_still_precedes_it_so_positional_callers_are_unbroken(self):
         """`images` was the fifth parameter before this change and has to stay there."""
         for cls in self._overrides():

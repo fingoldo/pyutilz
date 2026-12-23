@@ -11,9 +11,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Default models: `gemini-3.5-flash-lite` for `GeminiProvider`, `gpt-6-luna` for `OpenAIProvider` and `OpenRouterProvider`; the vendors switched the earlier ones off or will do so in January 2027.
 - `XAIProvider.max_output_tokens` is None, because xAI sets no such limit; it said 30,000.
-- `AnthropicProvider` turns thinking off for `thinking=False`, its default, also on Sonnet 5, Sonnet 5.5, Opus 5 and Haiku 5.5, which thought nevertheless; `None` leaves the choice to the model.
+- `AnthropicProvider` turns thinking off for `thinking=False`, its default, and for an unknown word, also on Sonnet 5, Sonnet 5.5, Opus 5 and Haiku 5.5, which thought nevertheless; `None` leaves the choice to the model.
 - `AnthropicProvider` sends a `temperature` only to models that take one, up to Claude 4.6, and not while they think.
-- `GeminiProvider` does not follow a redirect any more, because the API key went along to the other address.
+- `AnthropicProvider` and `GeminiProvider` do not follow a redirect any more, because the API key went along to the other address.
+- `AnthropicProvider` and `GeminiProvider` repeat the HTTP errors that the other LLM providers repeat: 402 for five minutes, 408, 409, 425, 429 and 5xx but 501 and 505.
+- LLM providers do not send a request again when the server forbids it with `x-should-retry: false`.
+- An answer of `AnthropicProvider` without any text raises `LLMProviderError`; it came back as an empty text.
+- Without `max_tokens`, `AnthropicProvider` lets an answer be as long as the model can make it; it allowed 21,000 tokens.
+- A Claude model that no list has counts as one of the newest, with a window of 1,000,000 tokens and without a `temperature`; its window was 200,000.
+- `AnthropicProvider.generate_message_batch` gives each `id` back as it was passed; it turned numbers into texts.
+- `AnthropicProvider.generate_message_batch` reports a request without a `prompt`, or one that cannot be sent, in its `error` and sends the others; it raised and sent none.
+- `AnthropicProvider.generate_message_batch` waits for 26 hours at most, and `timeout` covers the whole call; only the pauses between its questions counted.
+- `anthropic_thinking_field` and `anthropic_thinking_request` return the field that turns thinking off for a model that thinks by itself; they returned nothing.
 - LLM providers take `thinking=<int>` as a number of tokens, or as the nearest level where the API has only levels; most ignored the number.
 - `count_tokens` of `AnthropicProvider` and `GeminiProvider` raises when the API refuses for good, for example a wrong key; it returned an estimate.
 - `route_fingerprint()` of `XAIProvider` with live search and of `GeminiProvider` with cached content or several candidates changes; it equalled that of the plain provider.
@@ -80,7 +89,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `OpenAIProvider`, `GeminiProvider` and `XAIProvider` warn once when the vendor has announced that it switches the model off.
 - `AnthropicProvider.collect_message_batch` gets the answers of a message batch by its id, which is in the log and in every error.
-- Prices and limits of Claude Fable 5.2, Mythos 5.2, Opus 5.6, Sonnet 5.6, Sonnet 5.5 and Haiku 5.5, whose long prompts cost five times as much.
+- Prices and limits of Claude Fable 5.2, Mythos 5.2, Mythos Preview, Opus 5.6, Sonnet 3, 3.5, 5.5 and 5.6, and Haiku 5.5, whose long prompts cost five times as much.
+- `get_session_cost()["interrupted_calls"]` of `AnthropicProvider`: answers that broke off. Anthropic bills them, so the cost holds an estimate of each.
 - `pyutilz.llm.__all__` lists the speech client and `fetch_generation_metadata`, so `from pyutilz.llm import *` binds them.
 - Errors and retry warnings of OpenAI-compatible LLM providers name the reason that the server gave, with secrets masked.
 - `get_session_cost()["calls_without_usage"]` of OpenAI-compatible LLM providers: answers without token counts, which the totals do not include.
@@ -162,8 +172,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `AnthropicProvider.generate_message_batch` survives a failed poll, sends refused requests again and reports an answer without text as an error.
 - `AnthropicProvider` raises `JSONParsingError` when the answer does not follow the schema; it returned the text.
 - `AnthropicProvider` fails at once when the monthly spend limit is reached; it repeated the request for up to two hours.
-- Claude models with `[1m]`, `global.` or `us-gov.` in their name get their own price and limits, not those of an unknown model.
-- `max_concurrent` above 100 has an effect in OpenAI-compatible LLM providers; they opened no more than 100 connections.
+- Claude names with `[1m]`, `global.`, `us-gov.`, a dot (`claude-sonnet-4.6`) or the version first get their own price and limits, not those of an unknown model.
+- Claude names of a regional endpoint, such as `us.anthropic.claude-sonnet-4-6`, cost 10 % more from the 4.5 models on, and 20 % more in AWS GovCloud, as the clouds charge.
+- `AnthropicProvider` goes on trying when connecting takes too long; after three times it gave up, as if the model were silent.
+- `GeminiProvider` waits as long as Google asks for in the body of a 429 (`retryDelay`); it asked again after five seconds.
+- `GeminiProvider` asks again when an empty reply or a web page comes in place of the answer; it raised a safety block or `JSONDecodeError`.
+- `max_concurrent` above 100 has an effect in `GeminiProvider` and the OpenAI-compatible LLM providers; they opened no more than 100 connections.
 - `thinking=` values that a Gemini model does not take (`max` on 2.5 Flash, `medium` on 3 Pro) become the nearest one it takes; the API refused them.
 - LLM token counts take `<|endoftext|>` and other special tokens in a text as plain text; the call failed with `ValueError`.
 - Counting the tokens of 100,000 equal characters no longer blocks an LLM call for seconds, nor does a million crash it.
@@ -184,7 +198,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `XAIProvider.generate` takes `tools`, `tool_choice` and `extra_body` like the other providers.
 - `last_json_schema_applied` is False after an answer that came without the schema because the request had to be repeated.
 - Session costs include the tokens of a stream that failed.
-- An LLM key with a line break at its end works; every request with it failed and was repeated for hours.
+- An LLM key with a line break at its end works, and one with a line break inside is refused at once; their requests failed and were repeated for hours.
 - The file named by `PYUTILZ_LLM_ENV_FILE` may begin with a byte order mark; the key in its first line was not found.
 - A misspelled or `nan` number in a `PYUTILZ_` variable gives a warning and the default; it broke an import or switched a limit off.
 - `core.image.get_image_properties` leaves the info of an opened image alone, and always puts Pillow's switch for truncated images back.

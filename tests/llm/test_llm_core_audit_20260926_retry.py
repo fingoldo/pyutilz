@@ -11,6 +11,50 @@ def _state(exc: BaseException, elapsed: float, attempt: int) -> SimpleNamespace:
     return SimpleNamespace(outcome=SimpleNamespace(exception=lambda: exc), seconds_since_start=elapsed, attempt_number=attempt)
 
 
+def _refused(headers=None, details=None) -> Exception:
+    error = Exception("429")
+    error.response = SimpleNamespace(headers=headers or {})
+    error.details = details
+    return error
+
+
+def _retry_info(delay) -> dict:
+    return {"error": {"code": 429, "details": [{"@type": "type.googleapis.com/google.rpc.Help"}, {"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": delay}]}}
+
+
+class TestRequestedPause:
+    @pytest.mark.parametrize(
+        ("error", "seconds"),
+        [
+            (_refused({"retry-after": "7"}), 7.0),
+            (_refused({"retry-after-ms": "1500"}), 1.5),
+            (_refused(details=_retry_info("13s")), 13.0),
+            (_refused(details=_retry_info("13.482s")), 13.482),
+            (_refused({"retry-after": "7"}, _retry_info("13s")), 7.0),
+            (_refused(details=_retry_info("soon")), None),
+            (_refused(details=_retry_info(None)), None),
+            (_refused(details=_retry_info("-5s")), None),
+            (Exception("no reply at all"), None),
+            (None, None),
+        ],
+        ids=["header", "milliseconds", "body", "fraction", "header before body", "words", "null", "negative", "no reply", "no error"],
+    )
+    def test_the_header_counts_and_else_the_body(self, error, seconds):
+        from pyutilz.llm._retry import requested_pause
+
+        assert requested_pause(error) == seconds
+
+    @pytest.mark.parametrize(
+        "details",
+        [None, "busy", [], {}, {"error": "busy"}, {"error": ["busy"]}, {"error": {}}, {"error": {"details": "busy"}}, {"error": {"details": ["busy", None, {}]}}],
+        ids=str,
+    )
+    def test_a_body_of_another_form_names_no_pause(self, details):
+        from pyutilz.llm._retry import requested_pause
+
+        assert requested_pause(_refused(details=details)) is None
+
+
 class TestCallDeadline:
     def test_deadline_stops_retries(self, monkeypatch):
         from pyutilz.llm import _retry
@@ -55,6 +99,24 @@ class TestCallDeadline:
         assert _is_read_timeout(TimeoutError()) is True
         assert _is_read_timeout(ConnectTimeout()) is False
         assert _is_read_timeout(None) is False
+
+    @pytest.mark.parametrize(
+        ("cause", "waited_for_the_model"),
+        [("ReadTimeout", True), (None, True), ("ConnectTimeout", False), ("PoolTimeout", False), ("WriteTimeout", False)],
+    )
+    def test_the_one_timeout_of_an_sdk_is_judged_by_its_cause(self, monkeypatch, cause, waited_for_the_model):
+        """The SDK of Anthropic has a single class for all of them. An unreachable server ended a call after three attempts, as if the model were silent."""
+        from pyutilz.llm import _retry
+
+        class APITimeoutError(Exception):
+            pass
+
+        error = APITimeoutError("Request timed out.")
+        error.__cause__ = None if cause is None else type(cause, (Exception,), {})()
+        assert _retry._is_read_timeout(error) is waited_for_the_model
+        monkeypatch.setattr(_retry, "MAX_CONSECUTIVE_TIMEOUTS", 2)
+        state = _state(error, 1.0, 1)
+        assert [_retry._stop_policy(state) for _ in range(3)] == [False, waited_for_the_model, waited_for_the_model]
 
     def test_a_tenacity_that_plans_the_pause_later_is_asked_for_it(self, monkeypatch):
         """Before 8.3 the state of a call did not tell the next pause, and the last attempt began one whole pause after the deadline."""

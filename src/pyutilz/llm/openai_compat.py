@@ -18,6 +18,7 @@ except ImportError:  # optional extra 'llm': absent in a core-only install
     httpx = None
 
 from pyutilz.dev.logginglib import ONCE, log_throttle
+from pyutilz.llm.config import clean_api_key
 from pyutilz.llm._openai_compat_body import RequestBodyMixin
 from pyutilz.llm._openai_compat_stream import StreamingMixin
 from pyutilz.llm.exceptions import LLMProviderError, LLMRefusalError, LLMTruncationError
@@ -117,8 +118,7 @@ class OpenAICompatibleProvider(RequestBodyMixin, _reasoning.ReasoningCaptureMixi
     ):
         if httpx is None:
             raise ImportError(f'{self._provider_name} needs httpx: pip install "pyutilz[llm]"', name="httpx")
-        # A key read from a file or a console often ends in a line break. No HTTP header can hold one: every request would fail, and be repeated.
-        self.api_key = api_key.strip()
+        self.api_key = clean_api_key(self._provider_name, api_key)
         self.model_name = model
         self._max_concurrent = max_concurrent
 

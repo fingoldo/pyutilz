@@ -18,6 +18,7 @@ KEY = "test-key"  # pragma: allowlist secret
 
 
 def _anthropic(count: AsyncMock) -> Any:
+    pytest.importorskip("anthropic")
     from pyutilz.llm.anthropic_provider import AnthropicProvider
 
     provider = AnthropicProvider(api_key=KEY)
@@ -32,6 +33,7 @@ def _anthropic_error(status: int) -> Exception:
 
 
 def _gemini(count: AsyncMock) -> Any:
+    pytest.importorskip("google.genai")
     from pyutilz.llm.gemini_provider import GeminiProvider
 
     provider = GeminiProvider(api_key=KEY)
@@ -41,7 +43,9 @@ def _gemini(count: AsyncMock) -> Any:
 
 def _gemini_error(status: int) -> Exception:
     errors = pytest.importorskip("google.genai.errors")
-    return (errors.ServerError if status >= 500 else errors.ClientError)(status, {"error": {"message": f"status {status}"}})
+    kind = errors.APIError if status < 400 else errors.ClientError if status < 500 else errors.ServerError
+    error: Exception = kind(status, {"error": {"message": f"status {status}"}})
+    return error
 
 
 #: provider name -> how to build it around a mocked count, and the error of its SDK for a status
@@ -51,17 +55,16 @@ VENDORS = {"Anthropic": (_anthropic, _anthropic_error), "Gemini": (_gemini, _gem
 @pytest.fixture(autouse=True)
 def _estimates_and_warnings(monkeypatch):
     """Estimates are a quarter of the length, and no warning of another test counts here."""
-    pytest.importorskip("google.genai")
     monkeypatch.setattr(token_counter, "tiktoken", None)
     reset_log_throttles()
     yield
     reset_log_throttles()
 
 
-@pytest.mark.parametrize("status", [400, 401, 403, 404, 413, 422, 501])
+@pytest.mark.parametrize("status", [302, 307, 400, 401, 403, 404, 413, 422, 501])
 @pytest.mark.parametrize("vendor", list(VENDORS))
 def test_a_refusal_is_raised_as_an_error_of_the_package(vendor, status, caplog):
-    """A revoked key or an unknown model used to read as a plausible count on every call, at DEBUG."""
+    """A revoked key, an unknown model or an address that has moved used to read as a plausible count on every call, at DEBUG."""
     build, error = VENDORS[vendor]
     refusal = error(status)
     with pytest.raises(type(refusal)) as caught:
