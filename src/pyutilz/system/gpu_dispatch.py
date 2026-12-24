@@ -27,8 +27,10 @@ from __future__ import annotations
 import logging
 import os
 from contextlib import contextmanager
+import functools
+import importlib.util
 from functools import lru_cache
-from typing import Any, Iterator, Optional
+from typing import Any, Callable, Iterator, Optional
 
 from pyutilz.core._log_throttle import ONCE, log_throttle
 from pyutilz.core.pythonlib import is_cuda_available
@@ -198,6 +200,34 @@ def _gputil_to_cuda_ids(gpus: list) -> list:
     return mapped
 
 
+class _ProbeFailedError(Exception):
+    """A GPU probe gave no answer although there is a device to ask: raised so that ``lru_cache`` does not keep it."""
+
+
+def _ask_again_after_failure(cached: Callable[..., Any]) -> Any:
+    """``cached`` with a failed probe turned into ``None``, which is not remembered: the next call asks again."""
+
+    @functools.wraps(cached)
+    def probe(*args: Any, **kwargs: Any) -> Any:
+        try:
+            return cached(*args, **kwargs)
+        except _ProbeFailedError as e:
+            if log_throttle(f"gpu_dispatch:probe_failed:{cached.__name__}", ONCE):
+                logger.warning("GPU probe failed (%s); it is repeated at the next call", e)
+            return None
+
+    probe.cache_clear = cached.cache_clear  # type: ignore[attr-defined]  # as on the cached function
+    return probe
+
+
+def _no_gpus_listed() -> None:
+    """None, to be remembered, when GPUtil is not installed; a failed probe otherwise, since CUDA does see a device."""
+    logger.debug("select_best_gpu: GPUtil returned no devices")
+    if importlib.util.find_spec("GPUtil") is not None:
+        raise _ProbeFailedError("GPUtil returned no devices")
+
+
+@_ask_again_after_failure
 @lru_cache(maxsize=16)
 def _select_best_gpu_cached(strategy: str, pid: int) -> Optional[int]:  # unused-ok: Cache-key-only argument, documented in the docstring: pid is in the lru_cache key so a fork resets the memoised device s
     """Inner cached worker. ``pid`` is part of the key so a fork resets it."""
@@ -206,7 +236,7 @@ def _select_best_gpu_cached(strategy: str, pid: int) -> Optional[int]:  # unused
 
     gpus = get_gpuutil_gpu_info(attrs="id,memoryFree,memoryTotal,load,name,uuid")
     if not gpus:
-        logger.debug("select_best_gpu: GPUtil returned no devices")
+        _no_gpus_listed()
         return None
     # nvidia-smi numbers GPUs in PCI bus order; CUDA uses FASTEST_FIRST by default and CUDA_VISIBLE_DEVICES renumbers.
     gpus = _gputil_to_cuda_ids(gpus)
@@ -264,7 +294,8 @@ def select_best_gpu(strategy: str = "auto") -> Optional[int]:
     """
     if strategy not in _STRATEGIES:
         raise ValueError(f"Unknown strategy {strategy!r}. " "Expected one of: 'auto', 'vram', 'compute', 'idle'.")
-    return _select_best_gpu_cached(strategy, os.getpid())
+    best: Optional[int] = _select_best_gpu_cached(strategy, os.getpid())
+    return best
 
 
 def reset_cache() -> None:
@@ -606,7 +637,9 @@ def query_cuda_device_attribute(name_or_code: "str | int", device_id: int = 0) -
             except (ImportError, AttributeError, TypeError, ValueError) as exc:
                 logger.debug("query_cuda_device_attribute: attribute code cannot be resolved: %s: %s", type(exc).__name__, exc)
                 return None
+    previous = None
     try:
+        previous = cuda.get_current_device().id
         cuda.select_device(device_id)
         device = cuda.get_current_device()
         # Read the real module flag rather than `getattr(..., False)`, which would silently take the ctypes
@@ -629,6 +662,9 @@ def query_cuda_device_attribute(name_or_code: "str | int", device_id: int = 0) -
     except Exception:
         logger.warning("query_cuda_device_attribute: driver refused attribute %s", name_or_code, exc_info=True)
         return None
+    finally:
+        if previous is not None and previous != device_id:
+            cuda.select_device(previous)  # the caller's device, not the one that was asked about
 
 
 # Maximum RESIDENT BLOCKS per SM, by compute capability - a FALLBACK only, for a driver that refuses the
@@ -643,11 +679,34 @@ CC_MAX_BLOCKS_PER_SM: dict[tuple[int, int], int] = {
 }
 
 
+def _current_device_id() -> int:
+    """The CUDA device this thread works on, 0 when that cannot be asked."""
+    try:
+        rt = cuda_runtime_api()
+        return int(rt.getDevice()) if rt is not None else 0
+    except Exception as e:  # swallow-ok: no device to ask about
+        logger.debug("current CUDA device unknown: %s: %s", type(e).__name__, e)
+        return 0
+
+
 def _search_ceiling(max_threads: Optional[int], stated: int, min_threads: int) -> int:
-    """Widest block the search may reach: the caller's ``max_threads``, else the device's stated limit (floored at *min_threads*)."""
+    """Widest block the search may reach: the caller's ``max_threads`` within the device's stated limit, else that limit (floored at *min_threads*)."""
     if max_threads is not None:
-        return int(max_threads)
+        return min(int(max_threads), stated) if stated > 0 else int(max_threads)
     return stated if stated > 0 else min_threads
+
+
+def _floor_width(min_threads: int, warp: int, max_threads: Optional[int], stated: int, power_of_two: bool) -> int:
+    """The width when nothing better can be computed: one warp or ``min_threads``, never above a limit, and a power of two when asked for."""
+    width = max(min_threads, warp)
+    if power_of_two and width & (width - 1):
+        width = 1 << (width - 1).bit_length()
+    limits = [limit for limit in (max_threads, stated) if limit is not None and limit > 0]
+    if limits and width > min(limits):
+        width = int(min(limits))
+        if power_of_two:
+            width = 1 << (width.bit_length() - 1)
+    return width
 
 
 def _resident_threads_at(
@@ -672,7 +731,7 @@ def _resident_threads_at(
 def occupancy_aware_block_size(
     bytes_per_thread: int,
     caps: Optional[dict] = None,
-    device_id: int = 0,
+    device_id: Optional[int] = None,
     min_threads: int = WARP_SIZE,
     max_threads: Optional[int] = None,
     power_of_two: bool = True,
@@ -693,7 +752,7 @@ def occupancy_aware_block_size(
     Args:
         bytes_per_thread: Shared memory the kernel needs per thread. 0 means shared memory does not bind.
         caps: `gpu_capability_summary` output, if already queried; fetched here when omitted.
-        device_id: CUDA device id, used only when ``caps`` is not supplied.
+        device_id: CUDA device id, used only when ``caps`` is not supplied; by default the current device.
         min_threads: Floor on the returned width (default one warp).
         max_threads: Ceiling; defaults to the device's own `max_threads_per_block`.
         power_of_two: Restrict the answer to powers of two (the DEFAULT, because the classic tree
@@ -711,7 +770,7 @@ def occupancy_aware_block_size(
         # VRAM happens to be free right now. Going through ``gpu_capability_summary`` here used to
         # spawn an ``nvidia-smi`` subprocess (measured 63.5 ms) per sizing call, on a helper whose
         # whole job is to be cheap enough to call per kernel launch.
-        summary = _static_gpu_caps(device_id=device_id)
+        summary = _static_gpu_caps(device_id=_current_device_id() if device_id is None else device_id)
         caps = dict(summary) if summary is not None else {}
 
     def _limit(key: str, fallback: int) -> int:
@@ -733,12 +792,14 @@ def occupancy_aware_block_size(
     threads_per_sm = _limit("max_threads_per_sm", 0)
     blocks_per_sm = _limit("max_blocks_per_sm", 0)
     reserved_per_block = _limit("reserved_shared_mem_per_block", 0)
-    ceiling = _search_ceiling(max_threads, _limit("max_threads_per_block", 0), min_threads)
+    stated = _limit("max_threads_per_block", 0)
+    ceiling = _search_ceiling(max_threads, stated, min_threads)
+    floor_width = _floor_width(min_threads, warp, max_threads, stated, power_of_two)
     # shared_per_sm is only REQUIRED when shared memory actually binds: with bytes_per_thread == 0
     # (this code's own definition of "does not bind") a device reporting max_shared_mem_per_sm: 0
     # used to bail to a single warp, silently crippling occupancy the other limits fully determine.
     if (shared_per_sm <= 0 and int(bytes_per_thread) > 0) or not (threads_per_sm and blocks_per_sm) or ceiling < min_threads:
-        return max(min_threads, warp), max(0, int(bytes_per_thread)) * max(min_threads, warp)
+        return floor_width, max(0, int(bytes_per_thread)) * floor_width
 
     best = (0, 0, 0)  # (resident threads, width, shared bytes) - the width breaks ties, wider wins
     start = max(min_threads, warp)
@@ -754,7 +815,6 @@ def occupancy_aware_block_size(
             best = (resident, width, shared)
         width = width * 2 if power_of_two else width + warp
     if best[1] == 0:
-        floor_width = max(min_threads, warp)
         return floor_width, int(bytes_per_thread) * floor_width
     return best[1], best[2]
 
@@ -767,6 +827,7 @@ def _blocks_per_sm(cc_major: int, cc_minor: int, device_id: int) -> int:
     return CC_MAX_BLOCKS_PER_SM.get((int(cc_major), int(cc_minor)), 16)
 
 
+@_ask_again_after_failure
 @lru_cache(maxsize=16)
 def _static_gpu_caps(device_id: int = 0) -> Optional[dict]:
     """HARDWARE-INVARIANT half of :func:`gpu_capability_summary`, memoized per device id.
@@ -785,7 +846,7 @@ def _static_gpu_caps(device_id: int = 0) -> Optional[dict]:
 
     caps = get_gpu_cuda_capabilities(device_id=device_id)
     if not caps:
-        return None
+        raise _ProbeFailedError(f"no capabilities for CUDA device {device_id}")
 
     cc_major = int(caps.get("COMPUTE_CAPABILITY_MAJOR", 0))
     cc_minor = int(caps.get("COMPUTE_CAPABILITY_MINOR", 0))
