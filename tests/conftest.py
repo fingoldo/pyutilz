@@ -463,7 +463,7 @@ def pytest_runtest_logreport(report):
 
 
 def pytest_terminal_summary(terminalreporter):
-    if _LIVE_SKIPPED:
+    if _LIVE_SKIPPED and terminalreporter.config.getoption("--run-live", default=False):  # without the option they were simply not asked for
         terminalreporter.write_line(f"live provider tests skipped (outage or missing key): {len(_LIVE_SKIPPED)}", yellow=True)
 
 

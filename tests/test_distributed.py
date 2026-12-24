@@ -220,11 +220,7 @@ def test_heartbeat_sql_with_different_parameters(status, ip):
 
 def test_distributed_module_imports_successfully():
     """Test that distributed module can be imported without errors"""
-    try:
-        import pyutilz.distributed
-    except ImportError as e:
-        # Some dependencies might be missing
-        pytest.skip(f"distributed module dependencies not available: {e}")
+    import pyutilz.distributed
     assert hasattr(pyutilz.distributed, "get_heartbeat_sql")
     assert hasattr(pyutilz.distributed, "register_scraper")
 

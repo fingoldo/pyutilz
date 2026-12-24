@@ -265,10 +265,7 @@ class TestExceptAsVariableShadowingPattern:
 
 class TestGeminiSafetyAndMetadata:
     def _make(self):
-        try:
-            from pyutilz.llm.gemini_provider import GeminiProvider, GENAI_AVAILABLE
-        except ImportError:
-            pytest.skip("gemini provider not importable")
+        from pyutilz.llm.gemini_provider import GeminiProvider, GENAI_AVAILABLE
         if not GENAI_AVAILABLE:
             pytest.skip("google.genai SDK not installed")
         p = GeminiProvider.__new__(GeminiProvider)

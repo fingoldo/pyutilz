@@ -16,10 +16,7 @@ class TestMemMapArray:
 
     def test_temp_directory_tracked_for_cleanup(self):
         """Test that temporary directories are tracked in _TEMP_DIRS list"""
-        try:
-            from pyutilz.parallel import mem_map_array, _TEMP_DIRS
-        except ImportError:
-            pytest.skip("mem_map_array or _TEMP_DIRS not available")
+        from pyutilz.parallel import mem_map_array, _TEMP_DIRS
 
         initial_count = len(_TEMP_DIRS)
 
@@ -73,10 +70,7 @@ class TestMemMapArray:
 
     def test_cleanup_function_removes_directories(self):
         """Test that cleanup function properly removes temp directories"""
-        try:
-            from pyutilz.parallel import _cleanup_temp_dirs, _TEMP_DIRS
-        except ImportError:
-            pytest.skip("Cleanup function not available")
+        from pyutilz.parallel import _cleanup_temp_dirs, _TEMP_DIRS
 
         # Create a test temp directory
         test_temp_dir = tempfile.mkdtemp()
@@ -93,10 +87,7 @@ class TestMemMapArray:
 
     def test_cleanup_handles_missing_directories(self):
         """Test that cleanup doesn't crash on already-deleted directories"""
-        try:
-            from pyutilz.parallel import _cleanup_temp_dirs, _TEMP_DIRS
-        except ImportError:
-            pytest.skip("Cleanup function not available")
+        from pyutilz.parallel import _cleanup_temp_dirs, _TEMP_DIRS
 
         # Add non-existent directory to cleanup list
         fake_dir = "/tmp/nonexistent_dir_12345"
@@ -114,10 +105,7 @@ class TestMemoryMappedArrayOperations:
 
     def test_mem_map_creates_readable_array(self):
         """Test that memory-mapped arrays can be read"""
-        try:
-            from pyutilz.parallel import mem_map_array
-        except ImportError:
-            pytest.skip("mem_map_array not available")
+        from pyutilz.parallel import mem_map_array
 
         test_array = np.array([10, 20, 30, 40, 50])
         temp_file = tempfile.NamedTemporaryFile(delete=False, suffix=".dat")
@@ -137,10 +125,7 @@ class TestMemoryMappedArrayOperations:
 
     def test_mem_map_different_dtypes(self):
         """Test memory-mapped arrays with different dtypes"""
-        try:
-            from pyutilz.parallel import mem_map_array
-        except ImportError:
-            pytest.skip("mem_map_array not available")
+        from pyutilz.parallel import mem_map_array
 
         dtypes = [np.int32, np.float32, np.float64]
 
@@ -212,10 +197,7 @@ class TestGpuConfiguration:
 @pytest.mark.parametrize("array_size", [10, 100, 1000])
 def test_mem_map_different_sizes(array_size):
     """Parametrized test for different array sizes"""
-    try:
-        from pyutilz.parallel import mem_map_array
-    except ImportError:
-        pytest.skip("mem_map_array not available")
+    from pyutilz.parallel import mem_map_array
 
     test_array = np.arange(array_size)
     temp_file = tempfile.NamedTemporaryFile(delete=False, suffix=".dat")
@@ -232,11 +214,7 @@ def test_mem_map_different_sizes(array_size):
 
 def test_parallel_module_imports_successfully():
     """Test that parallel module can be imported without errors"""
-    try:
-        import pyutilz.parallel
-    except ImportError as e:
-        # Some dependencies might be missing, but import should not crash
-        pytest.skip(f"parallel module dependencies not available: {e}")
+    import pyutilz.parallel
     assert hasattr(pyutilz.parallel, "mem_map_array")
     assert hasattr(pyutilz.parallel, "applyfunc_parallel")
 

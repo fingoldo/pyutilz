@@ -117,10 +117,7 @@ class TestFixSpaces:
 
     def test_mutable_default_not_shared(self):
         """Test that default tokens list is not shared between calls"""
-        try:
-            from pyutilz.text.strings import fix_spaces
-        except ImportError:
-            pytest.skip("fix_spaces not available")
+        from pyutilz.text.strings import fix_spaces
 
         # First call
         result1 = fix_spaces("test,text")
