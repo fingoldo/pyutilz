@@ -18,8 +18,13 @@ import sys
 import time
 from collections import OrderedDict
 import inspect
+import os
+import math
+import contextlib
 from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Dict, Iterator, Optional
+
+from pyutilz.core._log_throttle import ONCE, log_throttle
 
 from .cache import KernelTuningCache
 from .code_versioning import compute_code_version
@@ -124,6 +129,9 @@ class TunerSpec:
     distinct (n_samples, n_features, ...) dims combinations grew one permanent entry per
     combination for the life of the process."""
 
+    _memo_epoch: list = field(default_factory=list, init=False, repr=False, compare=False)
+    """The cache's write count at which ``_choice_cache`` was filled."""
+
     _CHOICE_CACHE_MAX_SIZE = 1024
     """Class-level cap for ``_choice_cache`` (not a dataclass field: no per-instance override
     needed). Its only purpose is to skip the ``get_or_tune`` region-match lookup on the hot
@@ -203,11 +211,14 @@ class TunerSpec:
         sweep -> fallback via get_or_tune, returns the backend_choice string,
         memoized per dims. The caller MUST still gate a GPU choice on live CUDA +
         per-op compatibility before routing to device."""
+        forced = os.environ.get(self.env_key or "", "").strip()  # ahead of the memo, and for a read-only entry too
+        if forced:
+            return forced
         dims = dict(dims)
         key = tuple(sorted(dims.items()))
-        if key in self._choice_cache:
-            self._choice_cache.move_to_end(key)
-            return self._choice_cache[key]
+        settled = self._recall(key)
+        if settled is not None:
+            return settled
         pending = self._pending_cache.get(key)
         if pending is not None and pending[2] == _write_epoch() and time.monotonic() - pending[1] < _PENDING_TTL_S:
             return str(pending[0])
@@ -241,9 +252,7 @@ class TunerSpec:
         # Memoize only a settled (tuned) decision. While the async sweep is pending, re-resolve each call (a cheap
         # in-memory lookup) so the measured backend is picked up the moment the background sweep finishes.
         if tuned:
-            if len(self._choice_cache) >= self._CHOICE_CACHE_MAX_SIZE:
-                self._choice_cache.popitem(last=False)  # evict least-recently-used
-            self._choice_cache[key] = bc
+            self._settle(key, bc)
             self._pending_cache.pop(key, None)
         else:
             self._remember_pending(key, bc)
@@ -267,10 +276,27 @@ class TunerSpec:
         if not cand:
             self._remember_pending(key, fallback)
             return fallback
-        if len(self._choice_cache) >= self._CHOICE_CACHE_MAX_SIZE:
-            self._choice_cache.popitem(last=False)
-        self._choice_cache[key] = cand
+        self._settle(key, cand)
         return cand
+
+    def _recall(self, key: tuple) -> Optional[str]:
+        """The settled decision for ``key``, or None. A retune or an eviction in this process drops them all: they may be old."""
+        epoch = _write_epoch()
+        if self._memo_epoch != [epoch]:
+            self._choice_cache.clear()
+            self._memo_epoch[:] = [epoch]
+        settled = self._choice_cache.get(key)
+        if settled is not None:
+            with contextlib.suppress(KeyError):  # another thread may evict it meanwhile
+                self._choice_cache.move_to_end(key)
+        return settled
+
+    def _settle(self, key: tuple, choice: str) -> None:
+        """Memoize a settled decision, evicting the least recently used one when the memo is full."""
+        if len(self._choice_cache) >= self._CHOICE_CACHE_MAX_SIZE:
+            with contextlib.suppress(KeyError):  # emptied by another thread
+                self._choice_cache.popitem(last=False)
+        self._choice_cache[key] = choice
 
 
 #: Seconds an unsettled backend answer is reused before the cache is asked again (sooner when a tuning is written or evicted in this process).
@@ -559,20 +585,35 @@ def _gpu_compute_capability(device_id: int) -> tuple[int, int]:
         return 0, 0
 
 
+def _cuda_gpus() -> list:
+    """``(CUDA ordinal, GPUtil entry)`` of every visible GPU: GPUtil numbers them as nvidia-smi does, which ``CUDA_VISIBLE_DEVICES`` does not change."""
+    import GPUtil  # optional dep -> lazy
+
+    from pyutilz.system.gpu_dispatch import _gputil_to_cuda_ids
+
+    numbered = _gputil_to_cuda_ids([{"id": g.id, "uuid": getattr(g, "uuid", None), "gpu": g} for g in GPUtil.getGPUs()])
+    return [(entry["id"], entry["gpu"]) for entry in numbered]
+
+
+def _known_load(load: float) -> float:
+    """``load``, or 0 for a card that does not report it (NaN)."""
+    if not math.isnan(load):
+        return load
+    if log_throttle("kernel_tuning:unknown_load", ONCE):
+        logger.warning("a GPU does not report its utilization; it is taken as free")
+    return 0.0
+
+
 def _group_gpus_by_model() -> dict[str, list[int]]:
     """Group GPUs by unique model (name + compute capability).
 
     Returns: {model_name: [device_ids], ...}
     """
-    import GPUtil
-
-    gpus = GPUtil.getGPUs()
     groups: Dict[Any, Any] = {}
-    for gpu in gpus:
-        # Model name: abbreviated GPU name + compute capability.
-        major, minor = _gpu_compute_capability(gpu.id)
-        model = f"{gpu.name.split()[0]}_{major}{minor}"
-        groups.setdefault(model, []).append(gpu.id)
+    for device_id, gpu in _cuda_gpus():
+        major, minor = _gpu_compute_capability(device_id)
+        name = "_".join((gpu.name or "").split()) or "unknown"  # GPUtil gives some cards no name
+        groups.setdefault(f"{name}_{major}{minor}", []).append(device_id)
     return groups
 
 
@@ -581,10 +622,8 @@ def _pick_least_loaded_device(device_ids: list[int], idle_wait_tries: int, idle_
 
     If all devices are busy (load > 80%) after idle_wait_tries, return None.
     """
-    import GPUtil  # optional dep -> lazy
-
     for attempt in range(idle_wait_tries):
-        gpus = {g.id: g.load for g in GPUtil.getGPUs() if g.id in device_ids}
+        gpus = {device_id: _known_load(g.load) for device_id, g in _cuda_gpus() if device_id in device_ids}
         available = [d for d, load in gpus.items() if load <= 0.8]
         if available:
             return min(available, key=lambda d: gpus[d])  # type: ignore[no-any-return]  # Least loaded; untyped upstream source, return value verified correct at runtime
@@ -612,7 +651,7 @@ def tune_spec(spec: TunerSpec, *, force: bool = True, device_id: Optional[int] =
 def _run_spec_tuning(cache, spec: TunerSpec, code_version: str, device_id: Optional[int], force: bool, hooks: Optional[Any], skip_existing: bool = True) -> int:
     """Tune one spec via get_or_tune; return the number of regions now cached.
 
-    ``force`` evicts first so the sweep re-runs even on a cache hit. A GPU spec
+    ``force`` re-runs the sweep on a cache hit; the stored tuning stays until the new one replaces it. A GPU spec
     runs inside ``cp.cuda.Device(device_id)`` so the sweep measures on the chosen
     device; if cupy is unavailable the spec is SKIPPED (running a GPU sweep on the
     default/CPU path would measure garbage -- B10), not silently mis-measured.
@@ -633,9 +672,7 @@ def _run_spec_tuning(cache, spec: TunerSpec, code_version: str, device_id: Optio
             return len(cache.get_regions(spec.kernel_name) or [])
 
     def _tune():
-        """Evicts the cached kernel entry when force is set, then runs the (synchronous, persisting) tuning sweep."""
-        if force:
-            cache.evict(spec.kernel_name)
+        """Run the (synchronous, persisting) tuning sweep. A stored tuning is replaced only when the sweep has measured something."""
         # dims={} just drives the tuner + persist; the return is ignored (we
         # count persisted regions). equiv_tol is threaded so a divergent region
         # is rejected at update even on this forced sweep. fallback=None: the
@@ -644,7 +681,8 @@ def _run_spec_tuning(cache, spec: TunerSpec, code_version: str, device_id: Optio
         # so an empty sweep must return, not raise TypeError from fallback().
         cache.get_or_tune(
             spec.kernel_name, dims={}, tuner=spec.tuner, axes=list(spec.axes.keys()),
-            fallback=None, env_key=spec.env_key, code_version=code_version,
+            fallback=None, env_key=None, code_version=code_version,  # a debugging override must not stop an offline measurement
+            force_sweep=force or not skip_existing,
             salt=spec.salt, equiv_tol=tol, hooks=hooks, once_per_process=False,
             async_sweep=False,  # offline tuning must run the sweep SYNCHRONOUSLY and wait for/persist the result
         )

@@ -207,7 +207,7 @@ def _unpickle_payload(obj: bytes, compression: Optional[int], max_output_bytes: 
                 raise damage
             logger.warning("Data seems to be not compressed; reading as raw pickle")
             return value
-    return pickle.loads(data)  # deserialize-ok: in-memory bytes are the caller's own data; file paths are sidecar-checked unless verify_sidecar=False (the default is True), and file-like input is never checked  # nosec B301 - file paths are verified by default (see unserialize's verify_sidecar)
+    return pickle.loads(data)  # deserialize-ok: in-memory bytes are the caller's own data; file paths are sidecar-checked unless verify_sidecar=False (the default is True), and file-like input is never checked  # nosec B301
 
 
 def unserialize(obj: Union[str, bytes, io.IOBase], compression: Optional[int] = 9, verify_sidecar: bool = True, max_output_bytes: Optional[int] = DEFAULT_MAX_DECOMPRESSED_BYTES) -> Any:
@@ -220,7 +220,7 @@ def unserialize(obj: Union[str, bytes, io.IOBase], compression: Optional[int] = 
     sidecar (see :mod:`pyutilz.core.safe_pickle`) is required before unpickling. ``serialize(obj, path)`` writes that
     sidecar, so its files round-trip unchanged. A file written before this default, or by another tool, has no sidecar:
     pass ``verify_sidecar=False`` for such a trusted file, after checking it yourself. Unlike
-    every other failure mode in this function, a missing/mismatched sidecar is raised to the
+    the other errors, which are logged and raised as they are, a missing/mismatched sidecar is raised to the
     caller as :class:`pyutilz.core.safe_pickle.PickleVerificationError` without being logged here,
     so callers can distinguish "tampered/corrupt" from "file not found" or any other I/O error.
     Write the sidecar for a trusted file with ``pyutilz.core.safe_pickle.write_sidecar(path)``.

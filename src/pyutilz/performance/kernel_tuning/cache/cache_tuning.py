@@ -67,7 +67,7 @@ class _CacheTuningMixin(_CacheState):
                     equiv_tol: Optional[float] = None,
                     hooks: "Optional[TuningHooks]" = None,
                     once_per_process: bool = True, lock_timeout: float = 900.0,  # unused-ok: Retained for signature stability after the sweep-locking rework and documented as such at cache_tuning.py:164; the wait
-                    async_sweep: bool = False):
+                    async_sweep: bool = False, force_sweep: bool = False):
         """Unified dispatch collapsing the env -> lookup -> on-miss sweep ->
         persist -> re-lookup -> fallback flow.
 
@@ -79,14 +79,14 @@ class _CacheTuningMixin(_CacheState):
         guard is keyed on (kernel, cache-path) so tests switching
         PYUTILZ_KERNEL_CACHE_DIR re-tune. Sweeps serialize cross-process.
         ``lock_timeout`` is accepted and ignored: the sweep claim is a non-blocking O_EXCL marker, so there
-        is no wait to bound. Kept in the signature so existing callers keep working."""
+        is no wait to bound. Kept in the signature so existing callers keep working.
+        ``force_sweep``: measure even when a stored region answers; that tuning stays until the sweep has a result."""
         hk = hooks if hooks is not None else _DEFAULT_HOOKS
 
-        if env_key:
-            forced = os.environ.get(env_key, "").strip()
-            if forced:
-                hk.env_override(kernel_name, forced)
-                return forced
+        forced = os.environ.get(env_key or "", "").strip()
+        if forced:
+            hk.env_override(kernel_name, forced)
+            return forced
         # guard_key computed up-front: reused both for the once-per-process sweep guard below AND the
         # once-per-process invalidation-log guard, so a kernel stuck stale (e.g. a no-op tuner that never
         # persists a fresh entry) logs the INFO invalidation banner at most once per process, not on every call.
@@ -98,7 +98,7 @@ class _CacheTuningMixin(_CacheState):
             if guard_key not in _INVALIDATION_LOGGED_THIS_PROCESS:
                 _INVALIDATION_LOGGED_THIS_PROCESS.add(guard_key)
                 hk.invalidation(kernel_name, "code_version changed")
-        else:
+        elif not force_sweep:
             hit = self._lookup_in_entry(kernel_name, entry, dims)
             if hit is not None:
                 hk.cache_hit(kernel_name, dims, hit)
@@ -151,6 +151,7 @@ class _CacheTuningMixin(_CacheState):
             guard_key=guard_key,
             sweep_disabled=_sweep_disabled,
             fb=_fb,
+            force_sweep=force_sweep,
         )
 
     def _default_cache_fallback(self, guard_key, kernel_name: str, dims: dict, code_version: Optional[str], fallback):
@@ -194,7 +195,7 @@ class _CacheTuningMixin(_CacheState):
         return fallback() if callable(fallback) else fallback
 
     def _sync_tune_or_fallback(self, kernel_name: str, *, dims: dict, tuner: Callable, axes: list[str], code_version: Optional[str], salt: int,
-                               equiv_tol: Optional[float], hk, guard_key, sweep_disabled: bool, fb: Callable):
+                               equiv_tol: Optional[float], hk, guard_key, sweep_disabled: bool, fb: Callable, force_sweep: bool = False):
         """Run the synchronous sweep under the INPROGRESS claim, returning a fresh hit, else ``fb()``."""
         # SYNCHRONOUS path: explicit offline tuning (async_sweep=False) or the disable-sweep escape hatch.
         # Claim the sweep via an O_EXCL INPROGRESS marker (no filelock, no blocking, no 900s wedge). Win = own the
@@ -203,7 +204,7 @@ class _CacheTuningMixin(_CacheState):
         # stability only -- there is no blocking wait to time out anymore).
         with self._claim_sweep(kernel_name, code_version, hk) as owns:
             # another process may have tuned it while we were resolving the claim
-            if not self._code_version_stale(kernel_name, code_version):
+            if not force_sweep and not self._code_version_stale(kernel_name, code_version):
                 self.reset()
                 hit = self.lookup(kernel_name, **dims)
                 if hit is not None:
