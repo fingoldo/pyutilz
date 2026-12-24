@@ -49,7 +49,7 @@ pip install "pyutilz @ git+https://github.com/fingoldo/pyutilz"            # the
 | `[tensorflow]` | tensorflow; for `system.parallel.set_tf_gpu` alone |
 | `[gpu]` | cupy; see the note below |
 | `[docs]` | mkdocs-material; to build the documentation site |
-| `[dev]` | pydantic, pytest, pytest-cov, pytest-benchmark, pytest-asyncio, pytest-instafail, pytest-progress, pytest-timeout, pytest-xdist, pytest-randomly, hypothesis, jinja2, ruff, black (from Python 3.10 on), mypy (from Python 3.10 on), bandit, sqlglot (from Python 3.9 on) |
+| `[dev]` | pydantic, pytest, pytest-cov, pytest-benchmark, pytest-asyncio, pytest-instafail, pytest-progress, pytest-timeout, pytest-xdist, zstandard, pgvector, ipython, claude-code-sdk (from Python 3.10 on), pytest-randomly, hypothesis, jinja2, ruff, black (from Python 3.10 on), mypy (from Python 3.10 on), bandit, sqlglot (from Python 3.9 on) |
 
 `[all]` = `pandas,polars,database,web,cloud,nlp,llm,system,stats,speedups`. It leaves out the groups below, so it does not bring what `pyutilz.dev.dashlib` or
 `pyutilz.system.scheduling.prefect` need; name such an extra as well (`pyutilz[all,dash]`):
@@ -411,6 +411,7 @@ All of them are optional. Set them before Python starts: some are read only once
 | `PYUTILZ_KERNEL_SWEEP_BUDGET_SEC` | 1800 | Seconds after which another process may take over a measurement that has not finished. |
 | `PYUTILZ_KERNEL_REMOTE` | | `s3://bucket/prefix`: share the decisions between machines with the same hardware. |
 | `PYUTILZ_KERNEL_REMOTE_CONNECT_TIMEOUT`, `PYUTILZ_KERNEL_REMOTE_READ_TIMEOUT` | 3, 5 | Seconds to wait for that store. |
+| `OMP_NUM_THREADS`, `MKL_NUM_THREADS`, `OPENBLAS_NUM_THREADS`, `NUMBA_NUM_THREADS` | | Read, not set: a change of these limits of the libraries makes the host kernels be measured again. |
 | `PYUTILZ_HW_FP_REFRESH` | off | Determines the hardware fingerprint again instead of reading the stored one, for example after a new GPU driver. |
 
 ## Security
