@@ -8,7 +8,9 @@ import sys
 
 from typing import Dict
 
-from ._common import Any, Optional, Sequence, inspect, logger
+import inspect
+from typing import Any, Optional, Sequence
+from ._common import logger
 
 # ----------------------------------------------------------------------------------------------------------------------------
 # Exceptions

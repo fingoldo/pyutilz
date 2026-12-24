@@ -4,13 +4,9 @@ Split out of the historical flat ``pyutilz.data.polarslib`` module; re-exported
 from the package ``__init__`` to preserve the public import surface.
 """
 
-from ._common import (
-    Counter,
-    cs,
-    logger,
-    pl,
-    textwrap,
-)
+import textwrap
+from collections import Counter
+from ._common import cs, logger, pl
 
 
 def drop_constant_columns(df: pl.DataFrame, max_log_text_width: int = 300, verbose: bool = False) -> pl.DataFrame:

@@ -10,20 +10,11 @@ from __future__ import annotations  # the annotations name polars, which is an o
 import warnings
 from multiprocessing import RawArray
 
-from ._common import (
-    Any,
-    Dict,
-    Optional,
-    Sequence,
-    Tuple,
-    Union,
-    np,
-    pd,
-    pl,
-    ctypes,
-    tqdmu,
-    logger,
-)
+import numpy as np
+import pandas as pd
+import ctypes
+from typing import Any, Dict, Optional, Sequence, Tuple, Union
+from ._common import pl, tqdmu, logger
 
 # PROJECT IDIOM for a re-export package's submodules (see also pyutilz/text/strings/_logproxy.py,
 # which applies the same rule through a dedicated proxy object):

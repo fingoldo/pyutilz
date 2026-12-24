@@ -10,15 +10,8 @@ import select
 from time import monotonic
 from typing import Any, Callable, Dict, List, Optional, Union, cast
 
-from ._common import (
-    logger,
-    psycopg2,
-    threading,
-    ISOLATION_LEVEL_AUTOCOMMIT,
-    compiles,
-    Insert,
-    OnConflictDoNothing,
-)
+import threading
+from ._common import logger, psycopg2, ISOLATION_LEVEL_AUTOCOMMIT, compiles, Insert, OnConflictDoNothing
 from ._replay import may_be_lost_connection
 
 # PROJECT IDIOM for a re-export package's submodules (see the comment block in

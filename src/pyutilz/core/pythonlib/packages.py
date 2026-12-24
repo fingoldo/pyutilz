@@ -7,7 +7,10 @@ package ``__init__`` to preserve the public import surface.
 import re
 from typing import Iterable, List, Optional, Union
 
-from ._common import importlib, logger, subprocess, sys
+import importlib
+import subprocess
+import sys
+from ._common import logger
 
 
 def _package_present(import_name: str) -> Optional[bool]:

@@ -9,19 +9,11 @@ from __future__ import annotations  # the annotations name polars, which is an o
 import math
 from typing import Callable, Iterator, List
 
-from ._common import (
-    Any,
-    Dict,
-    Union,
-    Optional,
-    Sequence,
-    np,
-    pd,
-    pl,
-    defaultdict,
-    tqdmu,
-    logger,
-)
+import numpy as np
+import pandas as pd
+from typing import Any, Dict, Union, Optional, Sequence
+from collections import defaultdict
+from ._common import pl, tqdmu, logger
 
 _LOWEST_POWER = -323  # the smallest power of ten that is not zero as float64
 _POWERS_OF_TEN = np.array([float(f"1e{power}") for power in range(_LOWEST_POWER, 309)])

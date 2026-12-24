@@ -8,7 +8,9 @@ import contextlib
 import importlib
 from typing import Optional
 
-from ._common import logger, lru_cache, os
+import os
+from functools import lru_cache
+from ._common import logger
 
 
 def is_jupyter_notebook() -> bool:
@@ -56,20 +58,12 @@ def _ensure_cuda_home_from_pip() -> None:
         logger.debug("Failed to set CUDA_HOME/CUDA_PATH from pip nvidia package: %s", e)
 
 
+_probe_warning_shown = False  # a broken probe runs on every dispatch decision, so only its first failure is a warning
+
+
 @lru_cache(maxsize=1)
-def is_cuda_available() -> bool:
-    """Check if CUDA is available via numba.
-
-    Memoized for the process lifetime: CUDA availability cannot change inside a running process
-    (numba caches its own probe too), yet this is called PER DISPATCH DECISION by
-    ``gpu_dispatch.dispatch_cpu_vs_gpu``, where the uncached probe measured 16.5-31.5 us against
-    0.105 us cached -- for a small work item the decision cost more than the work. Tests that mock
-    the probe must call ``is_cuda_available.cache_clear()`` (``gpu_dispatch.reset_cache()`` does it
-    for them).
-
-    Returns:
-        bool: True if CUDA is available, False otherwise
-    """
+def _probe_cuda() -> bool:
+    """One CUDA probe. Only "numba is not there" is a lasting "no": any other exception passes through, and lru_cache keeps no exceptions."""
     try:
         _ensure_cuda_home_from_pip()
         from numba import cuda
@@ -78,13 +72,39 @@ def is_cuda_available() -> bool:
         # numba (or its cuda submodule) simply not installed -- an expected, uninteresting outcome.
         logger.debug("CUDA probe: numba not importable: %s", e)
         return False
-    except Exception as e:  # nosec B110 - best-effort optional CUDA probe; failing here (e.g. no driver) just reports no CUDA support
-        # `except (ImportError, Exception)` READ as narrow while catching everything. Anything that
-        # is not an ImportError is a real probe failure (driver hiccup, broken toolkit) and it is
-        # memoized for the whole process by @lru_cache, disabling every CUDA fast path for the run
-        # -- that deserves a WARNING, not a DEBUG line nobody sees.
-        logger.warning("Failed to probe CUDA availability (%s); reporting CUDA as unavailable for the rest of this process.", e)
+
+
+def is_cuda_available() -> bool:
+    """Check if CUDA is available via numba.
+
+    The answer is memoized for the process lifetime, because this is called PER DISPATCH DECISION by
+    ``gpu_dispatch.dispatch_cpu_vs_gpu``, where the uncached probe measured 16.5-31.5 us against
+    0.105 us cached. A probe that raises (driver hiccup, broken toolkit) reports False for that call and is
+    tried again on the next one, so one transient failure does not switch
+    every CUDA fast path off for the run. Tests that mock the probe must call
+    ``is_cuda_available.cache_clear()`` (``gpu_dispatch.reset_cache()`` does it for them).
+
+    Returns:
+        bool: True if CUDA is available, False otherwise
+    """
+    global _probe_warning_shown
+    try:
+        return _probe_cuda()
+    except Exception as e:  # nosec B110 - best-effort optional CUDA probe; a failed probe reports no CUDA support
+        log = logger.debug if _probe_warning_shown else logger.warning
+        _probe_warning_shown = True
+        log("Failed to probe CUDA availability (%s); reporting CUDA as unavailable for this call.", e)
         return False
+
+
+def _reset_cuda_probe() -> None:
+    """Forget the cached CUDA answer and that a failed probe was reported."""
+    global _probe_warning_shown
+    _probe_warning_shown = False
+    _probe_cuda.cache_clear()
+
+
+is_cuda_available.cache_clear = _reset_cuda_probe  # type: ignore[attr-defined]
 
 
 @lru_cache(maxsize=1)

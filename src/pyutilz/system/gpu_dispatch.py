@@ -309,7 +309,7 @@ def reset_cache() -> None:
     _select_best_gpu_cached.cache_clear()
     _cuda_ordinals_by_uuid_cached.cache_clear()
     _static_gpu_caps.cache_clear()
-    is_cuda_available.cache_clear()
+    is_cuda_available.cache_clear()  # type: ignore[attr-defined]
 
 
 # ---------------------------------------------------------------------------

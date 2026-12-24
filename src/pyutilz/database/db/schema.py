@@ -7,17 +7,9 @@ through the facade's ``safe_execute``, so it carries no connection state of its 
 
 from typing import Any, Dict, Optional, Sequence, Tuple, Union
 
-from ._common import (
-    logger,
-    datetime,
-    timezone,
-    date,
-    sql,
-    weekofmonth,
-    datetime_to_utc_timestamp,
-    relativedelta,
-    Enum,
-)
+from datetime import datetime, timezone, date
+from enum import Enum
+from ._common import logger, sql, weekofmonth, datetime_to_utc_timestamp, relativedelta
 from .sql_helpers import make_set_excluded_clause, validate_sql_identifier
 
 # See the PROJECT IDIOM comment in connection.py.

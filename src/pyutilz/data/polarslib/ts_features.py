@@ -4,13 +4,8 @@
 
 from typing import Literal
 
-from ._common import (
-    Any,
-    Optional,
-    cs,
-    logger,
-    pl,
-)
+from typing import Any, Optional
+from ._common import cs, logger, pl
 from .aggregations import build_aggregate_features_polars
 from .columns import cast_f64_to_f32, clean_numeric
 

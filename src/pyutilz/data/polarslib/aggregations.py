@@ -5,18 +5,8 @@ Split out of the historical flat ``pyutilz.data.polarslib`` module; re-exported
 from the package ``__init__`` to preserve the public import surface.
 """
 
-from ._common import (
-    Any,
-    Iterable,
-    Optional,
-    POLARS_DEFAULT_NUMAGGS,
-    POLARS_DEFAULT_QUANTILES,
-    cs,
-    logger,
-    pl,
-    explode_keeping_empty_as_null,
-    list_as_struct,
-)
+from typing import Any, Iterable, Optional
+from ._common import POLARS_DEFAULT_NUMAGGS, POLARS_DEFAULT_QUANTILES, cs, logger, pl, explode_keeping_empty_as_null, list_as_struct
 from typing import Callable, List, Tuple
 from ._polars_ds_features import _corr_exprs, _linreg_exprs, _load_polars_ds, _pds_stat_exprs, _report_missing_polars_ds
 from .columns import _as_float, apply_agg_func_safe

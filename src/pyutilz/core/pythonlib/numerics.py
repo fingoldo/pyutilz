@@ -9,7 +9,7 @@ import re
 
 from typing import TYPE_CHECKING
 
-from ._common import Any, Tuple
+from typing import Any, Tuple
 
 # A comma is a THOUSANDS separator only where it actually separates groups of three digits
 # ("1,234", "1,234.56"). Stripping commas unconditionally silently reinterprets a decimal comma --

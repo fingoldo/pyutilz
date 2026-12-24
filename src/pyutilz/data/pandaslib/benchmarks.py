@@ -9,24 +9,17 @@ from the package ``__init__`` to preserve the public import surface.
 
 from typing import Dict, Tuple
 
-from ._common import (
-    Any,
-    List,
-    Optional,
-    gc,
-    np,
-    pd,
-    warnings,
-    join,
-    getsize,
-    ensure_dir_exists,
-    timer,
-    chain,
-    tempfile,
-    shutil,
-    tqdmu,
-    logger,
-)
+import gc
+import numpy as np
+import pandas as pd
+import warnings
+import tempfile
+import shutil
+from typing import Any, List, Optional
+from os.path import join, getsize
+from timeit import default_timer as timer
+from itertools import chain
+from ._common import ensure_dir_exists, tqdmu, logger
 
 # PROJECT IDIOM for a re-export package's submodules (see also pyutilz/text/strings/_logproxy.py,
 # which applies the same rule through a dedicated proxy object):

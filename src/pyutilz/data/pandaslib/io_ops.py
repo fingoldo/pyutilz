@@ -12,15 +12,12 @@ import tempfile
 from pyutilz.core.atomic_write import put_in_place
 from pyutilz.core.safe_pickle import PickleVerificationError, verify_sidecar, write_sidecar
 
-from ._common import (
-    gc,
-    os,
-    pd,
-    glob,
-    join,
-    tqdmu,
-    logger,
-)
+import gc
+import os
+import pandas as pd
+import glob
+from os.path import join
+from ._common import tqdmu, logger
 
 # PROJECT IDIOM for a re-export package's submodules (see also pyutilz/text/strings/_logproxy.py,
 # which applies the same rule through a dedicated proxy object):

@@ -163,7 +163,7 @@ def test_optimize_dtypes_keeps_every_value(values):
     before = frame["x"].tolist()
     after = pandaslib.optimize_dtypes(frame.copy(), inplace=False)["x"]
     assert len(after) == len(before)
-    for old, new in zip(before, after.tolist()):
-        assert new == old or (isinstance(old, float) and math.isnan(old) and pd.isna(new))
+    changed = [(old, new) for old, new in zip(before, after.tolist()) if not (new == old or (isinstance(old, float) and math.isnan(old) and pd.isna(new)))]
+    assert not changed
     if not values:
         assert not pd.api.types.is_numeric_dtype(after)

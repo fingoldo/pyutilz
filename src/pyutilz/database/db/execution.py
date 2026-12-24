@@ -14,19 +14,10 @@ from typing import Any, Dict, FrozenSet, Iterable, Iterator, List, NamedTuple, O
 from pyutilz.core import jsonlib
 from pyutilz.database.exceptions import SQLValidationError
 
-from ._common import (
-    logger,
-    pd,
-    re,
-    datetime,
-    timezone,
-    execute_values,
-    DuplicateTable,
-    InterfaceError,
-    psycopg2,
-    sqlalchemy,
-    PAGE_SIZE,
-)
+import pandas as pd
+import re
+from datetime import datetime, timezone
+from ._common import logger, execute_values, DuplicateTable, InterfaceError, psycopg2, sqlalchemy, PAGE_SIZE
 from ._replay import ROLLED_BACK_CODES, Call, Outcome, in_transaction, is_cursor_collision, may_be_lost_connection, may_repeat, outcome_of
 from .connection import _close_if_dropped, _note_connection_used, _probe_connection, _reconnect_for_retry
 from .sql_helpers import construct_templates_and_values, validate_sql_identifier

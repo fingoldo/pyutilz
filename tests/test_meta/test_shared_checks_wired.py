@@ -336,3 +336,10 @@ def test_the_continue_on_error_gate_sees_every_step(workflow_name: str, tmp_path
         if not find_continue_on_error_steps(planted):
             unseen.append(f"line {number + 1}: {key.strip()}")
     assert not unseen, unseen
+
+
+def test_no_sensitive_library_is_imported_through_a_sibling_module():
+    """The security and hygiene gates read a file's own imports, so `from ._common import subprocess` hides what follows from them."""
+    gate = pytest.importorskip("py_ci_shared.sensitive_reexports")  # not in the pinned release yet
+
+    gate.assert_sensitive_reexports(REPO_ROOT / "src")

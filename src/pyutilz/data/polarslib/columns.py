@@ -4,13 +4,8 @@ Split out of the historical flat ``pyutilz.data.polarslib`` module; re-exported
 from the package ``__init__`` to preserve the public import surface.
 """
 
-from ._common import (
-    Iterable,
-    TypeVar,
-    cs,
-    logger,
-    pl,
-)
+from typing import Iterable, TypeVar
+from ._common import cs, logger, pl
 
 # PROJECT IDIOM for a re-export package's submodules (see also pyutilz/data/pandaslib/frames.py and
 # pyutilz/text/strings/_logproxy.py, which apply the same rule):

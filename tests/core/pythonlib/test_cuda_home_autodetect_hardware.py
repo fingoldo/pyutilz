@@ -94,3 +94,35 @@ def test_check_cpu_flag_returns_false_and_logs_on_missing_flags_key(monkeypatch,
         _cpu_flags.cache_clear()
     assert result is False
     assert any("avx2" in record.message for record in caplog.records)
+
+
+def test_one_failed_cuda_probe_does_not_disable_cuda_for_the_process(monkeypatch):
+    """A transient driver error is tried again; a probe that keeps failing is never cached as an answer."""
+    import numba.cuda as numba_cuda
+
+    calls = []
+
+    def _flaky():
+        calls.append(1)
+        if len(calls) == 1:
+            raise RuntimeError("simulated driver hiccup")
+        return True
+
+    monkeypatch.setattr(numba_cuda, "is_available", _flaky)
+    is_cuda_available.cache_clear()
+    try:
+        answers = [is_cuda_available(), is_cuda_available(), is_cuda_available()]
+
+        def _broken():
+            calls.append(1)
+            raise RuntimeError("simulated broken toolkit")
+
+        monkeypatch.setattr(numba_cuda, "is_available", _broken)
+        is_cuda_available.cache_clear()
+        calls.clear()
+        broken = [is_cuda_available() for _ in range(6)]
+    finally:
+        is_cuda_available.cache_clear()
+    assert answers == [False, True, True]
+    assert broken == [False] * 6
+    assert len(calls) == 6

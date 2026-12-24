@@ -4,25 +4,18 @@ Split out of the historical flat ``pyutilz.core.pythonlib`` module; re-exported 
 package ``__init__`` to preserve the public import surface.
 """
 
-from ._common import (
-    Callable,
-    Iterable,
-    Optional,
-    SizedABC,
-    Union,
-    abspath,
-    contextlib,
-    contextmanager,
-    errno,
-    exists,
-    inspect,
-    join,
-    logger,
-    os,
-    re,
-    shelve,
-    sys,
-)
+import contextlib
+import errno
+import inspect
+import os
+import re
+import shelve
+import sys
+from typing import Callable, Iterable, Optional, Union
+from collections.abc import Sized as SizedABC
+from os.path import abspath, exists, join
+from contextlib import contextmanager
+from ._common import logger
 import io
 import threading
 from typing import Any, Iterator, Literal
@@ -360,7 +353,7 @@ def open_safe_shelve(
     import portalocker
 
     with portalocker.Lock(f"{db_path}.lock", "wb", timeout=timeout) as fh:
-        db = shelve.open(db_path, flag=flag, protocol=protocol, writeback=writeback)  # nosec B301 - db_path is caller-supplied (this context manager's whole purpose is a locked local shelve db)  # audit-exempt: resource_handle_safety -- the @contextmanager finally block closes the shelve
+        db = shelve.open(db_path, flag=flag, protocol=protocol, writeback=writeback)  # nosec B301 - db_path is caller-supplied (this context manager's whole purpose is a locked local shelve db)  # audit-exempt: resource_handle_safety -- the @contextmanager finally block closes the shelve  # deserialize-ok: the caller names and owns this local db, the helper only locks it
         try:
             yield db
         finally:

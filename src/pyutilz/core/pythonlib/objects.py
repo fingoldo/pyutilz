@@ -10,7 +10,10 @@ import operator
 import math
 from typing import Callable, Dict, Iterator, List
 
-from ._common import Any, Iterable, MappingABC, Optional, Sequence, Set, Union, logger, numbers
+import numbers
+from typing import Any, Iterable, Optional, Sequence, Set, Union
+from collections.abc import Mapping as MappingABC
+from ._common import logger
 from .numerics import is_float, to_float
 
 # ----------------------------------------------------------------------------------------------------------------------------

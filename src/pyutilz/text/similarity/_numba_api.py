@@ -11,7 +11,8 @@ from __future__ import annotations
 
 from typing import Union
 
-from ._common import Optional, _stop_set, _validate_coverage_side
+from typing import Optional
+from ._common import _stop_set, _validate_coverage_side
 from ._numba_kernels import HAS_NUMBA
 from .sentences import sentences_similarity
 

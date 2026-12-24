@@ -7,11 +7,11 @@ variants of this function live in ``_numba_api``/``_numba_kernels``.
 
 from __future__ import annotations
 
-from typing import List as _List, Tuple as _Tuple
+from typing import List as _List
+from typing import Optional, Union
+from typing import Tuple as _Tuple
 
 from ._common import (
-    Optional,
-    Union,
     SENTENCES_SIMILARITY_SAFE_TOKEN_THRESHOLD,
     _check_word_coverage,
     _nfc_words,

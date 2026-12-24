@@ -5,7 +5,8 @@ builds the features and asks for them.
 import platform
 from typing import Callable
 
-from ._common import Any, Optional, list_as_struct, logger, pl
+from typing import Any, Optional
+from ._common import list_as_struct, logger, pl
 from .columns import _as_float
 
 # Deferred lookup of the package's patchable names: see the note on this import in aggregations.py.

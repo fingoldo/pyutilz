@@ -7,18 +7,10 @@ from the package ``__init__`` to preserve the public import surface.
 
 import math
 
-from ._common import (
-    Any,
-    Dict,
-    Optional,
-    Tuple,
-    cs,
-    logger,
-    np,
-    pl,
-    textwrap,
-    concat_horizontal_ragged,
-)
+import numpy as np
+import textwrap
+from typing import Any, Dict, Optional, Tuple
+from ._common import cs, logger, pl, concat_horizontal_ragged
 from .columns import clean_numeric
 
 # PROJECT IDIOM for a re-export package's submodules (see also pyutilz/data/pandaslib/frames.py and

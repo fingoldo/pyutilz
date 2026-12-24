@@ -6,7 +6,8 @@ from the package ``__init__`` to preserve the public import surface.
 
 from __future__ import annotations
 
-from ._common import Optional, levenshtein_distance, strip_doubled_characters
+from typing import Optional
+from ._common import levenshtein_distance, strip_doubled_characters
 
 
 def levenshtein_strings_similarity(a: str, b: str) -> float:

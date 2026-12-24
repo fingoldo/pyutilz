@@ -7,7 +7,7 @@ so the whole compatibility layer can be dropped in a single edit when the deprec
 
 from typing import Optional
 
-from ._common import warnings
+import warnings
 
 # Delegation goes through the facade (see the PROJECT IDIOM comment in connection.py) so a caller
 # or test that replaces e.g. ``pyutilz.database.db.read_table_into_dict`` is honoured by the alias.

@@ -30,7 +30,7 @@ def _under_lock(tree: ast.AST) -> Set[int]:
     """The ids of the nodes inside a ``with`` whose context is named like a lock."""
     out: Set[int] = set()
     for node in ast.walk(tree):
-        if isinstance(node, (ast.With, ast.AsyncWith)) and any("lock" in ast.unparse(item.context_expr).lower() for item in node.items):
+        if isinstance(node, (ast.With, ast.AsyncWith)) and any("lock" in ast.dump(item.context_expr).lower() for item in node.items):
             out.update(id(sub) for stmt in node.body for sub in ast.walk(stmt))
     return out
 
@@ -65,20 +65,20 @@ def find_test_then_read(tree: ast.Module) -> List[int]:
     shrinking: Set[str] = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in ("pop", "popitem", "clear"):
-            shrinking.add(ast.unparse(node.func.value))
+            shrinking.add(ast.dump(node.func.value))
         elif isinstance(node, ast.Delete):
-            shrinking.update(ast.unparse(target.value) for target in node.targets if isinstance(target, ast.Subscript))
+            shrinking.update(ast.dump(target.value) for target in node.targets if isinstance(target, ast.Subscript))
     locked = _under_lock(tree)
     found = []
     for node in ast.walk(tree):
         if not (isinstance(node, ast.If) and isinstance(node.test, ast.Compare) and len(node.test.ops) == 1 and isinstance(node.test.ops[0], ast.In)):
             continue
-        key, container = ast.unparse(node.test.left), ast.unparse(node.test.comparators[0])
+        key, container = ast.dump(node.test.left), ast.dump(node.test.comparators[0])
         if container not in shrinking or id(node) in locked:
             continue
         for stmt in node.body:
             if any(
-                isinstance(sub, ast.Subscript) and isinstance(sub.ctx, ast.Load) and id(sub) not in locked and ast.unparse(sub.value) == container and ast.unparse(sub.slice) == key
+                isinstance(sub, ast.Subscript) and isinstance(sub.ctx, ast.Load) and id(sub) not in locked and ast.dump(sub.value) == container and ast.dump(sub.slice) == key
                 for sub in ast.walk(stmt)
             ):
                 found.append(node.lineno)

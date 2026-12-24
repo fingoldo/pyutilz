@@ -6,7 +6,10 @@ package ``__init__`` to preserve the public import surface.
 
 import re
 
-from ._common import Optional, date, datetime, logger, time, timezone
+import time
+from typing import Optional
+from datetime import date, datetime, timezone
+from ._common import logger
 
 # ----------------------------------------------------------------------------------------------------------------------------
 # Time & dates
@@ -43,7 +46,7 @@ def utc_ts_2_locstr(
         }
     if inp_dt is None or inp_dt == "":
         return ""
-    utc_dt = datetime.strptime(inp_dt, input_date_format)  # inp_dt has no tz component (input_date_format has no %z); result is treated as naive-UTC by utc_to_local() below
+    utc_dt = datetime.strptime(inp_dt, input_date_format)  # noqa: DTZ007 -- inp_dt has no tz component (input_date_format has no %z); result is treated as naive-UTC by utc_to_local() below
     res = f"{utc_to_local(utc_dt).strftime(output_date_format)}"
 
     # `dst > 0` already excludes 0 and the isinstance guard already excludes every other falsy
@@ -146,7 +149,7 @@ def datetime_to_utc_timestamp(dt: datetime) -> int:
 
 def age(dob: date) -> int:
     """Returns the whole number of years elapsed between `dob` and today."""
-    today = date.today()  # age is a calendar-date-only computation (no time-of-day), naive date is the correct type here
+    today = date.today()  # noqa: DTZ011 -- age is a calendar-date-only computation (no time-of-day), naive date is the correct type here
     years = today.year - dob.year
     if today.month < dob.month or (today.month == dob.month and today.day < dob.day):
         years -= 1
