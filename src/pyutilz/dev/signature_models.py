@@ -333,10 +333,10 @@ def _default_source(value: Any) -> Optional[str]:
         value = value.item()  # a numpy number
     if type(value) is float and not math.isfinite(value):
         return f'float("{value!r}")'
-    if type(value) is dict:
+    if type(value) is dict:  # exact-type-ok: the source must give the same type, a subclass would come back as its base
         pairs = [(_default_source(key), _default_source(item)) for key, item in value.items()]
         return "{" + ", ".join(f"{key}: {item}" for key, item in pairs) + "}" if all(key and item for key, item in pairs) else None
-    if type(value) in (list, tuple, set, frozenset):
+    if type(value) in (list, tuple, set, frozenset):  # exact-type-ok: the source must give the same type, a subclass would come back as its base
         return _collection_source(value)
     text = repr(value)
     with contextlib.suppress(ValueError, SyntaxError, TypeError, MemoryError, RecursionError):
@@ -350,12 +350,12 @@ def _collection_source(value: Any) -> Optional[str]:
     parts = [_default_source(item) for item in value]
     if not all(parts):
         return None
-    if type(value) is list:
+    if type(value) is list:  # exact-type-ok: the source must give the same type, a subclass would come back as its base
         return f"[{', '.join(map(str, parts))}]"
-    if type(value) is tuple:
+    if type(value) is tuple:  # exact-type-ok: the source must give the same type, a subclass would come back as its base
         return f"({', '.join(map(str, parts))}{',' if len(parts) == 1 else ''})"
     inner = "{" + ", ".join(sorted(map(str, parts))) + "}" if parts else ""
-    return f"frozenset({inner})" if type(value) is frozenset else inner or "set()"
+    return f"frozenset({inner})" if type(value) is frozenset else inner or "set()"  # exact-type-ok: the source must give the same type, a subclass would come back as its base
 
 
 def render_model_source(
