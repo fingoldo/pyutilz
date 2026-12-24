@@ -212,7 +212,7 @@ def replace_content(path: Union[str, "os.PathLike[str]"], data: bytes, *, fsync:
             if not exists:
                 raise
     if tmp_path is None:
-        with open(target, "wb") as f:
+        with open(target, "wb") as f:  # atomic-ok: the folder takes no new file, or the file cannot be replaced
             _write(f)
         return
     try:

@@ -641,7 +641,7 @@ def _adopt_legacy_entries(new_dir: str) -> int:
         legacy_fp = legacy_hw_fingerprint()
         legacy_dir = os.path.join(os.path.dirname(new_dir), legacy_fp)
         adopted = _copy_entries_adopting(legacy_dir, new_dir, legacy_fp, new_fp) if legacy_fp != new_fp and os.path.isdir(legacy_dir) else 0
-        with open(marker, "w", encoding="utf-8") as f:
+        with open(marker, "w", encoding="utf-8") as f:  # atomic-ok: a marker whose presence is all that is read
             f.write(jsonlib.dumps({"adopted_from": legacy_fp, "files": adopted, "ts_utc": _dt.datetime.now(_dt.timezone.utc).isoformat(timespec="seconds")}))
         return adopted
     except Exception as e:

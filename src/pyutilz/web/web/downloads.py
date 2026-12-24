@@ -326,7 +326,7 @@ def _save_body(response: Any, filename: str, chunk_size: int) -> None:
 
 def _copy_body(response: Any, path: str, chunk_size: int) -> None:
     """Write the body of ``response`` to ``path``; raises :class:`WebError` when the connection ended before all of it had arrived."""
-    with open(path, "wb") as fh:
+    with open(path, "wb") as fh:  # atomic-ok: the caller passes the part file
         for chunk in response.iter_content(chunk_size * 1024):
             fh.write(chunk)
     missing = _missing_bytes(response)
