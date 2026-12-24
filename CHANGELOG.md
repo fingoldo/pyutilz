@@ -188,6 +188,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `debugged` refuses coroutine and generator functions, whose errors it never saw.
 - The host route key no longer depends on which BLAS libraries were imported first.
 - Large JSON integers stay exact with orjson, and only jit decorator arguments change a kernel's code version.
 - Submodules imported through a legacy alias are the real modules, and text helpers no longer load joblib or portalocker.

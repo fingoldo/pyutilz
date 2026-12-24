@@ -404,7 +404,7 @@ def job_completed(
         logger.info("No endpoint established for job %s. Check if monitoring credentials are properly configured.", job_id)
 
 
-def monitored(
+def monitored(  # sync-only: a coroutine result is neither None nor a dict, so the check of the result refuses it loudly
     job_id: Optional[str] = None,
     status: int = 0,
     log_data: bool = True,
@@ -452,7 +452,7 @@ def monitored(
             if log_data:
                 logger.info(data)
 
-            local_job_id: str = job_id or func.__name__
+            local_job_id: str = job_id or name_of(func)
             job_completed(job_id=local_job_id, status=status, data=data, provider=provider, api_key=api_key)
 
             return data

@@ -26,7 +26,7 @@ from logging.handlers import RotatingFileHandler  # QueueHandler, TimedRotatingF
 # cd C:\ProgramData\Anaconda3\Scripts
 # python pywin32_postinstall.py -install
 
-from pyutilz.core._function_kinds import name_of
+from pyutilz.core._function_kinds import is_coroutine_function, name_of, refuse_generator
 from pyutilz.core._log_throttle import ONCE, log_throttle, log_throttle_count, log_throttled, reset_log_throttles  # noqa: F401 -- offered here to callers
 from pyutilz.core.pythonlib import filter_elements_by_type, ensure_dict_elem, lookup_in_stack
 from pyutilz.text.strings import json_pg_dumps, suffixize
@@ -632,6 +632,9 @@ def debugged(max_retries: int = 3) -> Callable[[Callable[..., Any]], Callable[..
 
     def decorator_debugged(func):
         """Wrap ``func`` with the debug-on-exception/retry behavior; see :func:`debugged`."""
+        refuse_generator(func, "debugged")
+        if is_coroutine_function(func):
+            raise TypeError(f"debugged cannot wrap the coroutine function {name_of(func)}: its errors appear when it is awaited, which the retry does not see")
 
         @functools.wraps(func)
         def wrapper_debugged(*args, **kwargs):
