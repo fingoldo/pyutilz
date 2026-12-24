@@ -14,6 +14,9 @@ class _Retrier:
     def forget(self, key):
         self.forgotten.append(key)
 
+    def forget_job(self, provider, job_id):
+        pass  # the drop of older pings of the same job has its own test
+
     def clear(self):
         self.submitted.clear()
         self.forgotten.clear()
@@ -169,7 +172,7 @@ class TestHeartbeatTargets:
         assert endpoint == "https://cronitor.link/p/KEY/job1"
         assert params == {"state": "complete"}
         _, _, failing = mon._heartbeat_target("job1", 2, None, "cronitor.io", "KEY")
-        assert failing == {"state": 2}
+        assert failing == {"state": "fail", "status_code": 2}
 
     def test_cronitor_carries_the_message_as_a_query_parameter(self):
         from pyutilz.system import monitoring as mon

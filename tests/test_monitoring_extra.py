@@ -40,7 +40,7 @@ class TestJobCompleted:
         mock_req.post.return_value = MagicMock(status_code=200)
         job_completed(job_id="j", status=1, provider="cronitor.io", api_key="k")
         params = mock_req.post.call_args[1].get("params") or mock_req.post.call_args.kwargs.get("params")
-        assert params["state"] == 1
+        assert (params["state"], params["status_code"]) == ("fail", 1)
 
     @patch("pyutilz.system.monitoring.requests")
     def test_warning_on_bad_status(self, mock_req):

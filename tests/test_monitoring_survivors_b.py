@@ -24,6 +24,9 @@ class _Retrier:
     def forget(self, key):
         self.forgotten.append(key)
 
+    def forget_job(self, provider, job_id):
+        pass  # the drop of older pings of the same job has its own test
+
     def clear(self):
         self.submitted.clear()
         self.forgotten.clear()

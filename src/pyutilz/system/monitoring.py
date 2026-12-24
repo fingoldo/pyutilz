@@ -18,6 +18,8 @@ logger = logging.getLogger(__name__)
 import time
 import asyncio
 import atexit
+import os
+import inspect
 import random
 import functools
 import threading
@@ -28,6 +30,7 @@ from timeit import default_timer as timer
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 from pyutilz.core._function_kinds import is_coroutine_function, name_of, refuse_generator
+from pyutilz.text.secrets_scrub import CREDENTIAL_NAME_RE, redact_secrets
 
 # requests lives under pyutilz's optional [web] extra -- a plain module-level `import requests`
 # forced ANY use of pyutilz.system.monitoring (even functions that never touch job-completion
@@ -189,6 +192,15 @@ class _HeartbeatRetrier:
             if self._pending.pop(key, None) is not None:
                 self._cv.notify_all()
 
+    def forget_job(self, provider: str, job_id: str) -> None:
+        """A terminal ping of a job was delivered: an older pending one, of any state, would arrive after it and overrule it."""
+        with self._cv:
+            older = [key for key, item in self._pending.items() if (item.provider, item.job_id) == (provider, job_id)]
+            for key in older:
+                del self._pending[key]
+            if older:
+                self._cv.notify_all()
+
     @staticmethod
     def _log_gave_up(item: _Pending, now: float) -> None:
         """The one warning a dropped heartbeat gets (each is dropped exactly once, so there is nothing to throttle)."""
@@ -292,6 +304,17 @@ class _HeartbeatRetrier:
 
 _RETRIER = _HeartbeatRetrier()
 
+def _renew_after_fork() -> None:
+    """A forked child has neither the threads of the executor nor that of the retrier, and may have their locks in the taken state."""
+    global _TIMEOUT_EXECUTOR
+    _TIMEOUT_EXECUTOR = concurrent.futures.ThreadPoolExecutor(max_workers=10, thread_name_prefix="timeout_wrapper")
+    atexit.register(_TIMEOUT_EXECUTOR.shutdown, wait=False)
+    _RETRIER.__init__()  # type: ignore[misc]  # what is pending is the parent's to send
+
+
+if hasattr(os, "register_at_fork"):  # not on Windows
+    os.register_at_fork(after_in_child=_renew_after_fork)
+
 # Registered after the executor's shutdown above, so it runs BEFORE it (atexit is LIFO).
 atexit.register(_RETRIER.flush)
 
@@ -314,14 +337,9 @@ def _heartbeat_target(
         if api_key:
             return f"https://hc-ping.com/{api_key}/{job_id}/{status}", data, None
         return f"https://hc-ping.com/{job_id}/{status}", data, None
-    if provider == "cronitor.io":
-        state: Any
-        if status == 0:
-            state = "complete"
-        else:
-            state = status
-
-        params: Dict[str, Any] = dict(state=state)
+    if provider == "cronitor.io" and api_key:  # without a key there is no address: ".../p/None/job" answers 404 for ever
+        # The telemetry API knows run, complete, fail and ok: a number is none of these, so a failure was not seen as one.
+        params: Dict[str, Any] = dict(state="complete") if status == 0 else dict(state="fail", status_code=status)
         if data:
             params["msg"] = str(data)
         return f"https://cronitor.link/p/{api_key}/{job_id}", data, params
@@ -372,6 +390,7 @@ def job_completed(
             """Post the heartbeat, logging (not raising) on a non-OK status or request error; queue a transient failure for retry."""
             if _attempt(endpoint, data, params, provider, job_id):
                 _RETRIER.forget(key)  # delivered, or refused for good: an older pending ping on this stream is obsolete
+                _RETRIER.forget_job(provider, job_id)
             elif retry and _RETRY_ENABLED:
                 _RETRIER.submit(_Pending(key, endpoint, data, params, provider, job_id))
 
@@ -499,7 +518,7 @@ def timeout_wrapper(timeout: float = API_TIMEOUT_SEC, report_actual_duration: bo
                 """Executes func in the dedicated thread, stashing its result or exception for the caller to collect."""
                 try:
                     outcome["result"] = func(*args, **kwargs)
-                except Exception as e:
+                except BaseException as e:  # sys.exit() in the thread ended it in silence, and the caller read None as a result
                     outcome["error"] = e
 
             thread = threading.Thread(target=_run, name=f"timeout_wrapper-{name}", daemon=True)
@@ -528,6 +547,47 @@ def timeout_wrapper(timeout: float = API_TIMEOUT_SEC, report_actual_duration: bo
         return wrapper
     return decorator
 
+def _shown_argument(name: str, value: Any, max_size: int) -> str:
+    """``repr(value)`` for a log: masked when the parameter's name or the text says secret, and cut in the middle when it is long."""
+    if name and CREDENTIAL_NAME_RE.search(name):
+        return "***"
+    text = redact_secrets(repr(value))
+    if len(text) <= max_size:
+        return text
+    half = max_size // 2
+    return f"{text[:half]}...[truncated {len(text) - 2 * half} chars]...{text[len(text) - half:]}"
+
+
+def _slow_call_reporter(
+    func: Callable[..., Any], name: str, threshold: float, logger_name: Optional[str], max_arg_size: int
+) -> Callable[[float, tuple, dict, Optional[BaseException]], None]:
+    """What :func:`log_duration` does when a call of ``func`` has ended: log it when it took longer than the threshold, however it ended."""
+    try:
+        parameters = list(inspect.signature(func).parameters.values())
+    except (TypeError, ValueError):  # some callables written in C have no signature to read
+        parameters = []
+    positional = [p.name for p in parameters if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)]
+    rest = next((p.name for p in parameters if p.kind is p.VAR_POSITIONAL), "")
+
+    def report(start: float, args: tuple, kwargs: dict, failure: Optional[BaseException]) -> None:
+        """Log the call that began at ``start``."""
+        dur = timer() - start
+        if dur <= threshold:
+            return
+        shown = []
+        if max_arg_size > 0:
+            shown = [_shown_argument(positional[i] if i < len(positional) else rest, value, max_arg_size) for i, value in enumerate(args)]
+            shown += [f"{key}={_shown_argument(key, value, max_arg_size)}" for key, value in kwargs.items()]
+        target = logger if logger_name is None else logging.getLogger(logger_name)
+        arguments = f"({', '.join(shown)})"
+        if failure is None:
+            target.info("%s%s took %.2f s.", name, arguments, dur)
+        else:
+            target.info("%s%s took %.2f s and raised %s.", name, arguments, dur, type(failure).__name__)
+
+    return report
+
+
 def log_duration(threshold: float = 1.0, logger_name: Optional[str] = None, max_arg_size: int = 1000) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
     """
     Decorator to measure function execution time and log if it exceeds the threshold.
@@ -544,44 +604,33 @@ def log_duration(threshold: float = 1.0, logger_name: Optional[str] = None, max_
     def decorator(func: Callable[..., Any]) -> Callable[..., Any]:
         """Wraps func so its execution time (and args/kwargs, if it exceeds threshold) is logged."""
         refuse_generator(func, "log_duration")
+        name = name_of(func)
+        report = _slow_call_reporter(func, name, threshold, logger_name, max_arg_size)
 
         @wraps(func)
         def wrapper(*args: Any, **kwargs: Any) -> Any:
             """Calls func, timing it, and logs a message with args/kwargs if the call exceeds threshold seconds."""
             start = timer()
-            result = func(*args, **kwargs)
-            report(timer() - start, args, kwargs)
+            try:
+                result = func(*args, **kwargs)
+            except BaseException as e:
+                report(start, args, kwargs, e)
+                raise
+            report(start, args, kwargs, None)
             return result
 
         @wraps(func)
         async def awaiting_wrapper(*args: Any, **kwargs: Any) -> Any:
             """``wrapper`` for a coroutine function: the time until it has finished."""
             start = timer()
-            result = await func(*args, **kwargs)
-            report(timer() - start, args, kwargs)
+            try:
+                result = await func(*args, **kwargs)
+            except BaseException as e:
+                report(start, args, kwargs, e)
+                raise
+            report(start, args, kwargs, None)
             return result
 
-        def report(dur: float, args: tuple, kwargs: dict) -> None:
-            """Log the call when it took longer than the threshold."""
-            if dur > threshold:
-                logger_msg = logger if logger_name is None else logging.getLogger(logger_name)
-
-                def safe_repr(obj: Any, max_size: int = max_arg_size) -> str:
-                    """Safely repr large objects, truncating if needed."""
-                    repr_str = repr(obj)
-                    if len(repr_str) > max_size:
-                        # Truncate and add ellipsis
-                        half = max_size // 2
-                        # `len - 2*half`, not `len - max_size`: only 2*half characters are KEPT, so
-                        # for an odd max_arg_size the notice under-reported the drop by one.
-                        return f"{repr_str[:half]}...[truncated {len(repr_str) - 2 * half} chars]...{repr_str[-half:]}"
-                    return repr_str
-
-                # Format args and kwargs safely with truncation
-                args_str = ", ".join(safe_repr(arg) for arg in args) if args else ""
-                kwargs_str = ", ".join(f"{k}={safe_repr(v)}" for k, v in kwargs.items()) if kwargs else ""
-                args_kwargs = f"({args_str}{', ' if args and kwargs else ''}{kwargs_str})"
-
-                logger_msg.info("%s%s took %.2f s.", name_of(func), args_kwargs, dur)
         return awaiting_wrapper if is_coroutine_function(func) else wrapper
+
     return decorator
