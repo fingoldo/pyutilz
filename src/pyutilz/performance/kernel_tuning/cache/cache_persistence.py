@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import contextlib
 import datetime as _dt
-import glob as _glob
 from pyutilz.core import jsonlib
 from concurrent.futures import ThreadPoolExecutor
 import os
@@ -31,6 +30,15 @@ from .cache_base import (
 )
 
 _HASHED_KERNEL_DIR = re.compile(r"-[0-9a-f]{16}$")  # the digest suffix of ``_kernel_dir``
+
+
+def _json_files(directory: str) -> list:
+    """The ``*.json`` files of ``directory``, none when it is missing. Not ``glob``, to which a "[" in the path is a pattern."""
+    try:
+        names = os.listdir(directory)
+    except FileNotFoundError:
+        return []
+    return [os.path.join(directory, name) for name in names if name.endswith(".json") and not name.startswith(".")]
 
 
 class _CachePersistenceMixin(_CacheState):
@@ -147,7 +155,7 @@ class _CachePersistenceMixin(_CacheState):
                 self._persist_kernel(name, dict(entry), provenance=prov, remote=False)
             os.replace(legacy, legacy + ".migrated")
             logger.info("kernel_tuning_cache: migrated %d kernels from legacy %s (compatible=%s)", len(kernels), legacy, compatible)
-        except (OSError, jsonlib.JSONDecodeError) as e:
+        except (OSError, ValueError) as e:
             logger.debug("kernel_tuning_cache: legacy migration failed: %s", e)
         finally:
             with contextlib.suppress(OSError):
@@ -243,7 +251,7 @@ class _CachePersistenceMixin(_CacheState):
     def _read_kernel_dir_all(self, kdir: str) -> dict:
         """Every valid kernel record in ``kdir``, grouped by the ``kernel_name`` stored IN the record:
         ``{kernel_name: (sort_key, entry)}`` keeping the newest per name. Pure read, no lock."""
-        files = _glob.glob(os.path.join(kdir, "*.json"))
+        files = _json_files(kdir)
         out: dict = {}
         if not files:
             return out
@@ -253,7 +261,7 @@ class _CachePersistenceMixin(_CacheState):
             try:
                 with open(p, encoding="utf-8") as f:
                     rec = jsonlib.loads(f.read())
-            except (OSError, jsonlib.JSONDecodeError):  # swallow-ok: a foreign or partial entry file is not a cache hit; the next read tunes afresh
+            except (OSError, ValueError):  # swallow-ok: a foreign or partial entry file is not a cache hit; the next read tunes afresh
                 continue
             if not isinstance(rec, dict) or rec.get("schema_version") != SCHEMA_VERSION:
                 continue
@@ -316,7 +324,7 @@ class _CachePersistenceMixin(_CacheState):
             except Exception as e:
                 self._log_remote_failure("write", e)
 
-    def _remote_payload(self) -> dict:
+    def _remote_payload(self, exclude: Optional[str] = None) -> dict:
         """Assemble the legacy-shaped monolithic payload (all kernels) for the
         remote store, so the remote object stays one-per-fingerprint and a peer's
         read-through repopulates every kernel.
@@ -337,7 +345,7 @@ class _CachePersistenceMixin(_CacheState):
             remote_data = None
         if remote_data and remote_data.get("schema_version") == SCHEMA_VERSION:
             for name, entry in (remote_data.get("kernels", {}) or {}).items():
-                if name not in kernels and isinstance(entry, dict):
+                if name not in kernels and name != exclude and isinstance(entry, dict):  # an evicted one must not come back
                     kernels[name] = entry
         return {
             "schema_version": SCHEMA_VERSION,
@@ -366,7 +374,7 @@ class _CachePersistenceMixin(_CacheState):
         always picks the newest of whatever remains).
         """
         try:
-            files = [p for p in _glob.glob(os.path.join(kdir, "*.json"))]
+            files = _json_files(kdir)
         except OSError as exc:
             logger.debug("_gc_kernel_dir: kernel directory cannot be listed, GC skipped: %s: %s", type(exc).__name__, exc)
             return
@@ -379,7 +387,7 @@ class _CachePersistenceMixin(_CacheState):
                 with open(p, encoding="utf-8") as f:
                     rec = jsonlib.loads(f.read())
                 entry = rec.get("entry") if isinstance(rec, dict) else None
-            except (OSError, jsonlib.JSONDecodeError):  # swallow-ok: an unreadable entry sorts as oldest and is evicted first, which is the intended outcome
+            except (OSError, ValueError):  # swallow-ok: an unreadable entry sorts as oldest and is evicted first, which is the intended outcome
                 pass  # unreadable -- sorts as oldest (ts=""), evicted first
             candidates.append((self._record_sort_key(entry, p), p))
         candidates.sort(key=lambda c: c[0])
@@ -453,17 +461,17 @@ class _CachePersistenceMixin(_CacheState):
             return
         self._lazy_entries.pop(kernel_name, None)
         kdir = _kernel_dir(self._path, kernel_name)
-        for p in _glob.glob(os.path.join(kdir, "*.json")):
+        for p in _json_files(kdir):
             with contextlib.suppress(OSError):
                 os.remove(p)
         # The pre-2026-09-26 directory may be shared with other kernels: remove only records naming THIS kernel, or
         # the evicted tuning would be resurrected from there by the next ``_load``.
         legacy = _legacy_kernel_dir(self._path, kernel_name)
-        for p in _glob.glob(os.path.join(legacy, "*.json")):
+        for p in _json_files(legacy):
             try:
                 with open(p, encoding="utf-8") as f:
                     rec = jsonlib.loads(f.read())
-            except (OSError, jsonlib.JSONDecodeError):  # swallow-ok: an unreadable record is not this kernel's tuning; leave it
+            except (OSError, ValueError):  # swallow-ok: an unreadable record is not this kernel's tuning; leave it
                 continue
             if isinstance(rec, dict) and rec.get("kernel_name") == kernel_name:
                 with contextlib.suppress(OSError):

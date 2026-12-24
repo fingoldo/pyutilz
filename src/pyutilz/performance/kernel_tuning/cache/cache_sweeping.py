@@ -137,7 +137,7 @@ class _CacheSweepClaimMixin(_CacheState):
         try:
             with open(path, encoding="utf-8") as f:
                 info = jsonlib.loads(f.read())
-        except (OSError, jsonlib.JSONDecodeError):
+        except (OSError, ValueError):
             info = {}
         pid = int(info.get("pid", 0) or 0)
         start_ts = float(info.get("start_ts", 0.0) or 0.0)

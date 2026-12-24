@@ -15,7 +15,7 @@ import random  # noqa: F401
 import sys  # noqa: F401
 import threading
 import time
-from typing import Any, Callable, Optional, cast  # noqa: F401
+from typing import Any, Callable, Optional, Tuple, cast  # noqa: F401
 
 from .cache_base import (
     SCHEMA_VERSION,
@@ -91,7 +91,7 @@ def _region_constraints_match(dims: dict, constraints: tuple) -> bool:
         elif op == _OP_MIN:
             if not axis_value >= bound:
                 return False
-        elif (_normalize_eq(axis_value) if isinstance(axis_value, tuple) else axis_value) != bound:  # _OP_EQ
+        elif (_normalize_eq(axis_value) if isinstance(axis_value, (tuple, list)) else axis_value) != bound:  # _OP_EQ
             return False
     return True
 
@@ -250,7 +250,7 @@ class KernelTuningCache(_CachePersistenceMixin, _CacheSweepClaimMixin, _CacheTun
         """Raw region list for ``kernel_name`` or None on miss (that kernel's entry only, see :meth:`has`)."""
         entry = self._kernel_entry(kernel_name)
         if entry and entry.get("regions"):
-            return list(entry["regions"])
+            return [dict(region) for region in entry["regions"]]
         return None
 
     def lookup(self, kernel_name: str, **dims) -> Optional[dict]:
@@ -274,14 +274,13 @@ class KernelTuningCache(_CachePersistenceMixin, _CacheSweepClaimMixin, _CacheTun
         again."""
         if not entry:
             return None
-        plan = self._lookup_plan(kernel_name, entry)
-        known_axes = self._plan_cache[kernel_name][2]
+        plan, known_axes = self._compiled_plan(kernel_name, entry)  # both from one read: a concurrent write drops the memo
         for dim_name in dims:
             if dim_name not in known_axes:
                 self._warn_unconstrained_dim(kernel_name, dim_name)
         for constraints, payload in plan:
             if _region_constraints_match(dims, constraints):
-                return cast(Optional[dict], payload)
+                return dict(cast(dict, payload))  # a copy: the caller may change it
         return None
 
     def _warn_unconstrained_dim(self, kernel_name: str, dim_name: str) -> None:
@@ -299,6 +298,10 @@ class KernelTuningCache(_CachePersistenceMixin, _CacheSweepClaimMixin, _CacheTun
         )
 
     def _lookup_plan(self, kernel_name: str, entry: dict) -> list:
+        """The compiled regions of ``entry``, see :meth:`_compiled_plan`."""
+        return self._compiled_plan(kernel_name, entry)[0]
+
+    def _compiled_plan(self, kernel_name: str, entry: dict) -> Tuple[list, frozenset]:
         """Compiled ``[(constraints, payload)]`` plan for one kernel entry, memoized per instance.
 
         ``lookup`` is the per-launch dispatch decision the whole kernel-tuning subsystem exists to
@@ -323,7 +326,7 @@ class KernelTuningCache(_CachePersistenceMixin, _CacheSweepClaimMixin, _CacheTun
             except KeyError:
                 cached = None
         if cached is not None and cached[0] is entry:
-            return cached[1]  # type: ignore[no-any-return]
+            return cached[1], cached[2]
         declared_axes = list(entry.get("axes") or [])
         constraint_keys = {f"{ax}{suf}" for ax in declared_axes for suf in _AXIS_SUFFIXES}
         known_axes = set(declared_axes)
@@ -342,9 +345,10 @@ class KernelTuningCache(_CachePersistenceMixin, _CacheSweepClaimMixin, _CacheTun
                         break
             payload = {k: v for k, v in region.items() if k not in constraint_keys}
             plan.append((tuple(constraints), payload))
+        compiled = (plan, frozenset(known_axes))
         with self._lock:
-            self._plan_cache[kernel_name] = (entry, plan, frozenset(known_axes))
-        return plan
+            self._plan_cache[kernel_name] = (entry, *compiled)
+        return compiled
 
     def _invalidate_plan(self, kernel_name: Optional[str] = None) -> None:
         """Drop the compiled lookup plan for one kernel (or all of them when ``kernel_name`` is
@@ -361,6 +365,8 @@ class KernelTuningCache(_CachePersistenceMixin, _CacheSweepClaimMixin, _CacheTun
         + on driver-update invalidation hooks."""
         with self._lock:
             self._loaded = None
+            self._lazy_entries.clear()
+            self._lazy_layout = None
             self._invalidate_plan()
 
     # ----- metadata / eviction (NO auto-evict on read) -----
@@ -409,7 +415,7 @@ class KernelTuningCache(_CachePersistenceMixin, _CacheSweepClaimMixin, _CacheTun
                 # Refresh the remote object so the eviction propagates (best-effort).
                 if not self._in_memory and self._remote is not None:
                     try:
-                        self._remote.write(hw_fingerprint(), self._remote_payload())
+                        self._remote.write(hw_fingerprint(), self._remote_payload(exclude=kernel_name))
                         self._note_remote_success()
                     except Exception as e:
                         self._log_remote_failure("write", e)

@@ -64,7 +64,7 @@ class _CacheState:
             """Removes every on-disk tuning file of one kernel (best-effort; no-op for in-memory caches)."""
             ...
 
-        def _remote_payload(self) -> dict:
+        def _remote_payload(self, exclude: Optional[str] = ...) -> dict:
             """Assembles the monolithic all-kernels payload for the remote store, merging in peer-only kernels."""
             ...
 
