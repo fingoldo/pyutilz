@@ -324,7 +324,7 @@ def test_the_continue_on_error_gate_sees_every_step(workflow_name: str, tmp_path
     for number, line in enumerate(lines):
         body = line.lstrip()
         key = body[2:] if body.startswith("- ") else body
-        if not key.startswith(("run:", "uses:")):
+        if not key.startswith(("run: ", "uses: ")):  # a bare run: is the key of job defaults
             continue
         column = len(line) - len(key)
         if len(line) - len(body) < 6:  # a job that calls a reusable workflow has no step
