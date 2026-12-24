@@ -182,6 +182,18 @@ class _CacheSweepClaimMixin(_CacheState):
             "kernel_tuning_cache: stealing stale sweep marker for %s " "(pid=%s alive=%s age=%.0fs budget=%.0fs)", kernel_name, pid, not owner_dead, age, budget
         )
         hooks.concurrent_sweep_detected(kernel_name)
+        # Removing and re-creating let two stealers both win. A rename succeeds for one of them only.
+        aside = f"{marker}.stale.{os.getpid()}.{threading.get_ident()}.{time.time_ns()}"
+        try:
+            os.replace(marker, aside)
+        except OSError:
+            return False
+        stale = self._decide_steal(aside)[0]
+        if not stale:  # another stealer was faster and this is its new marker: give it back
+            with contextlib.suppress(OSError):
+                os.link(aside, marker)
         with contextlib.suppress(OSError):
-            os.remove(marker)
+            os.remove(aside)
+        if not stale:
+            return False
         return self._try_create_marker(marker)

@@ -76,6 +76,9 @@ def signature_salt(salt: int = 0) -> int:
     return zlib.crc32(repr((int(salt), sig["logical"], sig["physical"], sig["libraries"])).encode("utf-8")) & 0x7FFFFFFF
 
 
+_SEEN_MAX = 1024
+
+
 class HostRoute:
     """The measured route of one operation: :meth:`choose` returns the name of the form to run for the size dims given.
 
@@ -103,6 +106,8 @@ class HostRoute:
     def _remember(self, key: tuple, value: str) -> bool:
         """Store ``value`` under ``key`` in the log memo; True when it differs from what was stored (the test and the write under one lock)."""
         with self._lock:
+            if len(self._seen) >= _SEEN_MAX and key not in self._seen:
+                self._seen.clear()  # a long-running service sees ever new sizes; the memo only throttles log lines
             changed = self._seen.get(key) != value
             self._seen[key] = value
         return changed

@@ -38,6 +38,7 @@ __all__ = [
 _DEV_PROPS: "dict | None" = None
 _DEV_PROPS_ID: "int | None" = None
 _DEV_PROPS_LOCK = threading.Lock()
+_PROPS_BY_ID: "dict[int, dict]" = {}  # every device probed so far, so that threads on two cards do not re-probe at each switch
 # ``_DEV_PROPS_ID`` after a probe that could not even read the device id: the empty result then stands only while no device is readable, and the
 # first readable device re-queries (a probe during a CUDA hiccup, or under a cupy stand-in, must not blank the limits for the rest of the process).
 _NO_DEVICE_ID = -1
@@ -73,11 +74,11 @@ def device_props() -> dict:
     treat an empty dict as 'no HW info' and fall back to their historical default / KTC sweep."""
     global _DEV_PROPS
     cur = _cupy_device_id()
-    if _cached_props_serve(cur):  # fast path, no lock
-        return _DEV_PROPS  # type: ignore[return-value]
-    with _DEV_PROPS_LOCK:
-        if _cached_props_serve(cur):  # re-check under the lock
+    with _DEV_PROPS_LOCK:  # held for the read too: the properties and the id they belong to are two globals
+        if _cached_props_serve(cur):
             return _DEV_PROPS  # type: ignore[return-value]
+        if _DEV_PROPS is not None and cur is not None and cur in _PROPS_BY_ID:
+            return _PROPS_BY_ID[cur]
         return _device_props_uncached()
 
 
@@ -132,6 +133,12 @@ def _device_props_uncached() -> dict:
     except Exception as e:
         logger.warning("device-property probe failed: %s", e)
         props = {}
+    if not props and dev_id is not None:  # the device is there, reading it failed: ask again next time
+        return props
+    if _DEV_PROPS is None:  # reset from outside
+        _PROPS_BY_ID.clear()
+    if props and dev_id is not None:
+        _PROPS_BY_ID[dev_id] = props
     _DEV_PROPS = props
     _DEV_PROPS_ID = _NO_DEVICE_ID if dev_id is None else dev_id
     return props
@@ -403,6 +410,13 @@ def _kernel_static_shared(kernel: object) -> int:
     return int(reported) if reported is not None and int(reported) > 0 else 0
 
 
+def _within(width: int, max_width: "int | None", pow2: bool) -> int:
+    """``width``, or ``max_width`` when that is smaller (rounded down to a power of two when asked): also the default must fit a kernel written for fewer threads."""
+    if max_width is None or width <= max_width or max_width <= 0:
+        return width
+    return 1 << (int(max_width).bit_length() - 1) if pow2 else int(max_width)
+
+
 def block_size_for(
     kernel: object,
     *,
@@ -438,6 +452,7 @@ def block_size_for(
         if hit is not None and hit[0] is props:
             return int(hit[1])
         chosen = _block_size_for_uncached(regs, static, dyn_smem, min_active_blocks, max_width, work_items, pow2, preferred, default)
+        chosen = _within(chosen, max_width, pow2)
         if len(_BLOCK_SIZE_CACHE) >= _BLOCK_SIZE_CACHE_MAX_SIZE:
             _BLOCK_SIZE_CACHE.clear()
         _BLOCK_SIZE_CACHE[cache_key] = (props, chosen)
