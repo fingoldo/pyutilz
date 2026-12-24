@@ -188,6 +188,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Kernel tunings are keyed by the current GPU, a partly failed GPU probe is no longer kept on disk, and a normal first start logs no warnings.
 - A failed read of the shared kernel cache no longer overwrites other machines' tunings, and a slow store no longer blocks kernel lookups.
 - A plain string in browser.init() or as an index query is no longer taken letter by letter.
 - Small audit fixes: JSONL with Unicode separators, pre-1970 timestamps, `ensure_installed` name mapping, a single string where a list is expected, partial benchmark failures.

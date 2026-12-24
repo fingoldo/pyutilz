@@ -6,6 +6,7 @@ import datetime as _dt
 import errno
 import hashlib
 from pyutilz.core import jsonlib
+from pyutilz.core._log_throttle import ONCE, log_throttle
 from pyutilz.core.atomic_write import replace_content
 from pyutilz.core.env_flag import env_flag
 from pyutilz.core.env_number import env_number
@@ -17,11 +18,13 @@ import threading
 import time
 import uuid
 from functools import lru_cache
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, Generic, List, Optional, TypeVar
 
 from pyutilz.system.gpu_dispatch import cuda_runtime_api, gpu_capability_summary
 
 logger = logging.getLogger(__name__)
+
+_T = TypeVar("_T")
 
 # v4: SAME file layout as v3 -- bumped purely to INVALIDATE every previously-recorded tuning. Until
 # 2026-09-02 ``benchmark.time_backend`` timed backends with NO device synchronize, so every GPU
@@ -108,12 +111,30 @@ def _current_device_id() -> int:
     non-default device."""
     try:
         rt = cuda_runtime_api()
-        if rt is None:
-            raise ImportError("cupy is not installed")
-        return int(rt.getDevice())
+        return 0 if rt is None else int(rt.getDevice())  # no cupy is a normal install, not a failed probe
     except Exception as e:
-        logger.warning("Current CUDA device probe failed (%s), falling back to device 0", e)
+        if log_throttle("kernel_tuning:current_device", ONCE):  # asked at every look-up of a key
+            logger.warning("Current CUDA device probe failed (%s), falling back to device 0", e)
         return 0
+
+
+def _once_per_device(compute: Callable[[], _T]) -> "_PerDevice[_T]":
+    """``compute`` cached for each CUDA device that is current when it is asked for, with ``cache_clear`` as on ``lru_cache``."""
+    return _PerDevice(compute)
+
+
+class _PerDevice(Generic[_T]):
+    """A value that depends on the current CUDA device (and on whether the run opted out of the GPU): computed once for each."""
+
+    def __init__(self, compute: Callable[[], _T]) -> None:
+        self._cached = lru_cache(maxsize=None)(lambda device: compute())
+        self.__doc__ = compute.__doc__
+
+    def __call__(self) -> _T:
+        return self._cached(-1 if _gpu_opted_out() else _current_device_id())
+
+    def cache_clear(self) -> None:
+        self._cached.cache_clear()
 
 
 _CUPY_VERSION_RE = re.compile(r"""^__version__\s*=\s*['"]([^'"]+)['"]""", re.MULTILINE)
@@ -252,6 +273,9 @@ def _one_dist_version(name: str) -> Optional[str]:
         from importlib import metadata
 
         return _token(metadata.version(name))
+    except ImportError as e:  # PackageNotFoundError: one of the names under which the package may be installed
+        logger.debug("distribution %s is not installed (%s)", name, e)
+        return None
     except Exception as e:
         logger.warning("distribution %s version unavailable (%s)", name, e)
         return None
@@ -361,7 +385,9 @@ _HW_FP_FRESHNESS_SECONDS = 7 * 24 * 3600  # 7 days
 def _hw_fp_selector() -> str:
     """Which devices this process can see: persisted entries are keyed by it so a run routed to another GPU does not reuse another device's key."""
     visible = os.environ.get("CUDA_VISIBLE_DEVICES", "").strip()
-    return visible if visible else "default"
+    selector = visible if visible else "default"
+    device = _current_device_id()
+    return f"{selector}|d{device}" if device else selector
 
 
 def _hw_fp_path() -> Optional[str]:
@@ -378,6 +404,8 @@ def _load_hw_fp_entries(path: str) -> Dict[str, Any]:
     try:
         with open(path, encoding="utf-8") as f:
             data = jsonlib.loads(f.read())
+    except FileNotFoundError:  # the first start on this host
+        return {}
     except (OSError, ValueError) as exc:
         logger.warning("_load_hw_fp_entries: hardware fingerprint file unreadable, entries discarded: %s: %s", type(exc).__name__, exc)
         return {}
@@ -413,7 +441,10 @@ def _read_hw_fingerprint_from_disk(selector: Optional[str] = None) -> Optional[s
 
 def _write_hw_fingerprint_to_disk(fingerprint: str, selector: Optional[str] = None) -> None:
     """Persist the freshly-computed hardware fingerprint under ``selector``. Best-effort: silently swallows write errors (read-only homedir,
-    permissions, etc.) so the in-memory lru_cache still works. Callers must not pass a fingerprint derived from a failed or opted-out probe."""
+    permissions, etc.) so the in-memory cache still works.
+
+    Two processes that write different selectors at the same moment can lose one entry: the file is replaced whole, without a lock. The loser probes the
+    hardware again at its next start (about 2 s), and no wrong key results, which is why there is no lock. Callers must not pass a fingerprint derived from a failed or opted-out probe."""
     tmp: Optional[str] = None
     try:
         path = _hw_fp_path()
@@ -439,7 +470,7 @@ def _write_hw_fingerprint_to_disk(fingerprint: str, selector: Optional[str] = No
                 os.remove(tmp)
 
 
-@lru_cache(maxsize=1)
+@_once_per_device
 def hw_fingerprint() -> str:
     """Per-host key. Format::
 
@@ -455,7 +486,7 @@ def hw_fingerprint() -> str:
     ``legacy_hw_fingerprint``), so nothing has to be tuned again.
 
     The hardware part is cached two ways:
-      * ``lru_cache(maxsize=1)`` for the process lifetime.
+      * In memory for the process lifetime, once for each CUDA device that is current when the key is asked for.
       * On-disk JSON at ``<cache_dir>/.hw_fingerprint.json`` shared across processes (7-day freshness, entries keyed by the visible-device
         selector, re-validated against the installed numba / cupy versions; delete the file or set ``PYUTILZ_HW_FP_REFRESH=1`` to force a
         re-probe after a driver or GPU swap). The thread count is appended after the read, never persisted.
@@ -463,7 +494,7 @@ def hw_fingerprint() -> str:
     The cross-process cache exists because ``_cpu_model_slug()`` calls ``cpuinfo.get_cpu_info()`` (~1.9s cold on Windows) and the GPU probe
     queries nvidia-smi (~100ms-2s cold).
 
-    Only a definite answer is persisted: a failed probe (``gpu-unknown``) and an opted-out run (``CUDA_VISIBLE_DEVICES`` empty,
+    Only a definite answer is persisted: a failed probe (``gpu-unknown``, a GPU without a name or without its identity) and an opted-out run (``CUDA_VISIBLE_DEVICES`` empty,
     ``PYUTILZ_DISABLE_GPU=1`` or a registered opt-out predicate) are keyed in memory only, and an opted-out run does not read the GPU
     entries either, so it resolves the CPU-only key of the hardware it will actually use. A host where the stack reports zero devices without
     error persists ``no-gpu`` as before.
@@ -498,12 +529,12 @@ def hw_fingerprint() -> str:
             logger.warning("GPU identity probe failed (%s), key carries no device details", e)
             identity = "dx"
         base = f"cpu_{cpu}_gpu_{gpu}_cc{cc}_{identity}_{stamp}"
-    if not opted_out and gpu != _GPU_UNKNOWN:
+    if not opted_out and gpu not in (_GPU_UNKNOWN, "unknown") and "_dx_" not in base:  # a partial answer must not stay for a week
         _write_hw_fingerprint_to_disk(base)
     return base + threads
 
 
-@lru_cache(maxsize=1)
+@_once_per_device
 def legacy_hw_fingerprint() -> str:
     """The key :func:`hw_fingerprint` had before 2026-11-25 (CPU model string; GPU name, capability, device index, power-of-two VRAM class, driver, runtime; numba and cupy versions; numba threads).
 
@@ -749,7 +780,7 @@ def _safe_version(import_name: str, attr: str = "__version__") -> Optional[str]:
         return None
 
 
-@lru_cache(maxsize=1)
+@_once_per_device
 def _build_provenance_cached() -> dict:
     """Inner memoized worker for :func:`_build_provenance` -- see its docstring. Returns the SHARED
     snapshot; never hand this object to a caller."""

@@ -158,11 +158,12 @@ class TestSlugDetails:
 
 
 class TestDistributionVersions:
-    def test_a_missing_distribution_is_none_and_logs_its_name(self, caplog):
-        with caplog.at_level(logging.WARNING, logger=cache_base.logger.name):
+    def test_a_missing_distribution_is_none_and_is_no_warning(self, caplog):
+        with caplog.at_level(logging.DEBUG, logger=cache_base.logger.name):
             assert cache_base._one_dist_version("definitely-missing-dist-xyz") is None
         messages = [rec.getMessage() for rec in caplog.records]
-        assert any(m.startswith("distribution definitely-missing-dist-xyz version unavailable (") for m in messages)
+        assert any(m.startswith("distribution definitely-missing-dist-xyz is not installed (") for m in messages)
+        assert not [rec for rec in caplog.records if rec.levelno >= logging.WARNING]
 
     def test_the_first_installed_name_wins_over_a_missing_one(self):
         assert cache_base._dist_version("definitely-missing-dist-xyz", "pytest") == cache_base._one_dist_version("pytest")
