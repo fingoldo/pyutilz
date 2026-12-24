@@ -60,3 +60,36 @@ def test_main_injects_into_its_caller(monkeypatch):
     caller["main"] = notebook_init.main
     exec("main()", caller)  # nosec B102
     assert caller["injected_marker"] is sys
+
+
+def test_a_single_provider_name_is_not_taken_letter_by_letter_in_any_knob():
+    from pyutilz.llm.openrouter_provider import OpenRouterProvider
+
+    provider = OpenRouterProvider(
+        api_key="k",  # pragma: allowlist secret
+        provider_order="azure",
+        provider_only="azure",
+        provider_quantizations="int8",
+        models_fallback="vendor/model",
+        transforms="middle-out",
+    )
+    assert provider._provider_field["order"] == ["azure"]
+    assert provider._provider_field["only"] == ["azure"]
+    assert provider._provider_field["quantizations"] == ["int8"]
+    assert list(provider._models_fallback) == ["vendor/model"]
+    assert list(provider._transforms) == ["middle-out"]
+
+
+def test_a_query_given_as_a_sentence_is_split_into_words():
+    from pyutilz.text.similarity import SentenceSimilarityIndex
+
+    index = SentenceSimilarityIndex([["replace", "the", "brake", "pads"], ["paint", "the", "fence"]])
+    assert index.query("replace the brake pads") == index.query(["replace", "the", "brake", "pads"])
+
+
+def test_browser_init_keeps_one_cookie_name_whole(monkeypatch):
+    from pyutilz.web import browser
+
+    monkeypatch.setattr(browser, "required_cookies", ())
+    browser.init(required_cookies="session")
+    assert browser.required_cookies == ("session",)

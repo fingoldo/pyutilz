@@ -188,6 +188,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A plain string in browser.init() or as an index query is no longer taken letter by letter.
 - Small audit fixes: JSONL with Unicode separators, pre-1970 timestamps, `ensure_installed` name mapping, a single string where a list is expected, partial benchmark failures.
 - GPU launch helpers retry a failed property read and respect `max_width`; a stale sweep marker has one new owner.
 - Kernel tuning cache: a remote eviction sticks, bracketed paths and damaged files work, reset() rereads disk, and lookups hand out copies.

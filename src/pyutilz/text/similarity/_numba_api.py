@@ -9,6 +9,8 @@ the two branches below is ever live in a process, mirroring the original
 
 from __future__ import annotations
 
+from typing import Union
+
 from ._common import Optional, _stop_set, _validate_coverage_side
 from ._numba_kernels import HAS_NUMBA
 from .sentences import sentences_similarity
@@ -247,8 +249,10 @@ if HAS_NUMBA:
                 self._cand_starts[i] = pos
                 pos += self._word_counts[i]
 
-        def query(self, query_words: list[str]) -> list:
+        def query(self, query_words: Union[list[str], str]) -> list:
             """Compare query against all indexed candidates. Returns list of similarities."""
+            if isinstance(query_words, str):  # a sentence, not a list of its letters
+                query_words = query_words.split()
             query_words = _strip_stop_words(query_words, self._stop_set)
             n_query = len(query_words)
             if n_query < 1:
@@ -374,8 +378,10 @@ else:
             self._stop_set = _stop_set(stop_words)
             if required_coverage is not None or required_matched_words is not None:
                 _validate_coverage_side(coverage_side)
-        def query(self, query_words: list) -> list:
+        def query(self, query_words: Union[list, str]) -> list:
             """Compare query against all indexed candidates. Returns list of similarities."""
+            if isinstance(query_words, str):  # a sentence, not a list of its letters
+                query_words = query_words.split()
             return [
                 sentences_similarity(
                     query_words,

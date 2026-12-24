@@ -183,6 +183,9 @@ def init(**params) -> None:
     unknown = sorted(set(params) - _SETTINGS)
     if unknown:
         raise TypeError(f"browser.init() has no setting {', '.join(unknown)}; the settings are {', '.join(sorted(_SETTINGS))}")
+    for name in ("logout_signs", "successful_login_signs", "required_cookies"):  # one string is one item, not its letters
+        if name in params:
+            params[name] = (params[name],) if isinstance(params[name], str) else params[name]
     globals().update(params)
 
 def close_browser() -> None:
