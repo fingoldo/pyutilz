@@ -1,13 +1,7 @@
 """py-ci-shared gates adopted with the e13229e pin, all at zero findings: concurrency/IO hygiene, numerics, CI wiring, test hygiene.
 
-Floors sit well under the measured counts (src/pyutilz about 270 parsed files, tests/ about 320). Not wired, with the reason:
-``stdlib_json_ban`` (openrouter_speech hashes request bodies with stdlib json ``sort_keys``; the ban is an opt-in house style),
-``pickle_state_completeness`` (flags the lock-guarded counters of SpeechAccounting that are meant to be pickled),
-``env_flag_parsing`` (flags path and number variables, not boolean flags), ``runtime_registry_mutation`` (``kernel_tuner`` is a
-decorator that registers at import, so every process that imports the kernel module replays it), ``drifted_duplicate_literals``
-(the 15.0 s and 120.0 s defaults sit in unrelated packages that must not import each other), ``patch_target_read_at_call``
-(its 38 hits are all patches of the ``openrouter_provider`` and ``kernel_tuning.cache`` facades, which the code reads late through
-``sys.modules`` / ``_pkg()`` on purpose to keep the import graph acyclic; the gate cannot see that lookup, see audits/implemented/2026-11-05/).
+Floors sit well under the measured counts (src/pyutilz about 270 parsed files, tests/ about 320). The gates that are not wired are in
+``_LEFT_OUT`` with the reason and the number of findings that the reason speaks of; a test runs them, so a reason that stopped being true is noticed.
 """
 
 from __future__ import annotations
@@ -70,6 +64,12 @@ from py_ci_shared.vacuous_loop_assertions import assert_no_new_floorless_loop
 from py_ci_shared.validation_errors_echo_input import assert_validation_errors_echo_input
 from py_ci_shared.vendored_internal_imports import assert_no_vendored_internal_imports
 from py_ci_shared.wallclock_test_waits import assert_no_new_wallclock_test_waits
+from py_ci_shared.drifted_duplicate_literals import find_drifted_duplicate_literals
+from py_ci_shared.env_flag_parsing import assert_env_flags_use_one_parser
+from py_ci_shared.patch_target_read_at_call import assert_patch_target_read_at_call
+from py_ci_shared.pickle_state_completeness import assert_no_pickle_state_gaps
+from py_ci_shared.runtime_registry_mutation import find_runtime_registry_writes
+from py_ci_shared.stdlib_json_ban import find_stdlib_json_imports
 from py_ci_shared.disposition_test_references import assert_disposition_tests_exist
 from py_ci_shared.workflow_runner_labels import assert_workflow_runner_labels_pinned
 from py_ci_shared.wrapper_protocol_parity import assert_wrapper_protocol_parity
@@ -102,6 +102,7 @@ _SRC_GATES = [
     assert_no_crlf_writes,
     assert_no_machine_specific_paths,
     assert_persisted_negative_probe,
+    assert_no_pickle_state_gaps,
     assert_no_plotly_annotation_loops,
     assert_polars_null_equality,
     assert_predictable_tmp_path,
@@ -305,3 +306,39 @@ def test_workflow_runner_labels_are_pinned():
 def test_baseline_is_a_decision_not_a_landfill(baseline):
     """Every accepted entry of every baseline carries its reason, and none is stale."""
     assert_baseline_is_honest(baseline)
+
+
+def test_every_patch_in_the_tests_reaches_the_code_under_test():
+    """A patch of a name that the module only imports, and no function reads through it, changes nothing."""
+    assert_patch_target_read_at_call([TESTS], [REPO_ROOT / "src"])
+
+
+def test_environment_flags_are_read_by_one_parser():
+    assert_env_flags_use_one_parser(_py_files(SRC), REPO_ROOT, ("PYUTILZ_",), min_files=FLOOR)
+
+
+# gate -> (its findings, how many there are, why it is not wired)
+_LEFT_OUT = {
+    "stdlib_json_ban": (
+        lambda: find_stdlib_json_imports(SRC, include_tests=False),
+        5,
+        "jsonlib itself; NaN has to be refused, not written as null; the decode error that httpx raises; request-body hashes; a module that runs on the stdlib alone",
+    ),
+    "runtime_registry_mutation": (
+        lambda: find_runtime_registry_writes(_py_files(SRC), REPO_ROOT),
+        1,
+        "kernel_tuner is a decorator that registers at import, so every process that imports the kernel module replays it",
+    ),
+    "drifted_duplicate_literals": (
+        lambda: find_drifted_duplicate_literals(SRC),
+        6,
+        "HTTP status codes, and equal numbers that bound unrelated things in packages that must not import each other",
+    ),
+}
+
+
+@pytest.mark.parametrize("name", sorted(_LEFT_OUT))
+def test_a_gate_is_left_out_only_while_its_findings_are_those_of_the_reason(name):
+    find, expected, reason = _LEFT_OUT[name]
+    found = find()
+    assert len(found) == expected, f"{name} is left out because of: {reason}. It now has {len(found)} findings, not {expected}: judge them, or wire the gate.\n" + "\n".join(map(str, found[:60]))

@@ -10,6 +10,7 @@ import pytest
 from pyutilz.performance.kernel_tuning.benchmark import hardware_busy
 
 from pyutilz.performance.kernel_tuning import cache as ktc
+from pyutilz.performance.kernel_tuning.cache import cache_persistence
 
 
 @pytest.fixture
@@ -285,7 +286,7 @@ class TestProvenance:
         # Fresh instance (no in-memory state) + a mocked NEW driver version.
         fresh = ktc.KernelTuningCache()
         with mock.patch.object(
-            ktc, "_build_provenance",
+            cache_persistence, "_build_provenance",
             return_value={"cuda_driver_version": 12300},
         ):
             assert fresh._load() is None  # stale -> miss (the only kernel is filtered out)
