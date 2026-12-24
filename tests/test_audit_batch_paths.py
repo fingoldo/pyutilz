@@ -52,9 +52,12 @@ def test_every_connection_keyword_set_has_keepalives():
 def test_every_public_submodule_is_reachable_as_an_attribute(package):
     parent = import_module(package)
     hook = parent.__getattr__
-    for info in pkgutil.iter_modules(parent.__path__):
-        if not info.name.startswith("_"):
-            try:
-                assert hook(info.name) is not None
-            except ImportError:  # an extra that is not installed is another matter than a name that the hook does not know
-                pass
+    names = [info.name for info in pkgutil.iter_modules(parent.__path__) if not info.name.startswith("_")]
+    unknown = []
+    for name in names:
+        try:
+            if hook(name) is None:
+                unknown.append(name)
+        except ImportError:  # an extra that is not installed is another matter than a name that the hook does not know
+            pass
+    assert names and not unknown, unknown

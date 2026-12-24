@@ -12,13 +12,15 @@ from pyutilz.core import jsonlib
 from pyutilz.performance.kernel_tuning.code_versioning import compute_code_version
 
 
-def _run(code):
+def _run(code) -> str:
+    """What a new interpreter wrote to stderr when ``code`` failed in it, empty when it passed."""
     source = os.path.dirname(os.path.dirname(pyutilz.__file__))  # the tree under test, not an installed copy
-    subprocess.run([sys.executable, "-c", code], check=True, timeout=200, env={**os.environ, "PYTHONPATH": source})
+    done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False, timeout=200, env={**os.environ, "PYTHONPATH": source})
+    return "" if done.returncode == 0 else done.stderr or f"exit code {done.returncode}"
 
 
 def test_a_submodule_imported_through_an_alias_is_the_real_module():
-    _run(
+    assert not _run(
         "import pyutilz\n"
         "import pyutilz.strings.jsonutils as early\n"
         "import pyutilz.text.strings.jsonutils as real\n"
@@ -27,11 +29,11 @@ def test_a_submodule_imported_through_an_alias_is_the_real_module():
 
 
 def test_a_star_import_from_an_alias_binds_names():
-    _run("from pyutilz.strings import *\nimport pyutilz.text.strings as real\nassert [n for n in dir(real) if not n.startswith('_') and n in globals()]\n")
+    assert not _run("from pyutilz.strings import *\nimport pyutilz.text.strings as real\nassert [n for n in dir(real) if not n.startswith('_') and n in globals()]\n")
 
 
 def test_text_helpers_import_neither_joblib_nor_portalocker():
-    _run("import sys\nimport pyutilz.text.strings\nassert 'joblib' not in sys.modules and 'portalocker' not in sys.modules\n")
+    assert not _run("import sys\nimport pyutilz.text.strings\nassert 'joblib' not in sys.modules and 'portalocker' not in sys.modules\n")
 
 
 @pytest.mark.parametrize("text", ["18446744073709551617", '{"wei": 123456789012345678901234567890}', b"[-99999999999999999999]"])
@@ -57,7 +59,7 @@ def test_only_jit_arguments_of_decorators_count(tmp_path, monkeypatch):
 
 
 def test_the_host_salt_does_not_depend_on_the_import_order():
-    _run(
+    assert not _run(
         "from pyutilz.performance.kernel_tuning import host_routing as hr\n"
         "before = hr.signature_salt()\n"
         "import scipy.linalg\n"

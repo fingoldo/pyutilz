@@ -52,7 +52,7 @@ def test_a_module_that_is_not_imported_gives_import_error():
 
 def test_serialization_does_not_bring_psutil_and_numpy():
     code = "import sys; from pyutilz.core import serialization; sys.exit('psutil' in sys.modules)"
-    subprocess.run([sys.executable, "-c", code], cwd=SRC, check=True, timeout=80)  # nosec B603
+    assert subprocess.run([sys.executable, "-c", code], cwd=SRC, check=False, timeout=80).returncode == 0  # nosec B603
 
 
 def test_a_truncated_payload_raises():

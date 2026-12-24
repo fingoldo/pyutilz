@@ -15,4 +15,4 @@ def test_closed_findings_name_their_siblings():
     check = getattr(gate, "assert_closed_findings_name_siblings", None)
     if check is None:
         pytest.skip("the installed py-ci-shared has no sibling check yet")
-    check(AUDITS, since="2026-12-24")
+    assert check(AUDITS, since="2026-12-24") is None
