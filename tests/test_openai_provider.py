@@ -332,12 +332,12 @@ class TestPricingLookupAndUnknownModels:
         assert price_log.calls == [(_UNKNOWN, ("gpt-7-luna", "gpt-6-luna"))]
 
     def test_the_warning_is_throttled_for_each_model_under_its_own_key(self, price_log):
-        from pyutilz.dev import logginglib as ll
+        from pyutilz.core import _log_throttle
 
         provider = self._provider()
         provider._priced_as("zzz-keyed")
         provider._priced_as("zzz-keyed")
-        assert "openai.unknown_model:zzz-keyed" in ll._log_throttle_last
+        assert "openai.unknown_model:zzz-keyed" in _log_throttle._log_throttle_last
         assert len(price_log.calls) == 1
 
     def test_a_model_that_bills_cache_writes_has_a_rate_for_them(self):

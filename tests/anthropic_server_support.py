@@ -102,6 +102,15 @@ def _block_events(index: int, block: dict[str, Any]) -> list[dict[str, Any]]:
     return [*opened, *({"type": "content_block_delta", "index": index, "delta": delta} for delta in deltas), {"type": "content_block_stop", "index": index}]
 
 
+def batch_state(url: str, number: int, status: str, **fields: Any) -> Reply:
+    """What the API at ``url`` says about the batch ``number``."""
+    times = {"created_at": "2026-12-01T00:00:00Z", "expires_at": "2026-12-02T00:00:00Z", "ended_at": None, "archived_at": None, "cancel_initiated_at": None}
+    counts = dict.fromkeys(("processing", "succeeded", "errored", "canceled", "expired"), 0)
+    results = f"{url}/v1/messages/batches/msgbatch_{number}/results" if status == "ended" else None
+    head = {"id": f"msgbatch_{number}", "type": "message_batch", "processing_status": status, "request_counts": counts, "results_url": results}
+    return Reply(200, [jsonlib.dumps_bytes({**head, **times, **fields})])
+
+
 def _event(event: dict[str, Any]) -> bytes:
     return b"event: %s\ndata: %s\n\n" % (event["type"].encode(), jsonlib.dumps_bytes(event))
 
@@ -205,8 +214,4 @@ class MessagesServer(ScriptedServer):
 
     def _batch_state(self, number: int, status: str, **fields: Any) -> Reply:
         """What the API says about the batch ``number``."""
-        times = {"created_at": "2026-12-01T00:00:00Z", "expires_at": "2026-12-02T00:00:00Z", "ended_at": None, "archived_at": None, "cancel_initiated_at": None}
-        counts = dict.fromkeys(("processing", "succeeded", "errored", "canceled", "expired"), 0)
-        results = f"{self.url}/v1/messages/batches/msgbatch_{number}/results" if status == "ended" else None
-        head = {"id": f"msgbatch_{number}", "type": "message_batch", "processing_status": status, "request_counts": counts, "results_url": results}
-        return Reply(200, [jsonlib.dumps_bytes({**head, **times, **fields})])
+        return batch_state(self.url, number, status, **fields)

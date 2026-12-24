@@ -120,6 +120,19 @@ def test_get_cpu_freq_does_not_swallow_an_exception_from_psutil():
         pc.get_cpu_freq(psutil_module=_fake_psutil(cpu_freq=boom))
 
 
+def test_get_cpu_freq_that_is_not_implemented_is_an_absence(caplog):
+    """On Linux psutil has the function and raises NotImplementedError where the kernel gives no frequency, in many containers for example."""
+
+    def unknown(percpu=False):
+        raise NotImplementedError("can't find current frequency file")
+
+    without_a_file = _fake_psutil(cpu_freq=unknown)
+    with caplog.at_level("INFO", logger=pc.logger.name):
+        assert pc.get_cpu_freq(psutil_module=without_a_file) is None
+        assert pc.get_cpu_freq_current_mhz(psutil_module=without_a_file) is None
+    assert len([r for r in caplog.records if "cpu_freq" in r.getMessage()]) == 1
+
+
 def test_get_cpu_freq_logs_absence_only_once(caplog):
     absent = _fake_psutil()
     with caplog.at_level("INFO", logger=pc.logger.name):

@@ -36,7 +36,7 @@ from dataclasses import dataclass, replace
 from typing import Any
 
 from pyutilz.llm._client_errors import section
-from pyutilz.llm._pricing import LongContextTier
+from pyutilz.llm._pricing import LongContextTier, listed_price_per_1m
 
 logger = logging.getLogger(__name__)
 
@@ -128,9 +128,10 @@ CLAUDE_MODELS: dict[str, ClaudeModelSpec] = {
 UNKNOWN_CLAUDE_MODEL = ClaudeModelSpec(4.0, 20.0, 64_000, _1M, assumed=True)
 
 # ``claude-haiku-5-5`` is listed above since Anthropic documents its price. A model the table lacks is priced from the OpenRouter catalogue (the live
-# listing of the same model, :func:`_openrouter_claude_spec`); only when that lists no row either does the unknown-model default apply. The default's
-# own max-output and context figures are ours and are NOT a cap sent to the model; the Claude Code provider never sends max_tokens. The CLI reported
-# the Haiku 5.5 limits too (``modelUsage``, 2026-10-12, CLI 2.1.296): ``maxOutputTokens`` 128,000 and ``contextWindow`` 1,000,000.
+# listing of the same model, :func:`_openrouter_claude_spec`); only when that lists no row either, or cannot be read, does the unknown-model default
+# apply. The default's own max-output and context figures are ours. AnthropicProvider asks for that many tokens when the caller names no number, because
+# the API requires one; the Claude Code provider never sends max_tokens. The CLI reported the Haiku 5.5 limits too (``modelUsage``, 2026-10-12, CLI
+# 2.1.296): ``maxOutputTokens`` 128,000 and ``contextWindow`` 1,000,000.
 
 # Claude Code's model aliases, as the CLI resolves them (``claude --model opus``). Verified 2026-09-26 against
 # CLI 2.1.263 by reading ``modelUsage`` off a live ``--output-format json`` result: ``opus`` is Opus 5, not the
@@ -157,7 +158,8 @@ _VERSION_FIRST = re.compile(r"^claude-((?:[4-9]|[1-9]\d)(?:-\d{1,2})?)-([a-z]+)"
 #: https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonBedrockFoundationModels/current/us-gov-west-1/index.json
 _GOVCLOUD_MULTIPLIER = 1.20
 
-_warned_unknown: set[str] = set()
+#: What the log has said about models that the table lacks: ``(model, whether OpenRouter lists it)``.
+_warned_unknown: set[tuple[str, bool]] = set()
 
 
 def resolve_claude_model(model: str) -> tuple[str, ClaudeModelSpec] | None:
@@ -177,6 +179,8 @@ def resolve_claude_model(model: str) -> tuple[str, ClaudeModelSpec] | None:
 #: OpenRouter lookups already made, by the normalised model name; None is a name the catalogue does not list.
 _OPENROUTER_LOOKUPS_MAX_SIZE = 256
 _openrouter_specs: dict[str, tuple[str, ClaudeModelSpec] | None] = {}
+#: The catalogue that they were looked up in. The next one may have other prices, and models that this one lacks.
+_openrouter_specs_source: dict[str, dict[str, Any]] | None = None
 # Guards the check-evict-insert sequence below: two threads racing at the size cap would otherwise evict the same key.
 _openrouter_specs_lock = threading.Lock()
 
@@ -209,15 +213,15 @@ def _listing_spec(entry: dict) -> ClaudeModelSpec | None:
 
     None without prices. An entry that is silent about thinking or the parameters leaves both to the shape of the newest models.
     """
-    pricing = entry.get("pricing") or {}
-    try:
-        input_per_1m = float(pricing["prompt"]) * _1M
-        output_per_1m = float(pricing["completion"]) * _1M
-        cached = pricing.get("input_cache_read")
-        cache_read = float(cached) * _1M / input_per_1m if cached is not None and input_per_1m else ClaudeModelSpec.cache_read_multiplier
-    except (KeyError, TypeError, ValueError) as exc:
-        logger.warning("_listing_spec: listing entry has unusable pricing, entry dropped: %s: %s", type(exc).__name__, exc)
+    from pyutilz.llm.openrouter_provider._catalogue import long_prompt_tier  # lazy: the catalogue module imports this package
+
+    pricing = section(entry, "pricing")
+    input_per_1m, output_per_1m = listed_price_per_1m(pricing.get("prompt")), listed_price_per_1m(pricing.get("completion"))
+    if input_per_1m is None or output_per_1m is None:
+        logger.warning("OpenRouter lists %s without a usable price, so its listing is not used: %r", entry.get("id"), pricing)
         return None
+    cached = listed_price_per_1m(pricing.get("input_cache_read"))
+    cache_read = cached / input_per_1m if cached is not None and input_per_1m else ClaudeModelSpec.cache_read_multiplier
     top = entry.get("top_provider") or {}
     stated_max = top.get("max_completion_tokens")
     max_output = int(stated_max if stated_max is not None else UNKNOWN_CLAUDE_MODEL.max_output)
@@ -231,6 +235,7 @@ def _listing_spec(entry: dict) -> ClaudeModelSpec | None:
         max_output,
         context,
         cache_read_multiplier=cache_read,
+        long_prompt=long_prompt_tier(pricing),
         effort_levels=levels if levels else ClaudeModelSpec.effort_levels,
         # Every model that can be told not to think takes this value but Sonnet 5.5, and that one counts as mandatory in the listing.
         thinking_off="disabled" if reasoning.get("mandatory") is False else None,
@@ -244,22 +249,20 @@ def _openrouter_claude_spec(name: str) -> tuple[str, ClaudeModelSpec] | None:
 
     ``name`` is one of :func:`_place_and_name`, and the ids of the listing are read by the same rules. Matches only ``anthropic/<name>``:
     variants such as ``:batch`` and aliases such as ``~anthropic/claude-haiku-latest`` are NOT the model's own
-    price. Without a catalogue the answer holds for this call only: a fetch can fail, and on the event loop there is none.
+    price. What was found holds as long as the catalogue it was found in.
     """
-    try:
-        # EAFP, not `in` + index: another thread may evict the key between the two steps.
-        return _openrouter_specs[name]
-    except KeyError:
-        pass
     from pyutilz.llm.openrouter_provider._catalogue import _fetch_models_catalogue  # lazy: the catalogue module imports this package
 
-    try:
-        catalogue = _fetch_models_catalogue()
-    except Exception as exc:  # a failed lookup falls back to the default row, it never breaks a call
-        logger.debug("OpenRouter catalogue unavailable for %r: %s", name, exc)
-        return None
+    global _openrouter_specs_source
+    catalogue = _fetch_models_catalogue()
     if not catalogue:
         return None
+    with _openrouter_specs_lock:
+        if _openrouter_specs_source is not catalogue:
+            _openrouter_specs.clear()
+            _openrouter_specs_source = catalogue
+        elif name in _openrouter_specs:
+            return _openrouter_specs[name]
     found = None
     for listing_id, entry in catalogue.items():
         if not listing_id.startswith("anthropic/") or _place_and_name(listing_id)[1] != name:
@@ -269,11 +272,24 @@ def _openrouter_claude_spec(name: str) -> tuple[str, ClaudeModelSpec] | None:
             found = (listing_id, spec)
             break
     with _openrouter_specs_lock:
-        if len(_openrouter_specs) >= _OPENROUTER_LOOKUPS_MAX_SIZE and name not in _openrouter_specs:
-            # bounded FIFO: evict the oldest name, which costs at most one re-lookup
-            _openrouter_specs.pop(next(iter(_openrouter_specs)), None)
-        _openrouter_specs[name] = found
+        if _openrouter_specs_source is catalogue:
+            if len(_openrouter_specs) >= _OPENROUTER_LOOKUPS_MAX_SIZE and name not in _openrouter_specs:
+                # bounded FIFO: evict the oldest name, which costs at most one re-lookup
+                _openrouter_specs.pop(next(iter(_openrouter_specs)), None)
+            _openrouter_specs[name] = found
     return found
+
+
+async def look_up_unlisted(model: str) -> None:
+    """Read OpenRouter's catalogue when the table lacks ``model`` and there is no fresh one, in a thread.
+
+    :func:`claude_model_spec` makes no request on an event loop, so it finds there only what is read already. To be awaited before the limits and prices of a
+    model decide something.
+    """
+    if resolve_claude_model(model) is None:
+        from pyutilz.llm.openrouter_provider._catalogue import _ensure_catalogue_warm_async  # lazy: the catalogue module imports this package
+
+        await _ensure_catalogue_warm_async()
 
 
 def _listed_claude_model(model: str) -> tuple[str, ClaudeModelSpec] | None:
@@ -296,26 +312,33 @@ def claude_model_listed_price(model: str) -> tuple[float, float] | None:
 
 
 def claude_model_spec(model: str, *, provider_label: str = "Claude") -> ClaudeModelSpec:
-    """The spec for ``model``: the table's row, else OpenRouter's listing of it, else :data:`UNKNOWN_CLAUDE_MODEL` (warned once per ID)."""
+    """The spec for ``model``: the table's row, else OpenRouter's listing of it, else :data:`UNKNOWN_CLAUDE_MODEL`.
+
+    The log says once per ID where the numbers for a model outside the table come from, and once more when a listing takes the place of the default.
+    """
     resolved = resolve_claude_model(model)
     if resolved is not None:
         return resolved[1]
     listed = _listed_claude_model(model)
+    news = (model, listed is not None)
+    first_time = news not in _warned_unknown
+    _warned_unknown.add(news)
     if listed is not None:
-        if model not in _warned_unknown:
-            _warned_unknown.add(model)
+        if first_time:
             logger.info(
                 "%s model %r is not in the Claude model table; priced from the OpenRouter listing %r at $%.4g/$%.4g per 1M, %d max output.",
                 provider_label, model, listed[0], listed[1].input_per_1m, listed[1].output_per_1m, listed[1].max_output,
             )  # fmt: skip
         return listed[1]
-    if model not in _warned_unknown:
-        _warned_unknown.add(model)
+    if first_time:
+        from pyutilz.llm.openrouter_provider._catalogue import _catalogue_is_loaded  # lazy: the catalogue module imports this package
+
         logger.warning(
-            "%s model %r is not in the Claude model table and OpenRouter does not list it; assuming $%s/$%s per 1M, %d max output, %d context. "
+            "%s model %r is not in the Claude model table, and %s; assuming $%s/$%s per 1M, %d max output, %d context. "
             "Add it to pyutilz.llm._claude_models.CLAUDE_MODELS to price and size it correctly.",
             provider_label,
             model,
+            "OpenRouter does not list it" if _catalogue_is_loaded() else "the listing of OpenRouter, which may have it, has not been read",
             UNKNOWN_CLAUDE_MODEL.input_per_1m,
             UNKNOWN_CLAUDE_MODEL.output_per_1m,
             UNKNOWN_CLAUDE_MODEL.max_output,

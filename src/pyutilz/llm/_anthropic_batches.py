@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING, Any
 
 from pyutilz.llm._anthropic_answer import answer_text, may_pass, message_texts, never_goes_out, plain, tokens_used
 from pyutilz.llm._anthropic_request import learn_from_refusal, version_headers
-from pyutilz.llm._claude_models import ClaudeModelSpec, resolve_claude_model
+from pyutilz.llm._claude_models import ClaudeModelSpec, look_up_unlisted, resolve_claude_model
 from pyutilz.llm._client_errors import raise_with_text, section, status_of
 from pyutilz.llm._openai_compat_http import unparseable_reply
 from pyutilz.llm._retry import lazy_retry, requested_pause, retry_if
@@ -182,6 +182,7 @@ class MessageBatchesMixin:
         """
         questions, ids = self._batch_questions(list(requests))
         until = None if timeout is None else time.monotonic() + timeout
+        await look_up_unlisted(self.model)
         answers: dict[str, dict[str, Any]] = {}
         made: list[str] = []
         waiting = questions
@@ -223,7 +224,9 @@ class MessageBatchesMixin:
         if not batch_id:
             raise ValueError("collect_message_batch: the id of the batch is empty")
         until = None if timeout is None else time.monotonic() + timeout
-        return list(self._batch_entries(batch_id, await self._batch_results([batch_id], poll_interval, until)).values())
+        results = await self._batch_results([batch_id], poll_interval, until)
+        await look_up_unlisted(self.model)
+        return list(self._batch_entries(batch_id, results).values())
 
     def _batch_questions(self, requests: list[dict[str, Any]]) -> tuple[dict[str, dict[str, Any]], dict[str, Any]]:
         """The arguments of ``_request_fields`` for each request by the id that the API gets, and for each of those the id that the caller gets back.

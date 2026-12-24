@@ -22,60 +22,32 @@ logger = logging.getLogger(__name__)
 # ----------------------------------------------------------------------------------------------------------------------------
 
 
+import functools as _functools
 import re
 import psutil
 import platform
-import os, subprocess  # nosec B404 - used throughout this module only to invoke fixed trusted system-probing binaries (lscpu, dmidecode, nvidia-smi, vm_stat, pmset, powercfg) with hardcoded argv, never shell/user input
+import os, subprocess  # nosec B404 - only its TimeoutExpired is used here; the probes are started by _run_probe with a fixed list of arguments, never a shell
 
 
-from pyutilz.text.strings import remove_json_defaults, remove_json_attributes, find_between
+from pyutilz.text.strings import remove_json_defaults, remove_json_attributes
 from typing import Any as _Any, List as _List, Optional, Union
 
 from ._common import remove_nas, summarize_devices, dict_to_tuple
+from ._common import _probe_output, _resolve_binary, _run_probe  # how a probe is found, started and read
 from pyutilz.system.psutil_compat import has_psutil_function as _has_psutil_function  # private alias: keeps the facade's public surface unchanged
 
-class _BinaryNotFoundError(FileNotFoundError):
-    """Raised by :func:`_resolve_binary` when a probe's executable is not on PATH.
-
-    Subclasses FileNotFoundError, not OSError: "the binary is not there" is exactly what the
-    stdlib raises when subprocess cannot find it, and every caller here was already written
-    against that shape. Widening it to a bare OSError silently bypassed those handlers - GPU
-    probing on a machine without nvidia-smi went from a clean None to an exception on every
-    call, so hardware monitoring collected nothing at all on any GPU-less host.
-    """
+# A number as lscpu and dmidecode print it: without thousands separators, so that "0,128" stays what it is there, a list of two CPUs.
+_PLAIN_NUMBER = re.compile(r"[+-]?\d+(?:\.\d+)?")
 
 
-def _resolve_binary(name: str) -> str:
-    """Return the ABSOLUTE path of ``name`` as found on PATH, or raise :class:`_BinaryNotFoundError`.
-
-    Every probe in this package spawns an OS utility by bare name. With ``shell=False`` and no
-    ``lpApplicationName``, Windows' ``CreateProcess`` searches the process's CURRENT DIRECTORY before
-    the PATH directories -- so ``nvidia-smi`` resolves to an ``nvidia-smi.exe`` planted in whatever
-    directory the user happened to launch the script from (a shared or downloads folder another local
-    account can write), and it runs with the user's privileges. Resolving once through
-    ``shutil.which`` and passing the absolute path removes the current directory from the decision.
-    The same class was already fixed here for ``pip`` (``ensure_installed`` uses ``sys.executable -m
-    pip``); this generalises it to the OS-probe call sites.
-
-    ``shutil.which`` honours PATHEXT on Windows, so a caller still passes the bare, extension-less
-    name. It is called once PER PATH DIRECTORY rather than once for the whole PATH, because on
-    Windows ``shutil.which`` REPRODUCES the flaw being fixed: it unconditionally prepends
-    ``os.curdir`` to the directories it searches, so a plain ``shutil.which("nvidia-smi")`` would
-    happily return the planted copy in the current directory. Searching each PATH entry on its own
-    never offers it that candidate.
-
-    Raising rather than returning None keeps the existing call sites' ``except (OSError,
-    Exception)`` handling working unchanged -- a missing binary already had to be tolerated there.
-    """
-    import shutil
-
-    for directory in os.environ.get("PATH", "").split(os.pathsep):
-        if not directory:
-            continue
-        resolved = shutil.which(name, path=directory)
-        if resolved is not None:
-            return os.path.abspath(resolved)
-    raise _BinaryNotFoundError(f"{name!r} not found on PATH")
+def _number_or_text(text: str) -> _Any:
+    """``text`` as an int, or as a float where it has a fraction, when it is a plain number; any other text as it is."""
+    if _PLAIN_NUMBER.fullmatch(text) is None:
+        return text
+    if "." not in text:
+        return int(text)
+    number = float(text)
+    return int(number) if number.is_integer() else number
 
 
 # ----------------------------------------------------------------------------------------------------------------------------
@@ -145,23 +117,17 @@ def get_lscpu_info() -> Optional[dict]:
          'Model name': 'Intel(R) Xeon(R) CPU E5-2696 v4 @ 2.20GHz',
          'CPU MHz': 2199.998, 'BogoMIPS': 4399.99, ...}
     """
-    from pyutilz.core.pythonlib import is_float, to_float, sort_dict_by_key
+    from pyutilz.core.pythonlib import sort_dict_by_key
 
     lscpu_dict = {}
     try:
-        output = subprocess.check_output([_resolve_binary("lscpu")], text=True)  # nosec B603 B607 - absolute path resolved via shutil.which (_resolve_binary), hardcoded argv, no shell, no external input
+        output = _probe_output([_resolve_binary("lscpu")])
 
         for line in output.split("\n"):
             if ":" in line:
-                key, value_str = line.split(":", 1)
-                value: _Any = value_str
+                key, value = line.split(":", 1)
                 if "Vulnerability" not in key:
-                    value = value.strip()
-                    if isinstance(value, str) and is_float(value):
-                        value = to_float(value)
-                        if value.is_integer():
-                            value = int(value)
-                    lscpu_dict[key.strip()] = value
+                    lscpu_dict[key.strip()] = _number_or_text(value.strip())
 
         if "Flags" in lscpu_dict:
             lscpu_dict["Flags"] = " ".join(sorted(lscpu_dict["Flags"].split(" ")))
@@ -213,18 +179,17 @@ def _flush_features(state: _DmiState) -> None:
         state.features = []
 
 
-def _parse_dmi_value(key: str, value: str) -> _Any:
-    """Convert a dmidecode value to a float or int where it reads as a number (version/revision strings stay text)."""
-    from pyutilz.core.pythonlib import is_float, to_float
+# The words in the keys of dmidecode whose values are quantities. Everything else keeps its text: a part number such as "00123" is no number, although it
+# looks like one.
+_DMI_QUANTITY = re.compile(
+    r"\b(?:Capacity|Clock|Count|Current|Elements|Enabled|Handles|Height|Number Of|Power|Rank|Size|Slots|Speed|Temperature|Value|Voltage|Width)\b", re.IGNORECASE
+)
 
-    # Parsed into its own variable rather than reassigning the str-typed `value`:
-    # the parsed form is a float or an int, which reassignment would hide.
-    parsed: _Any = value.strip()
-    if "Version" not in key and "Revision" not in key and is_float(parsed):
-        parsed = to_float(parsed)
-    if isinstance(parsed, float) and parsed.is_integer():
-        parsed = int(parsed)
-    return parsed
+
+def _parse_dmi_value(key: str, value: str) -> _Any:
+    """Convert a dmidecode value to a number where its key names a quantity ("Core Count", "Rank"); identifiers and everything else stay text."""
+    value = value.strip()
+    return _number_or_text(value) if _DMI_QUANTITY.search(key) else value
 
 
 def _handle_indented_line(state: _DmiState, line: str, skip_keys: set, skip_values: set) -> None:
@@ -233,12 +198,9 @@ def _handle_indented_line(state: _DmiState, line: str, skip_keys: set, skip_valu
         return
     if ":" in line:
         key, value = map(str.strip, line.split(":", 1))
-        if value == "":
-            state.features_name = key
-            state.features = []
-        else:
-            _flush_features(state)
-            state.features_name = None
+        _flush_features(state)  # a list can be followed by the next one at once
+        state.features_name = key if value == "" else None
+        state.features = []
         if key not in skip_keys and value not in skip_values and not (key.endswith("Handle")):
             state.section_dict[key] = _parse_dmi_value(key, value)
     elif state.features_name and line.startswith("\t\t"):
@@ -285,21 +247,17 @@ def parse_dmidecode_info(
     from collections import Counter
 
     try:
-        # `sudo -n` (non-interactive) + DEVNULL stdin + a timeout: with stdin still attached a
-        # password-needing sudo waited FOREVER, and register_scraper calls this while holding
-        # _identity_lock, deadlocking every other thread's heartbeat. The sibling nvidia-smi call
-        # already carries a timeout.
-        result = subprocess.run(  # nosec B603 B607 - absolute path resolved via shutil.which (_resolve_binary), hardcoded argv, no shell, no external input
-            [_resolve_binary("sudo"), "-n", _resolve_binary("dmidecode")],
-            capture_output=True,
-            text=True,
-            timeout=10,
-            stdin=subprocess.DEVNULL,
-        )
+        # `sudo -n` (non-interactive), and _run_probe closes the input and sets a timeout: with stdin still
+        # attached a password-needing sudo waited FOREVER, and register_scraper calls this while holding
+        # _identity_lock, deadlocking every other thread's heartbeat.
+        result = _run_probe([_resolve_binary("sudo"), "-n", _resolve_binary("dmidecode")])
     except Exception as e:
         logger.error("dmidecode running problem: %s", e)
         return None
 
+    if result.returncode != 0:
+        logger.warning("dmidecode could not be run (exit code %s), so there is no hardware table: %s", result.returncode, result.stderr.strip())
+        return None
     output = result.stdout
 
     interesting_sections = "BIOS;System;Chassis;Processor;Memory Device;Base Board;Memory Controller;Memory Module;Cache;System Configuration Options;Portable Battery;Voltage Probe".split(
@@ -393,20 +351,22 @@ def summarize_system_info() -> Optional[dict]:
         return None
 
 
+@_functools.lru_cache(maxsize=1)
+def _sockets_by_lscpu() -> int:
+    """The number of CPU sockets that ``lscpu`` names. It does not change, so it is asked once per process; a failure raises and is not remembered."""
+    found = re.search(r"Socket\(s\):(.+)", _probe_output([_resolve_binary("lscpu")]))
+    if found is None:
+        raise ValueError("lscpu names no number of sockets")
+    return int(found.group(1))
+
+
 def get_nix_cpu_sockets_number() -> int:
     """Returns the number of physical CPU sockets on Linux by parsing `lscpu` output; falls back to 1 on any failure."""
-    num_sockets: int = 1
     try:
-        res = subprocess.check_output([_resolve_binary("lscpu")]).decode()  # nosec B603 B607 - absolute path resolved via shutil.which (_resolve_binary), hardcoded argv, no shell, no external input
-        matches = re.findall("Socket\\(s\\):(.+)\n", res)
-        if len(matches) > 0:
-            # Parse into a local first: if the matched text isn't int-parseable (odd
-            # locale/virtualization output), num_sockets must stay at its documented
-            # fallback of 1, not silently become the raw regex match list.
-            num_sockets = int(matches[0].strip())
+        return _sockets_by_lscpu()
     except Exception as e:
-        logger.exception(e)
-    return num_sockets
+        logger.warning("The number of CPU sockets is not known, so it counts as 1: %s: %s", type(e).__name__, e)
+        return 1
 
 # ----------------------------------------------------------------------------------------------------------------------------
 # Large Pages Support
@@ -449,21 +409,12 @@ def check_large_pages_windows() -> bool:
     return False
 
 
-def check_huge_pages_macos() -> bool:
-    """Check if transparent huge pages are managed by macOS.
+def check_huge_pages_macos() -> Optional[bool]:
+    """Whether large pages can be used on macOS: not known, so always None.
 
-    Returns:
-        bool: True if THP is managed by OS
+    No tool of macOS reports it. ``vm_stat``, which was asked before, prints its counts of free and active pages on every Mac, whatever their size.
     """
-    try:
-        output = subprocess.check_output([_resolve_binary("vm_stat")]).decode()  # nosec B603 B607 - absolute path resolved via shutil.which (_resolve_binary), hardcoded argv, no shell, no external input
-        for line in output.split("\n"):
-            if "Pages free" in line or "Pages active" in line:
-                # If vm_stat is working and outputting memory pages, THP is managed by the OS
-                return True
-    except Exception as e:
-        logger.warning("Error checking transparent huge pages: %s", e)
-    return False
+    return None
 
 
 def check_large_pages_support() -> Optional[bool]:
@@ -471,7 +422,7 @@ def check_large_pages_support() -> Optional[bool]:
 
     Returns:
         Optional[bool]: True/False if large pages support could be determined on the current
-        platform, None on an unrecognized/unsupported platform.
+        platform, None where it cannot be: on macOS and on an unrecognized/unsupported platform.
     """
     current_system = platform.system()
     if current_system == "Linux":
@@ -479,7 +430,7 @@ def check_large_pages_support() -> Optional[bool]:
     elif current_system == "Windows":
         return bool(check_large_pages_windows())
     elif current_system == "Darwin":
-        return bool(check_huge_pages_macos())
+        return check_huge_pages_macos()
     else:
         logger.warning("Unsupported operating system: %s", current_system)
         return None
@@ -516,13 +467,17 @@ def get_macos_power_plan() -> Optional[dict]:
         dict: Power plan settings from pmset
     """
     try:
-        res = subprocess.run([_resolve_binary("pmset"), "-g", "custom"], capture_output=True, text=True).stdout  # nosec B603 B607 - absolute path resolved via shutil.which (_resolve_binary), hardcoded argv, no shell, no external input
+        res = _run_probe([_resolve_binary("pmset"), "-g", "custom"]).stdout
         if not res:
             return None
         return dict(plan_full_name=res)
     except Exception as e:
         logger.warning("Error getting macOS power plan: %s", e)
         return None
+
+
+# The answer of powercfg: the label before the GUID is in the display language of Windows, and the name of a plan can have parentheses of its own.
+_ACTIVE_SCHEME = re.compile(r"(?P<guid>[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\s*\((?P<name>.+)\)", re.IGNORECASE)
 
 
 def get_windows_power_plan_cmd() -> Optional[dict]:
@@ -536,15 +491,13 @@ def get_windows_power_plan_cmd() -> Optional[dict]:
         Power Scheme GUID: 381b4222-f694-41f0-9685-ff5bb260df2e  (HP Recommended)
     """
     try:
-        res = subprocess.run([_resolve_binary("powercfg"), "/getactivescheme"], capture_output=True, text=True).stdout  # nosec B603 B607 - absolute path resolved via shutil.which (_resolve_binary), hardcoded argv, no shell, no external input
+        res = _run_probe([_resolve_binary("powercfg"), "/getactivescheme"]).stdout
         if not res:
             return None
 
-        guid = find_between(res, "Power Scheme GUID: ", "  ")
-        plan_name = find_between(res, "(", ")")
-
-        if guid and plan_name:
-            return dict(plan_guid=guid, plan_name=plan_name)
+        scheme = _ACTIVE_SCHEME.search(res)
+        if scheme is not None:
+            return dict(plan_guid=scheme.group("guid"), plan_name=scheme.group("name"))
         else:
             return dict(plan_full_name=res)
     except Exception as e:
@@ -579,17 +532,16 @@ def get_power_plan() -> Optional[dict]:
     """Get current power plan across all platforms.
 
     Returns:
-        dict: Platform-specific power plan information
+        A dict on every platform, None when nothing is known: ``plan_guid`` and ``plan_name`` (or ``plan_full_name``) on Windows, ``plan_full_name`` on macOS,
+        and elsewhere ``governors``, the sorted list of the CPU frequency governors in use.
     """
     current_system = platform.system()
-    power_plan: _Any
     if current_system == "Windows":
-        power_plan = get_windows_power_plan()
-    elif current_system == "Darwin":
-        power_plan = get_macos_power_plan()
-    else:
-        power_plan = get_linux_power_plan()
-    return power_plan  # type: ignore[no-any-return]  # the three platform-specific power-plan probes are unannotated
+        return get_windows_power_plan()
+    if current_system == "Darwin":
+        return get_macos_power_plan()
+    governors = get_linux_power_plan()
+    return {"governors": governors} if governors else None
 
 
 def get_battery_info() -> Optional[dict]:
@@ -640,6 +592,10 @@ CUDA_SM_TO_CORES = {
 }
 
 
+# The fields of a GPU entry of nvidia-smi that tell this one card from every other.
+_NVIDIA_IDS = "@id serial uuid board_id".split()
+
+
 def _clean_nvidia_gpu(gpu: dict, include_ids: bool, include_stats: bool) -> None:
     """Strip defaults and noisy attributes from one parsed nvidia-smi GPU entry, in place."""
     remove_json_defaults(
@@ -668,34 +624,55 @@ def _clean_nvidia_gpu(gpu: dict, include_ids: bool, include_stats: bool) -> None
 
     remove_json_attributes(
         gpu,
-        "processes accounted_processes pci clocks_event_reasons clocks_throttle_reasons ecc_errors retired_pages remapped_rows module_power_readings gpu_memory_power_readings supported_clocks".split(),
+        "processes accounted_processes pci clocks_event_reasons clocks_event_reasons_counters clocks_throttle_reasons ecc_errors retired_pages remapped_rows "
+        "module_power_readings gpu_memory_power_readings supported_clocks".split(),
     )
 
     if not include_ids:
-        remove_json_attributes(gpu, "@id serial uuid board_id".split())
+        remove_json_attributes(gpu, _NVIDIA_IDS)
 
     if not include_stats:
         _strip_nvidia_gpu_stats(gpu)
+
+
+# The live values inside the parts of a GPU entry whose other values describe the card. Which of the power readings exist depends on the release of the driver.
+_NVIDIA_LIVE_VALUES = {
+    "fb_memory_usage": "reserved used free".split(),
+    "temperature": "gpu_temp gpu_temp_tlimit memory_temp".split(),
+    "power_readings": "power_state power_draw".split(),
+    "gpu_power_readings": "power_state power_draw average_power_draw instant_power_draw".split(),
+}
 
 
 def _strip_nvidia_gpu_stats(gpu: dict) -> None:
     """Remove the live utilization/temperature/power sub-trees from one GPU entry, in place."""
     remove_json_attributes(
         gpu,
-        "bar1_memory_usage fan_speed utilization clocks applications_clocks default_applications_clocks".split(),
+        "bar1_memory_usage fan_speed performance_state utilization encoder_stats fbc_stats clocks applications_clocks default_applications_clocks".split(),
     )
-    fb_memory_usage = gpu.get("fb_memory_usage", {})
-    if fb_memory_usage:
-        remove_json_attributes(fb_memory_usage, "reserved used free".split())
-    temperature = gpu.get("temperature", {})
-    if temperature:
-        remove_json_attributes(temperature, "gpu_temp memory_temp".split())
-    power_readings = gpu.get("power_readings", {})
-    if power_readings:
-        remove_json_attributes(power_readings, "power_state power_draw".split())
-    gpu_power_readings = gpu.get("gpu_power_readings", {})
-    if gpu_power_readings:
-        remove_json_attributes(gpu_power_readings, "power_state power_draw".split())
+    for part, live_values in _NVIDIA_LIVE_VALUES.items():
+        if gpu.get(part):
+            remove_json_attributes(gpu[part], live_values)
+
+
+# The keys of nvidia-smi whose values name something. They stay text: as a float the driver version "570.10" would be 570.1, and a serial number would lose
+# its leading zeros.
+_NVIDIA_NAME = re.compile(r"(?:version|serial|serial_number|part_number|uuid|guid|_id|_object|product_name)$")
+
+
+def _parse_nvidia_smi(output: str) -> Optional[dict]:
+    """The log inside the XML that nvidia-smi printed, or None (with a warning) when it printed something else."""
+    import xmltodict
+
+    try:
+        log = xmltodict.parse(output, force_list=["gpu"]).get("nvidia_smi_log")
+    except Exception as e:
+        logger.warning("nvidia-smi printed something that is no XML (%s: %s): %.200r", type(e).__name__, e, output)
+        return None
+    if not isinstance(log, dict):
+        logger.warning("nvidia-smi printed an XML document without the element nvidia_smi_log: %.200r", output)
+        return None
+    return log
 
 
 def get_nvidia_smi_info(
@@ -709,10 +686,11 @@ def get_nvidia_smi_info(
         include_stats: Include current utilization, temperature, power stats
 
     Returns:
-        dict: Parsed nvidia-smi output with driver version, CUDA version, GPU details
+        dict: Parsed nvidia-smi output with driver version, CUDA version, GPU details. Versions and numbers that name something are text.
+        None when nvidia-smi is missing or did not answer properly.
     """
     try:
-        import xmltodict
+        import xmltodict  # noqa: F401 - _parse_nvidia_smi needs it; without it there is no point in asking the driver
     except ImportError:
         logger.warning("xmltodict not available")
         return None
@@ -723,12 +701,7 @@ def get_nvidia_smi_info(
     # drivers (real incident class on Windows after a GPU reset); without the
     # timeout an import of this module on a misbehaving host blocks forever.
     try:
-        result = subprocess.run(  # nosec B603 B607 - absolute path resolved via shutil.which (_resolve_binary), hardcoded argv, no shell, no external input
-            [_resolve_binary("nvidia-smi"), "-q", "-x"],
-            capture_output=True,
-            text=True,
-            timeout=10,
-        )
+        result = _run_probe([_resolve_binary("nvidia-smi"), "-q", "-x"], timeout=10)
     except FileNotFoundError:
         logger.warning("nvidia-smi not found (NVIDIA GPU not present or drivers not installed)")
         return None
@@ -741,8 +714,9 @@ def get_nvidia_smi_info(
         logger.error("Error running nvidia-smi: %s %s", result.stdout, result.stderr)
         return None
 
-    res = xmltodict.parse(result.stdout, force_list=["gpu"])
-    res = res.get("nvidia_smi_log")
+    res = _parse_nvidia_smi(result.stdout)
+    if res is None:
+        return None
 
     remove_json_attributes(res, ["timestamp", "processes"])
     # remove_nas() is PURE -- it returns a cleaned copy and mutates nothing -- so both calls below
@@ -752,12 +726,12 @@ def get_nvidia_smi_info(
     gpu_list = res.get("gpu", [])
     for gpu_idx, gpu in enumerate(gpu_list):
         _clean_nvidia_gpu(gpu, include_ids, include_stats)
-        gpu_list[gpu_idx] = remove_nas(gpu)
+        gpu_list[gpu_idx] = remove_nas(gpu, keep_text=_NVIDIA_NAME.search)
 
     if "gpu" in res:
         res["gpu"] = [sort_dict_by_key(gpu) for gpu in res["gpu"]]
 
-    cleaned: Optional[dict] = remove_nas(res)
+    cleaned: Optional[dict] = remove_nas(res, keep_text=_NVIDIA_NAME.search)
 
     return cleaned
 
@@ -814,21 +788,27 @@ def get_cuda_gpu_details(cuda_gpu_info: Optional[dict]) -> dict:
     """Combine nvidia-smi info with CUDA capabilities for all GPUs.
 
     Args:
-        cuda_gpu_info: Output from get_nvidia_smi_info()
+        cuda_gpu_info: Output from get_nvidia_smi_info(). With ``include_ids=True`` the GPUs are matched by their uuid; without it they are taken to have the
+            same numbers in CUDA as in nvidia-smi, which holds for a single GPU.
 
     Returns:
-        dict: Mapping of device_id to CUDA capabilities
+        dict: Mapping of the number that CUDA gives a GPU in this process to its CUDA capabilities. A GPU that CUDA does not see here
+        (``CUDA_VISIBLE_DEVICES``) is left out.
     """
     if cuda_gpu_info is None:
         return {}
 
-    cuda_details = {}
-    for gpu in cuda_gpu_info.get("gpu", []):
-        device_id = gpu.get("gpu_module_id")
-        if device_id is not None:
-            if device_id not in cuda_details:
-                cuda_details[device_id] = get_gpu_cuda_capabilities(device_id)
-    return cuda_details
+    from pyutilz.system.gpu_dispatch import _gputil_to_cuda_ids
+
+    # nvidia-smi lists the GPUs in the order of its own numbers. `gpu_module_id` is the place on the board, not a number of either kind.
+    listed = [{"id": position, "uuid": gpu.get("uuid")} for position, gpu in enumerate(cuda_gpu_info.get("gpu", []))]
+    if all(gpu["uuid"] for gpu in listed):
+        listed = _gputil_to_cuda_ids(listed)
+    return {gpu["id"]: get_gpu_cuda_capabilities(gpu["id"]) for gpu in listed}
+
+
+# What GPUtil gives in MiB. `memoryUtil` is a share between 0 and 1.
+_GPUTIL_SIZES = frozenset({"memoryTotal", "memoryFree", "memoryUsed"})
 
 
 def _read_gpu_attrs(gpu: _Any, attrs: list) -> dict:
@@ -836,7 +816,7 @@ def _read_gpu_attrs(gpu: _Any, attrs: list) -> dict:
     cur_device = dict()
     for attr in attrs:
         val = getattr(gpu, attr)
-        if "memory" in attr:
+        if attr in _GPUTIL_SIZES:
             val = val / 1024
         elif attr == "load":
             val = val * 100

@@ -2,25 +2,27 @@
 
 import platform
 import pytest
+from itertools import chain, repeat
 from unittest.mock import patch, MagicMock
 import logging
 
-# The OS-probe binaries are resolved to an absolute path via `_resolve_binary()` (shutil.which per
-# PATH entry) before being spawned, so a planted executable in the process's current directory can
-# never win -- see its docstring. That resolution is a different concern from the output parsing
-# these tests exercise, and most of the probed binaries (lscpu, ioreg, getprop, pylspci) do not
-# exist on every OS this suite runs on, so it is stubbed to an identity here in all three modules
-# that call it.
+from tests.probe_support import FakePrograms, SleepingPassesTime, cuda_numbers
+
+
 @pytest.fixture(autouse=True)
-def _stub_binary_resolution(monkeypatch):
-    for module in ("probing", "sysinfo", "fsutils"):
-        monkeypatch.setattr(f"pyutilz.system.system.{module}._resolve_binary", lambda name: name, raising=False)
+def programs(monkeypatch):
+    """No test here asks the programs of the machine it runs on: most of them (lscpu, ioreg, getprop, pylspci) do not exist on every system."""
+    return FakePrograms(monkeypatch)
 
 
 # ── parse_dmidecode_info (lines 757-832) ──
 
 
 class TestParseDmidecodeInfo:
+    @pytest.fixture(autouse=True)
+    def _with_sudo(self, programs):
+        programs.install("sudo")
+
     SAMPLE_OUTPUT = (
         "Handle 0x0000, DMI type 0, 24 bytes\n"
         "BIOS Information\n"
@@ -41,10 +43,9 @@ class TestParseDmidecodeInfo:
         "\tStatus: No errors\n"
     )
 
-    @patch("pyutilz.system.system.probing.subprocess")
-    def test_parses_bios_and_system(self, mock_sub):
+    def test_parses_bios_and_system(self, programs):
         from pyutilz.system.system import parse_dmidecode_info
-        mock_sub.run.return_value = MagicMock(stdout=self.SAMPLE_OUTPUT)
+        programs.install("dmidecode", self.SAMPLE_OUTPUT)
         result = parse_dmidecode_info()
         assert result is not None
         assert len(result) >= 2
@@ -53,10 +54,9 @@ class TestParseDmidecodeInfo:
         assert "BIOS Information" in items
         assert items["BIOS Information"]["Vendor"] == "American Megatrends"
 
-    @patch("pyutilz.system.system.probing.subprocess")
-    def test_features_collected(self, mock_sub):
+    def test_features_collected(self, programs):
         from pyutilz.system.system import parse_dmidecode_info
-        mock_sub.run.return_value = MagicMock(stdout=self.SAMPLE_OUTPUT)
+        programs.install("dmidecode", self.SAMPLE_OUTPUT)
         result = parse_dmidecode_info()
         items = {dict(r["item"]).get("ItemType"): dict(r["item"]) for r in result}
         bios = items["BIOS Information"]
@@ -64,18 +64,16 @@ class TestParseDmidecodeInfo:
         assert "BIOS is upgradeable" in bios["Characteristics"]
         assert "PCI is supported" in bios["Characteristics"]
 
-    @patch("pyutilz.system.system.probing.subprocess")
-    def test_sections_to_avoid_skipped(self, mock_sub):
+    def test_sections_to_avoid_skipped(self, programs):
         from pyutilz.system.system import parse_dmidecode_info
-        mock_sub.run.return_value = MagicMock(stdout=self.SAMPLE_OUTPUT)
+        programs.install("dmidecode", self.SAMPLE_OUTPUT)
         result = parse_dmidecode_info()
         item_types = [dict(r["item"]).get("ItemType") for r in result]
         assert "System Boot Information" not in item_types
 
-    @patch("pyutilz.system.system.probing.subprocess")
-    def test_skip_keys(self, mock_sub):
+    def test_skip_keys(self, programs):
         from pyutilz.system.system import parse_dmidecode_info
-        mock_sub.run.return_value = MagicMock(stdout=self.SAMPLE_OUTPUT)
+        programs.install("dmidecode", self.SAMPLE_OUTPUT)
         result = parse_dmidecode_info(skip_keys={"Vendor", "Version", "Release Date", "Serial Number", "Socket Designation", "Manufacturer", "Product Name"})
         items = {dict(r["item"]).get("ItemType"): dict(r["item"]) for r in result}
         bios = items.get("BIOS Information")
@@ -83,12 +81,11 @@ class TestParseDmidecodeInfo:
         assert bios, f"BIOS Information section vanished under skip_keys; parsed items: {sorted(items)}"
         assert "Vendor" not in bios
 
-    @patch("pyutilz.system.system.probing.subprocess")
-    def test_skip_values(self, mock_sub):
+    def test_skip_values(self, programs):
         from pyutilz.system.system import parse_dmidecode_info
 
         output = "Handle 0x0, DMI type 0, 24 bytes\n" "BIOS Information\n" "\tVendor: Not Provided\n" "\tVersion: 2.0\n" "\tSpeed: 3600\n"
-        mock_sub.run.return_value = MagicMock(stdout=output)
+        programs.install("dmidecode", output)
         result = parse_dmidecode_info()
         items = {dict(r["item"]).get("ItemType"): dict(r["item"]) for r in result}
         bios = items["BIOS Information"]
@@ -98,26 +95,22 @@ class TestParseDmidecodeInfo:
         # Speed does get numeric conversion
         assert bios["Speed"] == 3600
 
-    @patch("pyutilz.system.system.probing.subprocess")
-    def test_exception_returns_none(self, mock_sub):
+    def test_without_dmidecode(self):
         from pyutilz.system.system import parse_dmidecode_info
-        mock_sub.run.side_effect = FileNotFoundError("no dmidecode")
         result = parse_dmidecode_info()
         assert result is None
 
-    @patch("pyutilz.system.system.probing.subprocess")
-    def test_empty_output(self, mock_sub):
+    def test_empty_output(self, programs):
         from pyutilz.system.system import parse_dmidecode_info
-        mock_sub.run.return_value = MagicMock(stdout="")
+        programs.install("dmidecode", "")
         result = parse_dmidecode_info()
         assert result == []
 
-    @patch("pyutilz.system.system.probing.subprocess")
-    def test_numeric_value_int_conversion(self, mock_sub):
+    def test_numeric_value_int_conversion(self, programs):
         from pyutilz.system.system import parse_dmidecode_info
 
         output = "Handle 0x0, DMI type 4, 42 bytes\n" "Processor Information\n" "\tMax Speed: 3600\n" "\tCore Count: 8\n"
-        mock_sub.run.return_value = MagicMock(stdout=output)
+        programs.install("dmidecode", output)
         result = parse_dmidecode_info()
         items = {dict(r["item"]).get("ItemType"): dict(r["item"]) for r in result}
         proc = items["Processor Information"]
@@ -125,19 +118,17 @@ class TestParseDmidecodeInfo:
         assert proc["Max Speed"] == 3600
         assert isinstance(proc["Max Speed"], int)
 
-    @patch("pyutilz.system.system.probing.subprocess")
-    def test_handle_line_skipped(self, mock_sub):
+    def test_handle_line_skipped(self, programs):
         from pyutilz.system.system import parse_dmidecode_info
 
         output = "Handle 0x0, DMI type 4, 42 bytes\n" "Processor Information\n" "\tL1 Cache Handle: 0x0049\n" "\tSpeed: 2400\n"
-        mock_sub.run.return_value = MagicMock(stdout=output)
+        programs.install("dmidecode", output)
         result = parse_dmidecode_info()
         items = {dict(r["item"]).get("ItemType"): dict(r["item"]) for r in result}
         proc = items["Processor Information"]
         assert "L1 Cache Handle" not in proc
 
-    @patch("pyutilz.system.system.probing.subprocess")
-    def test_counter_dedup(self, mock_sub):
+    def test_counter_dedup(self, programs):
         """Two identical Memory Device sections get counted."""
         from pyutilz.system.system import parse_dmidecode_info
         output = (
@@ -149,30 +140,28 @@ class TestParseDmidecodeInfo:
             "Memory Device\n"
             "\tSize: 8192 MB\n"
         )
-        mock_sub.run.return_value = MagicMock(stdout=output)
+        programs.install("dmidecode", output)
         result = parse_dmidecode_info()
         assert len(result) == 1
         assert result[0]["Count"] == 2
 
-    @patch("pyutilz.system.system.probing.subprocess")
-    def test_features_flushed_on_new_section(self, mock_sub):
+    def test_features_flushed_on_new_section(self, programs):
         """Features list is flushed when a new non-tab line starts."""
         from pyutilz.system.system import parse_dmidecode_info
 
         output = "Handle 0x0, DMI type 0, 24 bytes\n" "BIOS Information\n" "\tFeatures:\n" "\t\tFeature A\n" "\t\tFeature B\n" "\tVendor: TestVendor\n"
-        mock_sub.run.return_value = MagicMock(stdout=output)
+        programs.install("dmidecode", output)
         result = parse_dmidecode_info()
         items = {dict(r["item"]).get("ItemType"): dict(r["item"]) for r in result}
         bios = items["BIOS Information"]
         assert bios["Features"] == ("Feature A", "Feature B")
 
-    @patch("pyutilz.system.system.probing.subprocess")
-    def test_last_section_flushed(self, mock_sub):
+    def test_last_section_flushed(self, programs):
         """Last section with features is flushed at EOF."""
         from pyutilz.system.system import parse_dmidecode_info
         # "BIOS" matches interesting_sections list item "BIOS"
         output = "Handle 0x0, DMI type 0, 24 bytes\n" "BIOS Information\n" "\tVendor: Test\n" "\tCapabilities:\n" "\t\tCap1\n" "\t\tCap2\n"
-        mock_sub.run.return_value = MagicMock(stdout=output)
+        programs.install("dmidecode", output)
         result = parse_dmidecode_info()
         assert len(result) >= 1
         item = dict(result[0]["item"])
@@ -198,125 +187,6 @@ class TestSummarizeSystemInfo:
         with patch.dict("sys.modules", {"wmi": mock_wmi_module}):
             result = summarize_system_info()
         assert result is None
-
-
-# ── get_system_info: Linux fallback both fail (lines 456-458) ──
-
-class TestGetSystemInfoLinuxFallbackBothFail:
-    @patch("pyutilz.system.system.sysinfo.platform")
-    @patch("pyutilz.system.system.sysinfo.subprocess")
-    @patch("pyutilz.system.system.sysinfo.psutil")
-    @patch("pyutilz.system.system.sysinfo.get_os_info", return_value={"system": "Linux"})
-    @patch("pyutilz.system.system.sysinfo.get_power_plan", return_value=None)
-    @patch("pyutilz.system.system.sysinfo.get_battery_info", return_value=None)
-    @patch("pyutilz.system.system.sysinfo.socket")
-    def test_both_machine_id_fail(self, mock_socket, mock_bat, mock_pp, mock_os_info, mock_psutil, mock_sub, mock_plat):
-        from pyutilz.system.system import get_system_info
-        mock_plat.system.return_value = "Linux"
-        mock_sub.check_output.side_effect = [Exception("no dbus"), Exception("no etc")]
-        mock_socket.gethostname.return_value = "host"
-        result = get_system_info(return_os_info=True, return_sensitive_info=True)
-        assert "os_serial" in result
-
-
-# ── get_system_info: Android serial (lines 459-466) ──
-
-class TestGetSystemInfoAndroid:
-    @patch("pyutilz.system.system.sysinfo.platform")
-    @patch("pyutilz.system.system.sysinfo.subprocess")
-    @patch("pyutilz.system.system.sysinfo.psutil")
-    @patch("pyutilz.system.system.sysinfo.get_os_info", return_value={})
-    @patch("pyutilz.system.system.sysinfo.get_power_plan", return_value=None)
-    @patch("pyutilz.system.system.sysinfo.get_battery_info", return_value=None)
-    @patch("pyutilz.system.system.sysinfo.socket")
-    def test_android_serial_success(self, mock_socket, mock_bat, mock_pp, mock_os_info, mock_psutil, mock_sub, mock_plat):
-        from pyutilz.system.system import get_system_info
-        mock_plat.system.return_value = "Android"
-        mock_sub.check_output.return_value = b"ANDROID123\n"
-        mock_socket.gethostname.return_value = "droid"
-        result = get_system_info(return_os_info=True, return_sensitive_info=True)
-        assert result["os_machine_guid"] == "ANDROID123"
-
-    @patch("pyutilz.system.system.sysinfo.platform")
-    @patch("pyutilz.system.system.sysinfo.subprocess")
-    @patch("pyutilz.system.system.sysinfo.psutil")
-    @patch("pyutilz.system.system.sysinfo.get_os_info", return_value={})
-    @patch("pyutilz.system.system.sysinfo.get_power_plan", return_value=None)
-    @patch("pyutilz.system.system.sysinfo.get_battery_info", return_value=None)
-    @patch("pyutilz.system.system.sysinfo.socket")
-    def test_android_serial_failure(self, mock_socket, mock_bat, mock_pp, mock_os_info, mock_psutil, mock_sub, mock_plat):
-        from pyutilz.system.system import get_system_info
-        mock_plat.system.return_value = "Android"
-        mock_sub.check_output.side_effect = Exception("no getprop")
-        mock_socket.gethostname.return_value = "droid"
-        result = get_system_info(return_os_info=True, return_sensitive_info=True)
-        assert "os_serial" in result
-
-
-# ── get_system_info: Mac UUID (lines 467-485) ──
-
-class TestGetSystemInfoMac:
-    @patch("pyutilz.system.system.sysinfo.platform")
-    @patch("pyutilz.system.system.sysinfo.subprocess")
-    @patch("pyutilz.system.system.sysinfo.psutil")
-    @patch("pyutilz.system.system.sysinfo.get_os_info", return_value={})
-    @patch("pyutilz.system.system.sysinfo.get_power_plan", return_value=None)
-    @patch("pyutilz.system.system.sysinfo.get_battery_info", return_value=None)
-    @patch("pyutilz.system.system.sysinfo.socket")
-    def test_mac_uuid_success(self, mock_socket, mock_bat, mock_pp, mock_os_info, mock_psutil, mock_sub, mock_plat):
-        from pyutilz.system.system import get_system_info
-        # Regression test: platform.system() reports "Darwin" on real macOS, never "Mac" -- the
-        # "Mac" branch was previously dead code that no real platform.system() value ever matched.
-        mock_plat.system.return_value = "Darwin"
-        # Popen calls are now context-managed (``with subprocess.Popen(...)``);
-        # __enter__ must return the same MagicMock so attribute lookups in the
-        # ``with``-block (.stdout, .communicate) hit the configured fakes.
-        ioreg_proc = MagicMock()
-        ioreg_proc.__enter__.return_value = ioreg_proc
-        grep_proc = MagicMock()
-        grep_proc.__enter__.return_value = grep_proc
-        grep_proc.communicate.return_value = (b'"IOPlatformUUID" = "ABC-DEF-123"', b"")
-        ioreg_proc.stdout = MagicMock()
-        mock_sub.Popen.side_effect = [ioreg_proc, grep_proc]
-        mock_sub.PIPE = -1
-        mock_socket.gethostname.return_value = "machost"
-        result = get_system_info(return_os_info=True, return_sensitive_info=True)
-        assert result["os_machine_guid"] == "ABC-DEF-123"
-
-    @patch("pyutilz.system.system.sysinfo.platform")
-    @patch("pyutilz.system.system.sysinfo.subprocess")
-    @patch("pyutilz.system.system.sysinfo.psutil")
-    @patch("pyutilz.system.system.sysinfo.get_os_info", return_value={})
-    @patch("pyutilz.system.system.sysinfo.get_power_plan", return_value=None)
-    @patch("pyutilz.system.system.sysinfo.get_battery_info", return_value=None)
-    @patch("pyutilz.system.system.sysinfo.socket")
-    def test_mac_uuid_failure(self, mock_socket, mock_bat, mock_pp, mock_os_info, mock_psutil, mock_sub, mock_plat):
-        from pyutilz.system.system import get_system_info
-        mock_plat.system.return_value = "Mac"
-        mock_sub.Popen.side_effect = Exception("no ioreg")
-        mock_sub.PIPE = -1
-        mock_socket.gethostname.return_value = "machost"
-        result = get_system_info(return_os_info=True, return_sensitive_info=True)
-        assert "os_serial" in result
-
-
-# ── get_system_info: Windows serial failure (lines 439-440) ──
-
-class TestGetSystemInfoWindowsSerialFail:
-    @patch("pyutilz.system.system.sysinfo.platform")
-    @patch("pyutilz.system.system.sysinfo.subprocess")
-    @patch("pyutilz.system.system.sysinfo.psutil")
-    @patch("pyutilz.system.system.sysinfo.get_os_info", return_value={})
-    @patch("pyutilz.system.system.sysinfo.get_power_plan", return_value=None)
-    @patch("pyutilz.system.system.sysinfo.get_battery_info", return_value=None)
-    @patch("pyutilz.system.system.sysinfo.socket")
-    def test_wmic_failure(self, mock_socket, mock_bat, mock_pp, mock_os_info, mock_psutil, mock_sub, mock_plat):
-        from pyutilz.system.system import get_system_info
-        mock_plat.system.return_value = "Windows"
-        mock_sub.check_output.side_effect = Exception("wmic not found")
-        mock_socket.gethostname.return_value = "winhost"
-        result = get_system_info(return_os_info=True, return_sensitive_info=True)
-        assert "os_machine_guid" in result  # falls back to uuid
 
 
 # ── get_system_info: gpu_cuda_capabilities (line 533) ──
@@ -371,13 +241,14 @@ class TestGetSystemInfoGpuStatsExceptions:
         mock_numba.cuda.is_available.return_value = True
         mock_cuda = MagicMock()
 
-        with patch.dict("sys.modules", {"numba": mock_numba, "numba.cuda": mock_cuda}), patch("pyutilz.system.system.sysinfo.subprocess") as mock_sub, patch(
+        with patch.dict("sys.modules", {"numba": mock_numba, "numba.cuda": mock_cuda}), patch(
             "pyutilz.system.system.sysinfo.get_nvidia_smi_info", side_effect=Exception("no smi")
-        ), patch("pyutilz.system.system.sysinfo.get_gpuutil_gpu_info", side_effect=Exception("no gputil")):
-            mock_sub.check_output.side_effect = Exception("no nvcc")
+        ) as mock_smi, patch("pyutilz.system.system.sysinfo.get_gpuutil_gpu_info", side_effect=Exception("no gputil")) as mock_gputil:
             result = get_system_info()
+        assert mock_smi.called and mock_gputil.called
         assert "gpu_current_stats_nvidia_smi" not in result
         assert "gpu_current_stats" not in result
+        assert "cuda_version" not in result
 
 
 # ── get_system_info: outer exception (lines 613-615) ──
@@ -548,8 +419,7 @@ class TestGetNvidiaSmiInfoImportError:
 # ── get_nvidia_smi_info: power_readings stat removal (line 1352) ──
 
 class TestGetNvidiaSmiInfoStatRemoval:
-    @patch("pyutilz.system.system.probing.subprocess")
-    def test_stat_fields_removed_when_not_stats(self, mock_sub):
+    def test_stat_fields_removed_when_not_stats(self, programs):
         from pyutilz.system.system import get_nvidia_smi_info
         mock_xmltodict = MagicMock()
         smi_data = {
@@ -570,17 +440,15 @@ class TestGetNvidiaSmiInfoStatRemoval:
             }
         }
         mock_xmltodict.parse.return_value = smi_data
-        mock_run_result = MagicMock()
-        mock_run_result.returncode = 0
-        mock_run_result.stdout = "<xml/>"
-        mock_sub.run.return_value = mock_run_result
-        mock_sub.PIPE = -1
+        programs.install("nvidia-smi", "<xml/>")
 
         with patch.dict("sys.modules", {"xmltodict": mock_xmltodict}):
             result = get_nvidia_smi_info(include_stats=False)
         assert result is not None
         gpu = result["gpu"][0]
-        assert "reserved" not in gpu.get("fb_memory_usage", {})
+        assert gpu["fb_memory_usage"] == {"total": "4096 MiB"}
+        assert gpu["temperature"] == gpu["power_readings"] == gpu["gpu_power_readings"] == {}
+        assert not {"utilization", "clocks", "@id"} & set(gpu)
 
 
 # ── get_gpu_cuda_capabilities (lines 1384-1412) ──
@@ -665,9 +533,10 @@ class TestGetCudaGpuDetails:
 
     @patch("pyutilz.system.system.probing.get_gpu_cuda_capabilities", return_value={"cores": 128})
     def test_no_module_id(self, mock_caps):
+        """Most cards have no module id: it is the place on a board with several GPUs. They were left out of the answer."""
         from pyutilz.system.system import get_cuda_gpu_details
         result = get_cuda_gpu_details({"gpu": [{"name": "GTX"}]})
-        assert result == {}
+        assert result == {0: {"cores": 128}}
 
 
 # ── get_gpuutil_gpu_info (lines 1453-1455, 1468-1469) ──
@@ -692,24 +561,21 @@ class TestGetGpuutilGpuInfo:
 # ── list_linux_devices (lines 1550-1556) ──
 
 class TestListLinuxDevices:
-    @patch("pyutilz.system.system.fsutils.subprocess")
-    def test_success(self, mock_sub):
+    def test_success(self, programs):
         from pyutilz.system.system import list_linux_devices
         devices = [
             {"slot": "00:00.0", "cls": "Host bridge", "progif": None, "driver": None,
              "kernel_modules": [], "numa_node": None, "iommu_group": None, "physical_slot": None}
         ]
         from pyutilz.core import jsonlib
-        mock_sub.check_output.return_value = jsonlib.dumps(devices).encode("utf-8")
+        programs.install("pylspci", jsonlib.dumps(devices))
         result = list_linux_devices()
         assert isinstance(result, list)
         # defaults should be removed
         assert "progif" not in result[0]
 
-    @patch("pyutilz.system.system.fsutils.subprocess")
-    def test_exception(self, mock_sub):
+    def test_without_pylspci(self):
         from pyutilz.system.system import list_linux_devices
-        mock_sub.check_output.side_effect = FileNotFoundError("no pylspci")
         result = list_linux_devices()
         assert result is None
 
@@ -780,6 +646,12 @@ class TestReportLargeObjects:
 # ── ensure_idle_devices (lines 1731, 1734-1806) ──
 
 class TestEnsureIdleDevices:
+    @pytest.fixture(autouse=True)
+    def clock(self, monkeypatch):
+        clock = SleepingPassesTime()
+        monkeypatch.setattr("pyutilz.system.system.misc._time", clock)
+        return clock
+
     @patch("pyutilz.system.system.misc.psutil")
     def test_cpu_ram_exceeds_total(self, mock_psutil):
         from pyutilz.system.system import ensure_idle_devices
@@ -808,8 +680,9 @@ class TestEnsureIdleDevices:
 
     @patch("pyutilz.system.system.misc.logger")
     @patch("pyutilz.system.system.misc.psutil")
-    def test_gpu_ids_filter(self, mock_psutil, mock_logger):
+    def test_gpu_ids_filter(self, mock_psutil, mock_logger, monkeypatch):
         from pyutilz.system.system import ensure_idle_devices
+        cuda_numbers(monkeypatch, {"GPU-a": 0, "GPU-b": 1})
         mem = MagicMock()
         mem.total = 16 * (1024**3)
         mem.available = 12 * (1024**3)
@@ -817,15 +690,11 @@ class TestEnsureIdleDevices:
         mock_psutil.cpu_percent.return_value = 5.0
 
         mock_gputil = MagicMock()
-        gpu0 = MagicMock(id=0, memoryTotal=2048, memoryFree=1024, load=0.05)
-        gpu1 = MagicMock(id=1, memoryTotal=8192, memoryFree=6144, load=0.05)
+        gpu0 = MagicMock(id=0, uuid="GPU-a", memoryTotal=2048, memoryFree=1024, load=0.05)
+        gpu1 = MagicMock(id=1, uuid="GPU-b", memoryTotal=8192, memoryFree=6144, load=0.05)
         mock_gputil.getGPUs.return_value = [gpu0, gpu1]
 
-        # mock the module logger too: a real logger's LogRecord creation calls time.time()
-        # internally whenever INFO-level logging is enabled (CI's logging config differs from
-        # local), silently consuming extra values from the side_effect list below and raising
-        # StopIteration once it runs out -- unrelated to the function's own clock usage.
-        with patch.dict("sys.modules", {"GPUtil": mock_gputil}), patch("time.time", side_effect=[0, 0, 6]), patch("time.sleep"):
+        with patch.dict("sys.modules", {"GPUtil": mock_gputil}):
             # Only check GPU 1 which has enough memory
             result = ensure_idle_devices(duration_seconds=5, min_gpu_free_ram_gb=4.0, gpu_ids=[1])
         assert result is True
@@ -840,9 +709,7 @@ class TestEnsureIdleDevices:
         mock_psutil.virtual_memory.return_value = mem
         mock_psutil.cpu_percent.return_value = 5.0
 
-        with patch.dict("sys.modules", {"GPUtil": None}), patch("builtins.__import__", side_effect=_selective_import_error("GPUtil")), patch(
-            "time.time", side_effect=[0, 0, 6]
-        ), patch("time.sleep"):
+        with patch.dict("sys.modules", {"GPUtil": None}), patch("builtins.__import__", side_effect=_selective_import_error("GPUtil")):
             result = ensure_idle_devices(duration_seconds=5, min_gpu_free_ram_gb=1.0)
         # Fail closed: a GPU free-RAM minimum that cannot be verified (no GPUtil) refuses to report the devices idle.
         assert result is False
@@ -866,13 +733,14 @@ class TestEnsureIdleDevices:
         gpu.load = 0.05  # 5%
         mock_gputil.getGPUs.return_value = [gpu]
 
-        with patch.dict("sys.modules", {"GPUtil": mock_gputil}), patch("time.time", side_effect=[0, 0, 6]), patch("time.sleep"):
+        with patch.dict("sys.modules", {"GPUtil": mock_gputil}):
             result = ensure_idle_devices(duration_seconds=5)
         assert result is True
 
     @patch("pyutilz.system.system.misc.logger")
     @patch("pyutilz.system.system.misc.psutil")
-    def test_gpu_high_load(self, mock_psutil, mock_logger):
+    def test_gpu_high_load(self, mock_psutil, mock_logger, clock):
+        """The idle time counts from the last moment at which the GPU was busy."""
         from pyutilz.system.system import ensure_idle_devices
         mem = MagicMock()
         mem.total = 16 * (1024**3)
@@ -883,15 +751,18 @@ class TestEnsureIdleDevices:
         mock_gputil = MagicMock()
         gpu_busy = MagicMock(id=0, memoryTotal=8192, memoryFree=6144, load=0.90)
         gpu_idle = MagicMock(id=0, memoryTotal=8192, memoryFree=6144, load=0.05)
-        mock_gputil.getGPUs.side_effect = [[gpu_busy], [gpu_idle], [gpu_idle]]
+        # The first answer goes to the check whether the GPU has enough memory at all.
+        mock_gputil.getGPUs.side_effect = chain([[gpu_busy]] * 4, repeat([gpu_idle]))
+        started_at = clock.now
 
-        with patch.dict("sys.modules", {"GPUtil": mock_gputil}), patch("time.time", side_effect=[0, 100, 100, 106]), patch("time.sleep"):
+        with patch.dict("sys.modules", {"GPUtil": mock_gputil}):
             result = ensure_idle_devices(duration_seconds=5)
         assert result is True
+        assert 7 <= clock.now - started_at < 9
 
     @patch("pyutilz.system.system.misc.logger")
     @patch("pyutilz.system.system.misc.psutil")
-    def test_gpu_low_free_ram(self, mock_psutil, mock_logger):
+    def test_gpu_low_free_ram(self, mock_psutil, mock_logger, clock):
         from pyutilz.system.system import ensure_idle_devices
         mem = MagicMock()
         mem.total = 16 * (1024**3)
@@ -902,11 +773,13 @@ class TestEnsureIdleDevices:
         mock_gputil = MagicMock()
         gpu_low = MagicMock(id=0, memoryTotal=8192, memoryFree=100, load=0.05)
         gpu_ok = MagicMock(id=0, memoryTotal=8192, memoryFree=6144, load=0.05)
-        mock_gputil.getGPUs.side_effect = [[gpu_low], [gpu_ok], [gpu_ok]]
+        mock_gputil.getGPUs.side_effect = chain([[gpu_low]] * 4, repeat([gpu_ok]))
+        started_at = clock.now
 
-        with patch.dict("sys.modules", {"GPUtil": mock_gputil}), patch("time.time", side_effect=[0, 100, 100, 106]), patch("time.sleep"):
+        with patch.dict("sys.modules", {"GPUtil": mock_gputil}):
             result = ensure_idle_devices(duration_seconds=5)
         assert result is True
+        assert 7 <= clock.now - started_at < 9
 
     def test_invalid_cpu_load_percent(self):
         from pyutilz.system.system import ensure_idle_devices

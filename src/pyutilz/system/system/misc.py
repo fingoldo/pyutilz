@@ -21,17 +21,21 @@ logger = logging.getLogger(__name__)
 # ----------------------------------------------------------------------------------------------------------------------------
 
 from typing import Any as _Any
-from typing import Iterator as _Iterator, Optional, Sequence, Union
+from typing import Iterator as _Iterator, List as _List, Optional, Sequence, Tuple as _Tuple, Union
 
 import locale
+import math as _math
 import sys as _sys
 import threading as _threading
+import time as _time
 import tqdm
 import psutil
 import tracemalloc
 from pympler import asizeof
 import platform, sys, importlib
 from datetime import timezone, datetime
+
+from pyutilz.core._log_throttle import log_throttle as _log_throttle
 
 # ----------------------------------------------------------------------------------------------------------------------------
 # IPython
@@ -40,6 +44,9 @@ from datetime import timezone, datetime
 
 # interval between load checks while waiting for idle devices.
 _IDLE_POLL_SECONDS = 1
+
+# Seconds that the first load check covers. psutil's documentation asks for at least 0.1.
+_FIRST_CPU_INTERVAL_S = 0.1
 
 def run_from_ipython() -> bool:
     """Return True if the current process is running inside an IPython/Jupyter session, False otherwise."""
@@ -286,7 +293,7 @@ def report_large_objects(min_size_mb: int = 200, initial_memory_snapshot: Option
                 top_stats = current_snapshot.compare_to(initial_memory_snapshot, "lineno")
                 logger.info("Top stats:\n")
                 logger.info("%s", top_stats)
-            except Exception as e:
+            except Exception as e:  # audit-exempt: log_only_except -- the failure is logged and the fallback is the documented answer
                 logger.exception(e)
 
 # ----------------------------------------------------------------------------------------------------------------------------
@@ -322,23 +329,49 @@ def _cpu_initial_conditions_ok(min_cpu_free_ram_gb: float) -> bool:
     return True
 
 
-def _gpu_initial_conditions_ok(min_gpu_free_ram_gb: float, gpu_ids: list) -> bool:
-    """Verify the requested minimum free GPU RAM does not exceed each monitored GPU's total RAM."""
-    if min_gpu_free_ram_gb <= 0:
-        return True  # no minimum requested: every GPU passes the check, so there is nothing to verify
-    try:
-        import GPUtil
-    except ImportError as exc:
-        logger.warning("GPUtil not available, so the requested GPU free RAM (%s GB) cannot be verified: %s: %s", min_gpu_free_ram_gb, type(exc).__name__, exc)
-        return False
+def _watched_gpus(gpu_ids: list) -> _List[_Tuple[_Any, _Any]]:
+    """``(id, GPU)`` for every GPU to look at, with the readings that GPUtil has now: those of ``gpu_ids`` that exist, or all of them when it is empty.
+
+    The ids are the numbers that CUDA gives the GPUs in this process, as everywhere else in this package; GPUtil has those of nvidia-smi.
+
+    Raises:
+        ImportError: GPUtil is not installed.
+    """
+    import GPUtil
 
     gpus = GPUtil.getGPUs()
-    for gpu in gpus:
-        if gpu_ids and gpu.id not in gpu_ids:
-            continue
+    if not gpu_ids:
+        return [(gpu.id, gpu) for gpu in gpus]
+    from pyutilz.system.gpu_dispatch import _gputil_to_cuda_ids  # here, because that module imports this package
+
+    numbered = _gputil_to_cuda_ids([{"id": gpu.id, "uuid": gpu.uuid, "gpu": gpu} for gpu in gpus])
+    return [(entry["id"], entry["gpu"]) for entry in numbered if entry["id"] in gpu_ids]
+
+
+def _gpu_initial_conditions_ok(min_gpu_free_ram_gb: float, gpu_ids: list) -> bool:
+    """Whether the GPUs can meet the request at all: each of ``gpu_ids`` exists, and none of those to look at has less RAM than has to be free."""
+    if min_gpu_free_ram_gb <= 0 and not gpu_ids:
+        return True  # no minimum and no GPU by name: there is nothing to verify
+    try:
+        gpus = _watched_gpus(gpu_ids)
+    except ImportError as exc:
+        logger.warning(
+            "GPUtil not available, so the requested GPUs (%s) and their free RAM (%s GB) cannot be verified: %s: %s",
+            gpu_ids if gpu_ids else "All",
+            min_gpu_free_ram_gb,
+            type(exc).__name__,
+            exc,
+        )
+        return False
+
+    missing = sorted(set(gpu_ids) - {gpu_id for gpu_id, _ in gpus})
+    if missing:
+        logger.warning("ensure_idle_devices: there is no GPU %s here, so it is never idle", ", ".join(map(str, missing)))
+        return False
+    for gpu_id, gpu in gpus:
         total_gpu_ram_gb = gpu.memoryTotal / 1024
         if min_gpu_free_ram_gb > total_gpu_ram_gb:
-            logger.warning("Requested GPU %s free RAM (%s GB) exceeds total available RAM (%.2f GB)", gpu.id, min_gpu_free_ram_gb, total_gpu_ram_gb)
+            logger.warning("Requested GPU %s free RAM (%s GB) exceeds total available RAM (%.2f GB)", gpu_id, min_gpu_free_ram_gb, total_gpu_ram_gb)
             return False
     return True
 
@@ -362,30 +395,41 @@ def _cpu_conditions_met(max_cpu_load_percent: float, min_cpu_free_ram_gb: float)
 def _gpu_conditions_met(max_gpu_load_percent: float, min_gpu_free_ram_gb: float, gpu_ids: list) -> bool:
     """Return True if current GPU load and free RAM satisfy the configured thresholds for every monitored GPU, logging a debug message when they don't."""
     try:
-        import GPUtil
+        gpus = _watched_gpus(gpu_ids)
     except ImportError as exc:
-        logger.warning("_gpu_conditions_met: GPUtil not available, GPU conditions skipped: %s: %s", type(exc).__name__, exc)
+        if gpu_ids or min_gpu_free_ram_gb > 0:
+            logger.debug("_gpu_conditions_met: GPUtil not available, so nothing is known about the requested GPUs: %s", exc)
+            return False
+        if _log_throttle("ensure_idle_devices:no_gputil"):
+            logger.warning("_gpu_conditions_met: GPUtil not available, GPU conditions skipped: %s: %s", type(exc).__name__, exc)
         return True  # Skip GPU checks if GPUtil not available
 
-    gpus = GPUtil.getGPUs()
-    all_conditions_met = True
-    for gpu in gpus:
-        if gpu_ids and gpu.id not in gpu_ids:
-            continue
-        gpu_load_percent = gpu.load * 100
-        gpu_free_ram_gb = gpu.memoryFree / 1024
-        mes = ""
-        if gpu_load_percent > max_gpu_load_percent:
-            mes += f"GPU {gpu.id} load too high: {gpu_load_percent:.2f}% > {max_gpu_load_percent:.2f}%"
+    all_conditions_met = {gpu_id for gpu_id, _ in gpus} >= set(gpu_ids)  # a GPU can also vanish while we wait
+    for gpu_id, gpu in gpus:
+        problems = _gpu_problems(gpu_id, gpu, max_gpu_load_percent, min_gpu_free_ram_gb)
+        if problems:
+            logger.debug(" ".join(problems))
             all_conditions_met = False
-        if gpu_free_ram_gb < min_gpu_free_ram_gb:
-            if mes:
-                mes += " "
-            mes += f"GPU {gpu.id} free RAM too low: {gpu_free_ram_gb:.2f} GB < {min_gpu_free_ram_gb:.2f} GB"
-            all_conditions_met = False
-        if mes:
-            logger.debug(mes)
     return all_conditions_met
+
+
+def _gpu_problems(gpu_id: _Any, gpu: _Any, max_gpu_load_percent: float, min_gpu_free_ram_gb: float) -> _List[str]:
+    """What keeps one GPU from being idle. A value that the GPU does not report (GPUtil says NaN) cannot be held against a limit; that is said in a WARNING."""
+    gpu_load_percent = gpu.load * 100
+    gpu_free_ram_gb = gpu.memoryFree / 1024
+    unknown = [
+        name
+        for name, value, is_limited in (("load", gpu_load_percent, max_gpu_load_percent < 100), ("free RAM", gpu_free_ram_gb, min_gpu_free_ram_gb > 0))
+        if is_limited and _math.isnan(value)
+    ]
+    if unknown and _log_throttle(f"ensure_idle_devices:unknown:{gpu_id}"):
+        logger.warning("GPU %s does not report its %s, so the limit for it cannot be checked", gpu_id, " and ".join(unknown))
+    problems = []
+    if gpu_load_percent > max_gpu_load_percent:
+        problems.append(f"GPU {gpu_id} load too high: {gpu_load_percent:.2f}% > {max_gpu_load_percent:.2f}%")
+    if gpu_free_ram_gb < min_gpu_free_ram_gb:
+        problems.append(f"GPU {gpu_id} free RAM too low: {gpu_free_ram_gb:.2f} GB < {min_gpu_free_ram_gb:.2f} GB")
+    return problems
 
 
 def _validate_load_limits(max_cpu_load_percent: float, max_gpu_load_percent: float) -> None:
@@ -427,6 +471,12 @@ def _devices_idle(
     return _cpu_conditions_met(max_cpu_load_percent, min_cpu_free_ram_gb) and _gpu_conditions_met(max_gpu_load_percent, min_gpu_free_ram_gb, gpu_ids)
 
 
+def _start_measuring_cpu_load() -> None:
+    """Give the first load check a time to look back on: psutil measures since the call before, and the first call of a thread, which has none, gives 0.0."""
+    psutil.cpu_percent(percpu=False)
+    _time.sleep(_FIRST_CPU_INTERVAL_S)
+
+
 def ensure_idle_devices(
     duration_seconds: int = 5,
     max_cpu_load_percent: float = 10.0,
@@ -447,17 +497,17 @@ def ensure_idle_devices(
         min_cpu_free_ram_gb: Minimum required free CPU RAM (GB)
         max_gpu_load_percent: Maximum allowed GPU utilization (0-100%)
         min_gpu_free_ram_gb: Minimum required free GPU RAM (GB)
-        gpu_ids: List of GPU IDs to monitor (empty = all GPUs)
-        max_wait_seconds: Give up after this many seconds of waiting and return False. ``None``
-            waits forever, which is the historical behaviour -- a permanently busy device then
-            hangs the caller with no visible reason, since progress was reported at DEBUG only.
+        gpu_ids: The GPUs to monitor, by the numbers that CUDA gives them in this process (empty = all GPUs that nvidia-smi lists)
+        max_wait_seconds: Give up and return False when the devices are busy after this many seconds of waiting. An idle time that
+            began before is watched to its end, so 0 asks for the state of this moment. ``None`` waits forever, which is the
+            historical behaviour -- a permanently busy device then hangs the caller, with a WARNING once a minute as the only sign.
 
     Returns:
-        bool: True if conditions met, False if initial validation failed or the wait timed out
+        bool: True if conditions met, False if the request cannot be met at all (more RAM than there is, a GPU that does not
+        exist, no GPUtil to ask about the GPUs) or the wait timed out
     """
     if gpu_ids is None:
         gpu_ids = []
-    import time
 
     _validate_load_limits(max_cpu_load_percent, max_gpu_load_percent)
     _log_idle_request(duration_seconds, max_cpu_load_percent, min_cpu_free_ram_gb, max_gpu_load_percent, min_gpu_free_ram_gb, gpu_ids)
@@ -465,28 +515,27 @@ def ensure_idle_devices(
     if not _cpu_initial_conditions_ok(min_cpu_free_ram_gb) or not _gpu_initial_conditions_ok(min_gpu_free_ram_gb, gpu_ids):
         return False
 
-    start_time = time.time()
-    wait_started_at = start_time
-    last_warned_at = start_time
+    # Monotonic: the wall clock can step, for example after the machine slept, and would then end the idle time or prolong the wait by that step.
+    wait_started_at = idle_since = last_warned_at = _time.monotonic()
     # The deadline and the periodic warning are computed by module-level helpers so this already
     # complex function gains no further branches (tests/test_meta/test_complexity_ratchet.py).
     deadline = _idle_wait_deadline(wait_started_at, max_wait_seconds)
-    now = start_time
+    _start_measuring_cpu_load()
 
-    while now < deadline:
+    while True:
+        now = _time.monotonic()
         if _devices_idle(max_cpu_load_percent, min_cpu_free_ram_gb, max_gpu_load_percent, min_gpu_free_ram_gb, gpu_ids):
-            if now - start_time >= duration_seconds:
+            if now - idle_since >= duration_seconds:
                 logger.info("Devices are idle and ready for benchmarking")
                 return True
+        elif now >= deadline:
+            logger.warning("ensure_idle_devices: devices still busy after %.0f s; giving up.", now - wait_started_at)
+            return False
         else:
-            start_time = now
+            idle_since = now
 
         last_warned_at = _warn_if_still_waiting(now - wait_started_at, now, last_warned_at)
-        time.sleep(_IDLE_POLL_SECONDS)
-        now = time.time()
-
-    logger.warning("ensure_idle_devices: devices still busy after %.0f s; giving up.", now - wait_started_at)
-    return False
+        _time.sleep(_IDLE_POLL_SECONDS)
 
 # ----------------------------------------------------------------------------------------------------------------------------
 # Locales, Date/Time, etc.

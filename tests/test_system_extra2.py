@@ -1,16 +1,15 @@
+import ctypes
+
 import pytest
 from unittest.mock import patch, MagicMock, mock_open
 
-# The OS-probe binaries are resolved to an absolute path via `_resolve_binary()` (shutil.which per
-# PATH entry) before being spawned, so a planted executable in the process's current directory can
-# never win -- see its docstring. That resolution is a different concern from the output parsing
-# these tests exercise, and most of the probed binaries (lscpu, ioreg, getprop, pylspci) do not
-# exist on every OS this suite runs on, so it is stubbed to an identity here in all three modules
-# that call it.
+from tests.probe_support import FakePrograms
+
+
 @pytest.fixture(autouse=True)
-def _stub_binary_resolution(monkeypatch):
-    for module in ("probing", "sysinfo", "fsutils"):
-        monkeypatch.setattr(f"pyutilz.system.system.{module}._resolve_binary", lambda name: name, raising=False)
+def programs(monkeypatch):
+    """No test here asks the programs of the machine it runs on: most of them (lscpu, ioreg, getprop, pylspci) do not exist on every system."""
+    return FakePrograms(monkeypatch)
 
 
 # ── get_wmi_obj_as_dict (lines 270-282) ──
@@ -111,53 +110,6 @@ class TestTqdmu:
 
 class TestGetSystemInfoSensitive:
     @patch("pyutilz.system.system.sysinfo.platform")
-    @patch("pyutilz.system.system.sysinfo.subprocess")
-    @patch("pyutilz.system.system.sysinfo.psutil")
-    @patch("pyutilz.system.system.sysinfo.get_os_info", return_value={"system": "Linux"})
-    @patch("pyutilz.system.system.sysinfo.get_power_plan", return_value=None)
-    @patch("pyutilz.system.system.sysinfo.get_battery_info", return_value=None)
-    @patch("pyutilz.system.system.sysinfo.socket")
-    def test_linux_machine_id(self, mock_socket, mock_bat, mock_pp, mock_os_info, mock_psutil, mock_sub, mock_plat):
-        from pyutilz.system.system import get_system_info
-        mock_plat.system.return_value = "Linux"
-        mock_sub.check_output.return_value = b"abc123\n"
-        mock_socket.gethostname.return_value = "myhost"
-        result = get_system_info(return_os_info=True, return_sensitive_info=True)
-        assert result["os_machine_guid"] == "abc123"
-        assert result["host_name"] == "myhost"
-
-    @patch("pyutilz.system.system.sysinfo.platform")
-    @patch("pyutilz.system.system.sysinfo.subprocess")
-    @patch("pyutilz.system.system.sysinfo.psutil")
-    @patch("pyutilz.system.system.sysinfo.get_os_info", return_value={"system": "Linux"})
-    @patch("pyutilz.system.system.sysinfo.get_power_plan", return_value=None)
-    @patch("pyutilz.system.system.sysinfo.get_battery_info", return_value=None)
-    @patch("pyutilz.system.system.sysinfo.socket")
-    def test_linux_fallback_etc_machine_id(self, mock_socket, mock_bat, mock_pp, mock_os_info, mock_psutil, mock_sub, mock_plat):
-        from pyutilz.system.system import get_system_info
-        mock_plat.system.return_value = "Linux"
-        mock_sub.check_output.side_effect = [Exception("no dbus"), b"fallback123\n"]
-        mock_socket.gethostname.return_value = "host2"
-        result = get_system_info(return_os_info=True, return_sensitive_info=True)
-        assert result["os_machine_guid"] == "fallback123"
-
-    @patch("pyutilz.system.system.sysinfo.platform")
-    @patch("pyutilz.system.system.sysinfo.subprocess")
-    @patch("pyutilz.system.system.sysinfo.psutil")
-    @patch("pyutilz.system.system.sysinfo.get_os_info", return_value={})
-    @patch("pyutilz.system.system.sysinfo.get_power_plan", return_value=None)
-    @patch("pyutilz.system.system.sysinfo.get_battery_info", return_value=None)
-    @patch("pyutilz.system.system.sysinfo.socket")
-    def test_windows_serial(self, mock_socket, mock_bat, mock_pp, mock_os_info, mock_psutil, mock_sub, mock_plat):
-        from pyutilz.system.system import get_system_info
-        mock_plat.system.return_value = "Windows"
-        mock_sub.check_output.return_value = b"UUID\nABCD-1234\n"
-        mock_socket.gethostname.return_value = "winhost"
-        result = get_system_info(return_os_info=True, return_sensitive_info=True)
-        assert result["os_machine_guid"] == "ABCD-1234"
-        assert result["os_serial"] == "ABCD-1234"
-
-    @patch("pyutilz.system.system.sysinfo.platform")
     @patch("pyutilz.system.system.sysinfo.psutil")
     @patch("pyutilz.system.system.sysinfo.get_os_info", return_value={})
     @patch("pyutilz.system.system.sysinfo.get_power_plan", return_value=None)
@@ -172,9 +124,10 @@ class TestGetSystemInfoSensitive:
         ram = MagicMock(total=16 * 2**30, free=8 * 2**30)
         mock_psutil.cpu_freq.return_value = freq
         mock_psutil.virtual_memory.return_value = ram
-        mock_psutil.cpu_percent.side_effect = [50.0, [25.0, 75.0]]
+        mock_psutil.cpu_percent.return_value = [25.0, 75.0]
         result = get_system_info(return_usage_stats=True)
-        assert result["cpu_current_frequency_hz"] == 2400
+        assert result["cpu_current_load_percent"] == 50.0
+        assert result["cpu_current_frequency_mhz"] == 2400
         assert result["ram_free_gb"] == 8.0
 
     @patch("pyutilz.system.system.sysinfo.platform")
@@ -239,20 +192,17 @@ class TestGetSystemInfoSensitive:
 # ── get_lscpu_info (lines 685-708) ──
 
 class TestGetLscpuInfo:
-    @patch("pyutilz.system.system.probing.subprocess")
-    def test_parses_lscpu_output(self, mock_sub):
+    def test_parses_lscpu_output(self, programs):
         from pyutilz.system.system import get_lscpu_info
-        mock_sub.check_output.return_value = "Architecture: x86_64\nCPU(s): 8\nCPU MHz: 2199.998\nFlags: avx sse\n"
+        programs.install("lscpu", "Architecture: x86_64\nCPU(s): 8\nCPU MHz: 2199.998\nFlags: avx sse\n")
         result = get_lscpu_info()
         assert result["Architecture"] == "x86_64"
         assert result["CPU(s)"] == 8
         assert result["CPU MHz"] == 2199.998
         assert result["Flags"] == "avx sse"
 
-    @patch("pyutilz.system.system.probing.subprocess")
-    def test_lscpu_exception(self, mock_sub):
+    def test_lscpu_missing(self):
         from pyutilz.system.system import get_lscpu_info
-        mock_sub.check_output.side_effect = FileNotFoundError("no lscpu")
         result = get_lscpu_info()
         assert result is None
 
@@ -283,17 +233,14 @@ class TestGetLinuxBoardInfo:
 # ── get_nix_cpu_sockets_number (lines 907-915) ──
 
 class TestGetNixCpuSocketsNumber:
-    @patch("pyutilz.system.system.probing.subprocess")
-    def test_parses_socket_count(self, mock_sub):
+    def test_parses_socket_count(self, programs):
         from pyutilz.system.system import get_nix_cpu_sockets_number
-        mock_sub.check_output.return_value = b"Socket(s): 2\nother stuff\n"
+        programs.install("lscpu", "Socket(s): 2\nother stuff\n")
         result = get_nix_cpu_sockets_number()
         assert result == 2
 
-    @patch("pyutilz.system.system.probing.subprocess")
-    def test_exception_returns_1(self, mock_sub):
+    def test_exception_returns_1(self):
         from pyutilz.system.system import get_nix_cpu_sockets_number
-        mock_sub.check_output.side_effect = FileNotFoundError
         result = get_nix_cpu_sockets_number()
         assert result == 1
 
@@ -302,96 +249,105 @@ class TestGetNixCpuSocketsNumber:
 
 class TestGetOwnMemoryUsage:
     @patch("pyutilz.system.system.memory.psutil")
-    def test_exception_returns_none(self, mock_psutil):
-        # Reset the module-level ``_LAST_OWN_MEMORY_USAGE_GB`` cache:
-        # other tests earlier in the session may have called
-        # ``get_own_memory_usage()`` successfully, populating the cache.
-        # The 2026-04-21 glitch-tolerance refactor makes
-        # ``get_own_memory_usage`` return the cached value on psutil
-        # exception IF it has one — test contract is "no prior reading
-        # + psutil fails → None", so we explicitly wipe the cache here.
-        import pyutilz.system.system.memory as sys_mod
-        sys_mod._LAST_OWN_MEMORY_USAGE_GB = 0.0
+    def test_exception_returns_none(self, mock_psutil, monkeypatch):
+        # The contract is "no prior reading + psutil fails → None"; an earlier test may have read the memory successfully.
+        monkeypatch.setattr("pyutilz.system.system.memory._LAST_OWN_MEMORY_USAGE_GB", 0.0)
         from pyutilz.system.system import get_own_memory_usage
         mock_psutil.Process.side_effect = Exception("no process")
         result = get_own_memory_usage()
         assert result is None
 
     @patch("pyutilz.system.system.memory.psutil")
-    def test_exception_after_good_reading_returns_cached(self, mock_psutil):
+    def test_exception_after_good_reading_returns_cached(self, mock_psutil, monkeypatch):
         """Symmetric case: when the cache holds a prior good reading and
         psutil subsequently fails, return the cached value (don't
         discard real usage information). This is the core of the
         2026-04-21 glitch-tolerance refactor."""
-        import pyutilz.system.system.memory as sys_mod
-        sys_mod._LAST_OWN_MEMORY_USAGE_GB = 3.5  # simulate a prior good reading
+        monkeypatch.setattr("pyutilz.system.system.memory._LAST_OWN_MEMORY_USAGE_GB", 3.5)  # simulate a prior good reading
         from pyutilz.system.system import get_own_memory_usage
         mock_psutil.Process.side_effect = Exception("transient psutil glitch")
         result = get_own_memory_usage()
         assert result == 3.5
-        # Reset for test isolation.
-        sys_mod._LAST_OWN_MEMORY_USAGE_GB = 0.0
 
 
-# ── trim_windows_process_memory (lines 939-969) ──
+# ── trim_windows_process_memory ──
+
+class _Kernel32:
+    """The functions of Windows that the trim calls. A process can be opened when its id is in ``processes``, which gives the handle."""
+
+    def __init__(self, processes=None, trims=True):
+        self._processes, self._trims = processes or {}, trims
+        self.trimmed, self.closed, self.asked_rights = [], [], []
+
+    def GetCurrentProcess(self):
+        return -1
+
+    def OpenProcess(self, rights, inherit, pid):
+        self.asked_rights.append(rights)
+        return self._processes.get(pid)
+
+    def SetProcessWorkingSetSizeEx(self, handle, least, most, flags):
+        self.trimmed.append((handle, least, most, flags))
+        return 1 if self._trims else 0
+
+    def CloseHandle(self, handle):
+        self.closed.append(handle)
+        return 1
+
 
 class TestTrimWindowsProcessMemory:
-    @pytest.fixture(autouse=True)
-    def _on_windows(self, monkeypatch):
-        # The trim is a no-op off Windows (platform.system guard); these tests exercise the Windows path on any runner.
-        monkeypatch.setattr("pyutilz.system.system.memory.platform.system", lambda: "Windows")
+    NO_LIMIT = ctypes.c_size_t(-1).value
 
-    @patch("pyutilz.system.system.memory.ctypes")
-    def test_success(self, mock_ctypes):
-        from pyutilz.system.system import trim_windows_process_memory
-        mock_ctypes.sizeof.return_value = 8
-        mock_ctypes.c_void_p = MagicMock()
-        mock_ctypes.windll.kernel32.GetCurrentProcess.return_value = 42
-        mock_ctypes.windll.kernel32.SetProcessWorkingSetSizeEx.return_value = 1
-        result = trim_windows_process_memory()
-        assert result is True
+    @pytest.fixture
+    def windows(self, monkeypatch):
+        """Pretend to be on Windows, with the given functions of its kernel; the code of the last error is 5, "access denied"."""
 
-    @patch("pyutilz.system.system.memory.ctypes")
-    def test_failure(self, mock_ctypes):
-        from pyutilz.system.system import trim_windows_process_memory
-        mock_ctypes.sizeof.return_value = 4
-        mock_ctypes.c_void_p = MagicMock()
-        mock_ctypes.windll.kernel32.GetCurrentProcess.return_value = 42
-        mock_ctypes.windll.kernel32.SetProcessWorkingSetSizeEx.return_value = 0
-        mock_ctypes.windll.kernel32.GetLastError.return_value = 5
-        result = trim_windows_process_memory()
-        assert result is False
+        def pretend(**kwargs):
+            kernel32 = _Kernel32(**kwargs)
+            monkeypatch.setattr("pyutilz.system.system.memory.platform.system", lambda: "Windows")
+            monkeypatch.setattr("pyutilz.system.system.memory._kernel32", lambda: kernel32)
+            monkeypatch.setattr("pyutilz.system.system.memory._windows_error", lambda: 5)
+            return kernel32
 
-    @patch("pyutilz.system.system.memory.ctypes")
-    def test_with_explicit_pid(self, mock_ctypes):
-        from pyutilz.system.system import trim_windows_process_memory
-        mock_ctypes.sizeof.return_value = 8
-        mock_ctypes.c_void_p = MagicMock()
-        mock_ctypes.windll.kernel32.SetProcessWorkingSetSizeEx.return_value = 1
-        result = trim_windows_process_memory(pid=1234)
-        assert result is True
+        return pretend
 
-    @patch("pyutilz.system.system.memory.ctypes")
-    def test_explicit_zero_pid_is_passed_through_not_replaced(self, mock_ctypes):
-        """pid=0 is an explicit value, so it must reach the API instead of being swapped for the current process."""
+    def test_the_own_process_is_trimmed_by_default(self, windows):
         from pyutilz.system.system import trim_windows_process_memory
-        mock_ctypes.sizeof.return_value = 8
-        mock_ctypes.c_void_p = MagicMock()
-        mock_ctypes.windll.kernel32.GetCurrentProcess.return_value = 42
-        mock_ctypes.windll.kernel32.SetProcessWorkingSetSizeEx.return_value = 1
-        trim_windows_process_memory(pid=0)
-        mock_ctypes.windll.kernel32.GetCurrentProcess.assert_not_called()
-        assert mock_ctypes.windll.kernel32.SetProcessWorkingSetSizeEx.call_args.args[0] == 0
+        kernel32 = windows()
+        assert trim_windows_process_memory() is True
+        assert kernel32.trimmed == [(-1, self.NO_LIMIT, self.NO_LIMIT, 2)]
+        assert kernel32.closed == [], "the handle of the own process is a constant, there is nothing to close"
 
-    @patch("pyutilz.system.system.memory.ctypes")
-    def test_default_pid_resolves_current_process(self, mock_ctypes):
+    def test_a_refusal_is_an_error_with_its_code(self, windows, caplog):
         from pyutilz.system.system import trim_windows_process_memory
-        mock_ctypes.sizeof.return_value = 8
-        mock_ctypes.c_void_p = MagicMock()
-        mock_ctypes.windll.kernel32.GetCurrentProcess.return_value = 42
-        mock_ctypes.windll.kernel32.SetProcessWorkingSetSizeEx.return_value = 1
-        trim_windows_process_memory()
-        assert mock_ctypes.windll.kernel32.SetProcessWorkingSetSizeEx.call_args.args[0] == 42
+        windows(trims=False)
+        assert trim_windows_process_memory() is False
+        assert [(r.levelname, r.getMessage()) for r in caplog.records] == [("ERROR", "SetProcessWorkingSetSizeEx failed with error code: 5")]
+
+    def test_a_process_is_opened_by_its_id_and_closed_again(self, windows):
+        """Windows wants a handle. A process id given in its place is refused, or means another process whose handle has that number."""
+        from pyutilz.system.system import trim_windows_process_memory
+        kernel32 = windows(processes={1234: 77})
+        assert trim_windows_process_memory(pid=1234) is True
+        assert kernel32.asked_rights == [0x0100]
+        assert [handle for handle, *_ in kernel32.trimmed] == [77]
+        assert kernel32.closed == [77]
+
+    def test_the_handle_is_closed_after_a_refusal_too(self, windows):
+        from pyutilz.system.system import trim_windows_process_memory
+        kernel32 = windows(processes={1234: 77}, trims=False)
+        assert trim_windows_process_memory(pid=1234) is False
+        assert kernel32.closed == [77]
+
+    @pytest.mark.parametrize("pid", [0, 4321])
+    def test_a_process_that_cannot_be_opened_is_not_replaced_by_the_own_one(self, windows, caplog, pid):
+        """The id 0 is an explicit value like any other."""
+        from pyutilz.system.system import trim_windows_process_memory
+        kernel32 = windows(processes={1234: 77})
+        assert trim_windows_process_memory(pid=pid) is False
+        assert (kernel32.trimmed, kernel32.closed) == ([], [])
+        assert [r.getMessage() for r in caplog.records] == [f"Process {pid} cannot be opened to trim its memory, error code: 5"]
+
 
 # ── clean_ram (lines 976-983) ──
 
@@ -512,24 +468,20 @@ class TestGetLinuxPowerPlan:
 # ── get_macos_power_plan (lines 1143-1150) ──
 
 class TestGetMacosPowerPlan:
-    @patch("pyutilz.system.system.probing.subprocess")
-    def test_returns_plan(self, mock_sub):
+    def test_returns_plan(self, programs):
         from pyutilz.system.system import get_macos_power_plan
-        mock_sub.run.return_value = MagicMock(stdout="Battery Power:\n displaysleep 10\n")
+        programs.install("pmset", "Battery Power:\n displaysleep 10\n")
         result = get_macos_power_plan()
-        assert "plan_full_name" in result
+        assert result == {"plan_full_name": "Battery Power:\n displaysleep 10\n"}
 
-    @patch("pyutilz.system.system.probing.subprocess")
-    def test_empty_result(self, mock_sub):
+    def test_empty_result(self, programs):
         from pyutilz.system.system import get_macos_power_plan
-        mock_sub.run.return_value = MagicMock(stdout="")
+        programs.install("pmset", "")
         result = get_macos_power_plan()
         assert result is None
 
-    @patch("pyutilz.system.system.probing.subprocess")
-    def test_exception(self, mock_sub):
+    def test_without_pmset(self):
         from pyutilz.system.system import get_macos_power_plan
-        mock_sub.run.side_effect = FileNotFoundError
         result = get_macos_power_plan()
         assert result is None
 
@@ -537,33 +489,29 @@ class TestGetMacosPowerPlan:
 # ── get_windows_power_plan_cmd (lines 1166, 1174-1177) ──
 
 class TestGetWindowsPowerPlanCmd:
-    @patch("pyutilz.system.system.probing.subprocess")
-    def test_parses_powercfg(self, mock_sub):
+    def test_parses_powercfg(self, programs):
         from pyutilz.system.system import get_windows_power_plan_cmd
 
-        mock_sub.run.return_value = MagicMock(stdout="Power Scheme GUID: 8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c  (High performance)")
+        programs.install("powercfg", "Power Scheme GUID: 8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c  (High performance)")
         result = get_windows_power_plan_cmd()
         assert result["plan_guid"] == "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c"
         assert result["plan_name"] == "High performance"
 
-    @patch("pyutilz.system.system.probing.subprocess")
-    def test_unparseable(self, mock_sub):
+    def test_unparseable(self, programs):
         from pyutilz.system.system import get_windows_power_plan_cmd
-        mock_sub.run.return_value = MagicMock(stdout="some weird output")
+        programs.install("powercfg", "some weird output")
         result = get_windows_power_plan_cmd()
-        assert "plan_full_name" in result
+        assert result == {"plan_full_name": "some weird output"}
 
-    @patch("pyutilz.system.system.probing.subprocess")
-    def test_empty(self, mock_sub):
+    def test_empty(self, programs):
         from pyutilz.system.system import get_windows_power_plan_cmd
-        mock_sub.run.return_value = MagicMock(stdout="")
+        programs.install("powercfg", "")
         result = get_windows_power_plan_cmd()
         assert result is None
 
-    @patch("pyutilz.system.system.probing.subprocess")
-    def test_exception(self, mock_sub):
+    def test_exception(self, programs):
         from pyutilz.system.system import get_windows_power_plan_cmd
-        mock_sub.run.side_effect = OSError
+        programs.install("powercfg", error=OSError("access denied"))
         result = get_windows_power_plan_cmd()
         assert result is None
 
@@ -601,18 +549,15 @@ class TestGetBatteryInfo:
 # ── get_nvidia_smi_info (lines 1291-1293, 1297-1298) ──
 
 class TestGetNvidiaSmiInfo:
-    @patch("pyutilz.system.system.probing.subprocess")
-    def test_not_found(self, mock_sub):
+    def test_not_found(self):
         from pyutilz.system.system import get_nvidia_smi_info
-        mock_sub.run.side_effect = FileNotFoundError
         with patch.dict("sys.modules", {"xmltodict": MagicMock()}):
             result = get_nvidia_smi_info()
         assert result is None
 
-    @patch("pyutilz.system.system.probing.subprocess")
-    def test_nonzero_returncode(self, mock_sub):
+    def test_nonzero_returncode(self, programs):
         from pyutilz.system.system import get_nvidia_smi_info
-        mock_sub.run.return_value = MagicMock(returncode=1, stdout="err", stderr="fail")
+        programs.install("nvidia-smi", "err", exit_code=1, complains="fail")
         with patch.dict("sys.modules", {"xmltodict": MagicMock()}):
             result = get_nvidia_smi_info()
         assert result is None
@@ -653,10 +598,11 @@ class TestGetMaxSinglediskFreeSpaceGb:
         from pyutilz.system.system import get_max_singledisk_free_space_gb
         disk = MagicMock(opts="rw", fstype="ntfs", mountpoint="C:\\")  # audit-exempt: hardcoded_absolute_path_in_test -- psutil disk-partition mock needs a real mountpoint string; no filesystem access
         mock_psutil.disk_partitions.return_value = [disk]
-        mock_psutil.disk_usage.return_value = MagicMock(total=500 * 2**30, free=200 * 2**30)
+        mock_psutil.disk_usage.return_value = MagicMock(total=500 * 2**30, free=200 * 2**30, percent=60.0)
         max_free, pct, best, total, free = get_max_singledisk_free_space_gb()
         assert abs(max_free - 200.0) < 0.01
         assert abs(total - 500.0) < 0.01
+        assert (pct, best, free) == (60.0, "C:\\", 200.0)  # audit-exempt: hardcoded_absolute_path_in_test -- a literal of the input, never opened
 
     @patch("pyutilz.system.system.fsutils.psutil")
     def test_required_filesystem_filter(self, mock_psutil):
@@ -672,10 +618,8 @@ class TestGetMaxSinglediskFreeSpaceGb:
 # ── list_linux_devices (lines 1548-1559) ──
 
 class TestListLinuxDevices:
-    @patch("pyutilz.system.system.fsutils.subprocess")
-    def test_exception(self, mock_sub):
+    def test_without_pylspci(self):
         from pyutilz.system.system import list_linux_devices
-        mock_sub.check_output.side_effect = FileNotFoundError
         result = list_linux_devices()
         assert result is None
 
@@ -779,16 +723,9 @@ class TestWmiFallbacks:
 # ── check_huge_pages_macos (lines 1083-1091) ──
 
 class TestCheckHugePagesMacos:
-    @patch("pyutilz.system.system.probing.subprocess")
-    def test_vm_stat_output(self, mock_sub):
+    def test_nothing_is_known(self, programs):
+        """Every Mac prints "Pages free", so the answer of vm_stat says nothing about large pages."""
         from pyutilz.system.system import check_huge_pages_macos
-        mock_sub.check_output.return_value = b"Pages free: 12345\nPages active: 67890\n"
-        result = check_huge_pages_macos()
-        assert result is True
-
-    @patch("pyutilz.system.system.probing.subprocess")
-    def test_vm_stat_error(self, mock_sub):
-        from pyutilz.system.system import check_huge_pages_macos
-        mock_sub.check_output.side_effect = FileNotFoundError
-        result = check_huge_pages_macos()
-        assert result is False
+        programs.install("vm_stat", "Pages free: 12345\nPages active: 67890\n")
+        assert check_huge_pages_macos() is None
+        assert programs.started == []

@@ -91,7 +91,7 @@ Requires Python 3.8+. Tested on 3.8 through 3.15.
 | `pyutilz.system`     | System/hardware introspection, monitoring with timeouts, parallel execution, distributed coordination, `gpu_dispatch` backend selection, `resilience` retry/circuit-breaker/dead-letter queue, async `single_flight_cache`, `cli_logging`, hot-reloadable TOML `config` |
 | `pyutilz.performance`| Per-host `KernelTuningCache` for dispatching CUDA/numba/cupy kernel variants |
 | `pyutilz.text`       | String processing, Numba-accelerated similarity, AI-text humanisation, NLP tokenisers, `secrets_scrub` redaction of credentials in logs/tracebacks |
-| `pyutilz.dev`        | Logging, benchmarking, dashboards, Jupyter helpers, LLM-output preservation helpers (`attempt_archive`, `persistence_sweep`, `blast_radius`), `ci_log_analyzer`, `freevar_analysis` refactor planner, `signature_models` (strict pydantic models generated from a callable's signature + a drift check). The `code_audit` scanners and the meta-test utilities have moved to [py-ci-shared](https://github.com/fingoldo/py-ci-shared) |
+| `pyutilz.dev`        | Logging (`logginglib`), benchmarking, dashboards, Jupyter helpers, LLM-output preservation helpers (`attempt_archive`, `persistence_sweep`, `blast_radius`), `ci_log_analyzer`, tools that take a monolith apart (`freevar_analysis`, `block_extract`, `carve_by_name`) and rewrap its comments (`reflow_prose`), `signature_models` (strict pydantic models generated from a callable's signature + a drift check). The `code_audit` scanners and the meta-test utilities have moved to [py-ci-shared](https://github.com/fingoldo/py-ci-shared) |
 | `pyutilz.llm`        | Unified async interface across Anthropic, OpenAI, Google Gemini, DeepSeek, xAI Grok, OpenRouter, Claude Code |
 | `pyutilz.stats`      | Numba-jitted normality testing (D'Agostino K², Anderson-Darling) |
 
@@ -177,8 +177,9 @@ change with the tables: name the model that a program relies on.
 **OpenRouter health-aware model selection** — two-stage lookup
 (offline catalogue → concurrent live `/endpoints` health check) drops
 degraded upstreams and adds live uptime, latency and throughput to each row.
-`sort_by` orders the rows by a price or by one of these; without it they
-keep the order of the catalogue. Stage-2 is auth-gated but not billed:
+`sort_by` orders the rows by a price or by one of these, with those last for
+which it is not known; without it they keep the order of the catalogue.
+Stage-2 is auth-gated but not billed:
 
 ```python
 from pyutilz.llm import list_openrouter_models
@@ -199,7 +200,7 @@ mappings, so the factory cache keeps working), all optional and sent only when s
 
 | kwarg | wire field | notes |
 |---|---|---|
-| `provider_order`, `provider_only`, `provider_ignore` | `provider.order` / `only` / `ignore` | tuples of provider slugs |
+| `provider_order`, `provider_only`, `provider_ignore` | `provider.order` / `only` / `ignore` | tuples of provider slugs, or the text of a single one |
 | `provider_sort`, `provider_allow_fallbacks` | `provider.sort` / `allow_fallbacks` | `"price"`, `"throughput"`, `"latency"` |
 | `provider_require_parameters` | `provider.require_parameters` | `None` (default) = automatic, see below; `True` / `False` = always / never |
 | `provider_data_collection` | `provider.data_collection` | `"allow"` or `"deny"`, checked at construction |
@@ -266,11 +267,13 @@ port = tracker.pick_port(port_range=10_000)        # random non-banned offset
 print(tracker.stats())                              # banned_count + averages
 ```
 
-**Strip the AI fingerprint from generated text** — replaces em-dashes,
-filler phrases ("It's worth noting that", "In conclusion,") and overused
-vocabulary ("delve into" → "look into", "leverage" → "use"). Note it does
-NOT remove hedging openers ("Certainly!") or parenthetical justifications —
-those are not in the pattern table:
+**Strip the AI fingerprint from generated text** — removes hedging openers
+("Certainly!"), filler phrases ("It's worth noting that", "In conclusion,")
+and self-praising asides ("(more idiomatic)"), and replaces overused
+vocabulary ("delves into" → "looks into", "utilizes" → "uses"). Words that
+belong to the sentence stay ("No problem was found"), and so do code, links
+and file names. Em-dashes and smart quotes are the job of `fix_dashes`,
+which `humanize` calls:
 
 ```python
 from pyutilz.text.humanizer import humanize, strip_ai_patterns, introduce_typos
@@ -310,9 +313,9 @@ results = applyfunc_parallel(iterable=inputs, func=expensive_fn, n_jobs=n,
 ```
 
 **System & hardware introspection in one call** — CPU info (via
-py-cpuinfo + WMI on Windows / lscpu on Linux), per-disk free space,
-NVIDIA GPU stats, RAM, network interfaces, active power plan; opt-in
-flags select what to include:
+py-cpuinfo + WMI on Windows / lscpu on Linux), free disk space,
+NVIDIA GPU stats, RAM, active power plan, external IP address (the only
+part that asks a server on the internet); each part has its own flag:
 
 ```python
 from pyutilz.system.system import get_system_info
@@ -394,6 +397,7 @@ All of them are optional. Set them before Python starts: some are read only once
 | `PYUTILZ_LLM_MAX_CONSECUTIVE_TIMEOUTS` | 3 | A call gives up after this many read timeouts in a row; 0 sets no limit. |
 | `PYUTILZ_LLM_BILLING_GRACE_SECONDS` | 300 | How long a call is repeated while the account has no credit (HTTP 402). |
 | `PYUTILZ_LLM_PROVIDER_CACHE_MAX_SIZE` | 128 | How many providers `get_llm_provider` keeps for reuse. |
+| `PATHEXT` | `.COM;.EXE;.BAT;.CMD` | On Windows, the endings tried for a program that is named without one. |
 | `SSL_CERT_FILE`, `SSL_CERT_DIR` | | Certificates that the HTTP clients of the LLM providers trust instead of those of certifi. |
 | `PYUTILZ_OR_CATALOGUE_TTL_SECONDS` | 300 | How long the model catalogue of OpenRouter is used before it is fetched again. |
 | `PYUTILZ_TOKEN_ENCODING_CACHE_MAX_SIZE` | 256 | How many models the token counter remembers the encoding of. |

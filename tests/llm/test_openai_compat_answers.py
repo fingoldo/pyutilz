@@ -129,6 +129,19 @@ def test_an_error_after_the_answer_began_keeps_what_had_arrived(monkeypatch):
     assert len(server.bodies) == 1, "an answer that has begun is never asked for again"
 
 
+@pytest.mark.parametrize(("code", "passes"), [(400, False), (502, True)])
+def test_an_error_inside_the_choice_says_why_the_answer_broke_off(monkeypatch, code, passes):
+    """OpenRouter puts it there, beside the part of an answer that was not streamed. All that was read of it was the finish reason ``error``."""
+    monkeypatch.setattr("pyutilz.llm._retry.MAX_RETRY_ATTEMPTS", 1)
+    error = {"code": code, "message": "the upstream has crashed", "metadata": {"error_type": "provider_error"}}
+    choice = {"index": 0, "message": {"content": "The comp"}, "finish_reason": "error", "error": error}
+    provider = Server(reply(body={"id": "gen-1", "choices": [choice], "usage": USAGE_CHUNK["usage"]})).serve(make_provider(monkeypatch, "OpenRouter"))
+    with pytest.raises(LLMStreamInterruptedError, match="the upstream has crashed") as caught:
+        run(ask(provider, False))
+    assert (caught.value.partial_text, caught.value.code, caught.value.retryable) == ("The comp", code, passes)
+    assert provider.total_completion_tokens == 5, "what was written is paid for"
+
+
 #: Every status with its number of requests out of three. 402 has a test of its own.
 PERMANENT = (302, 308, 400, 401, 403, 404, 405, 406, 410, 413, 414, 415, 422, 431, 451, 501, 505)
 TRANSIENT = (408, 409, 425, 429, 500, 502, 503, 504, 520, 529)

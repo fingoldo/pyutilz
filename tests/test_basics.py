@@ -4,6 +4,8 @@ similarity). The expected values are the ones the functions' own docstrings stat
 
 from __future__ import annotations
 
+import threading
+
 import pytest
 
 from pyutilz.text.similarity.basics import contigous_strings_similarity, levenshtein_strings_similarity, normalize_sentence
@@ -403,3 +405,22 @@ class TestBasicsRecheckSurvivors:
 
         assert rpad("") == ""
         assert rpad("abc", 5) == "abc.."
+
+
+class TestEmptyEntriesAndPrefixes:
+    def test_an_empty_entry_does_not_loop_forever(self):
+        result = []
+        worker = threading.Thread(target=lambda: result.append(strip_doubled_characters("a  b", ["", " "])), daemon=True)
+        worker.start()
+        worker.join(5)
+        assert result == ["a b"]
+
+    @pytest.mark.parametrize(
+        "path, prefix, expected",
+        [("abc", "", "abc"), ("img/a/img/b.jpg", "img/", "a/img/b.jpg"), ("a/img/b.jpg", "img/", "a/img/b.jpg")],
+    )
+    def test_only_the_prefix_of_the_path_is_replaced(self, path, prefix, expected):
+        assert shorten_path(path, prefix=prefix, prefix_replacement="") == expected
+
+    def test_an_empty_prefix_is_not_spliced_between_the_characters(self):
+        assert shorten_path("abc", prefix="", prefix_replacement="X") == "abc"

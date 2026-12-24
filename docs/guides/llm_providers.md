@@ -62,7 +62,7 @@ Each request takes the arguments of `generate`, and one that fails has an `error
 
 ## OpenRouter health-aware model selection
 
-OpenRouter aggregates many upstream models behind one API, and upstream health varies. `list_openrouter_models()` does a two-stage lookup — an offline catalogue pass, then a concurrent live `/endpoints` health check — to drop degraded upstreams. `sort_by` orders the rows by `input_price`, `output_price`, `context`, `name`, `uptime`, `latency` or `throughput`; without it they keep the order of the catalogue. The cheapest healthy model:
+OpenRouter aggregates many upstream models behind one API, and upstream health varies. `list_openrouter_models()` does a two-stage lookup — an offline catalogue pass, then a concurrent live `/endpoints` health check — to drop degraded upstreams. `sort_by` orders the rows by `input_price`, `output_price`, `context`, `name`, `uptime`, `latency` or `throughput`; without it they keep the order of the catalogue. A model for which the value is not known comes last, and one without a known price, such as the router `openrouter/auto`, passes no price limit. The cheapest healthy model:
 
 ```python
 from pyutilz.llm import list_openrouter_models
@@ -77,7 +77,9 @@ top = rows[0]
 print(top["id"], top["health"]["best_uptime_30m"], top["health"]["best_latency_p50_ms"], "ms p50")
 ```
 
-Stage 2 is auth-gated (needs an API key) but not billed — it queries endpoint metadata, not generation.
+Stage 2 is auth-gated (needs an API key) but not billed — it queries endpoint metadata, not generation. The uptime is that of the best route over the last 30 minutes. OpenRouter measures it only while there is enough traffic, so for a model that few people use it is that of the last day, else of the last 5 minutes. A model without any is left out, with a line in the log at the level INFO; `min_uptime=0` keeps it.
+
+The catalogue also has the limits and prices of every call through `OpenRouterProvider`, and those of a Claude model that is newer than the table of this package. It is read again after five minutes (`PYUTILZ_OR_CATALOGUE_TTL_SECONDS`). While that is not possible the last one stays in use, and the next attempt is made after 5 seconds, then 10, 20 and so on up to an hour. `estimate_cost()` and `get_session_cost()` know the higher prices for long prompts and for certain hours. What OpenRouter really billed is `actual_cost_usd`.
 
 ## OpenRouter: a model id is not a route, and a ceiling is not a target
 

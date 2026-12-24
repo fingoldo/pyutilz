@@ -10,6 +10,9 @@ import pytest
 import pyutilz.llm.openrouter_provider as pkg
 from pyutilz.llm.openrouter_provider import _catalogue as cat
 
+#: What the log says about something in the place of a price.
+NO_PRICE = "where a price belongs, so the price is unknown"
+
 
 class _Resp:
     def __init__(self, payload, status: int = 200):
@@ -118,7 +121,8 @@ class TestFetch:
         caplog.set_level(logging.WARNING)
         assert cat._fetch_models_catalogue() == {}
         assert caplog.records[-1].getMessage() == (
-            "OpenRouter /models catalogue fetch failed (boom); estimate_cost() will return 0 for this call. Next call retries."
+            "The OpenRouter catalogue could not be fetched (RuntimeError: boom). Prices and limits are unknown, and cost estimates are 0. "
+            "The next attempt is made in 5 s at the earliest."
         )
 
     def test_a_fresh_cache_is_served_without_a_request(self, monkeypatch):
@@ -280,23 +284,29 @@ class TestPerTokenPair:
         _install(monkeypatch, _Http({"data": []}))
         assert cat._per_token_cost_pair_or_none("nope") is None
 
-    def test_an_empty_prompt_string_reads_as_zero(self, monkeypatch):
+    def test_an_empty_prompt_string_is_an_unknown_price(self, monkeypatch):
         _install(monkeypatch, _Http({"data": [{"id": "m", "pricing": {"prompt": "", "completion": "0"}}]}))
-        assert cat._per_token_cost_pair_or_none("m") == (0.0, 0.0)
+        assert cat._per_token_cost_pair_or_none("m") is None
 
-    def test_an_empty_completion_string_reads_as_zero(self, monkeypatch):
+    def test_an_empty_completion_string_is_an_unknown_price(self, monkeypatch):
         _install(monkeypatch, _Http({"data": [{"id": "m", "pricing": {"prompt": "0", "completion": ""}}]}))
+        assert cat._per_token_cost_pair_or_none("m") is None
+
+    def test_a_price_of_zero_is_a_price(self, monkeypatch):
+        _install(monkeypatch, _Http({"data": [{"id": "m", "pricing": {"prompt": "0", "completion": "0"}}]}))
         assert cat._per_token_cost_pair_or_none("m") == (0.0, 0.0)
 
     def test_a_non_numeric_price_is_none_and_logged(self, monkeypatch, caplog):
         _install(monkeypatch, _Http({"data": [{"id": "m", "pricing": {"prompt": "abc", "completion": "1"}}]}))
         caplog.set_level(logging.DEBUG)
         assert cat._per_token_cost_pair_or_none("m") is None
-        assert "_per_token_cost_pair_or_none: pricing is not numeric: ValueError: " in caplog.text
+        assert f"A listing has 'abc' {NO_PRICE}" in caplog.text
 
-    def test_a_missing_price_key_is_zero_not_a_failure(self, monkeypatch):
+    def test_a_missing_price_key_is_an_unknown_price(self, monkeypatch, caplog):
         _install(monkeypatch, _Http({"data": [{"id": "m", "pricing": {"completion": "0.000001"}}]}))
-        assert cat._per_token_cost_pair_or_none("m") == pytest.approx((0.0, 1.0), abs=1e-9)
+        caplog.set_level(logging.DEBUG)
+        assert cat._per_token_cost_pair_or_none("m") is None
+        assert NO_PRICE not in caplog.text
 
 
 class TestCacheReadCost:
@@ -312,19 +322,19 @@ class TestCacheReadCost:
         _install(monkeypatch, _Http({"data": [{"id": "m"}]}))
         caplog.set_level(logging.DEBUG)
         assert cat._cache_read_cost_per_1m_or_none("m") is None
-        assert "pricing is not numeric" not in caplog.text
+        assert NO_PRICE not in caplog.text
 
     def test_an_empty_string_price_is_none_without_logging(self, monkeypatch, caplog):
         _install(monkeypatch, _Http({"data": [{"id": "m", "pricing": {"input_cache_read": ""}}]}))
         caplog.set_level(logging.DEBUG)
         assert cat._cache_read_cost_per_1m_or_none("m") is None
-        assert "pricing is not numeric" not in caplog.text
+        assert NO_PRICE not in caplog.text
 
     def test_a_non_numeric_price_is_none_and_logged(self, monkeypatch, caplog):
         _install(monkeypatch, _Http({"data": [{"id": "m", "pricing": {"input_cache_read": "abc"}}]}))
         caplog.set_level(logging.DEBUG)
         assert cat._cache_read_cost_per_1m_or_none("m") is None
-        assert "_cache_read_cost_per_1m_or_none: pricing is not numeric: ValueError: " in caplog.text
+        assert f"A listing has 'abc' {NO_PRICE}" in caplog.text
 
     def test_a_model_with_no_pricing_block_is_none(self, monkeypatch):
         _install(monkeypatch, _Http({"data": [{"id": "m"}]}))
@@ -348,13 +358,13 @@ class TestCacheWriteCost:
         _install(monkeypatch, _Http({"data": [{"id": "m", "pricing": {"input_cache_write": ""}}]}))
         caplog.set_level(logging.DEBUG)
         assert cat._cache_write_cost_per_1m_or_none("m") is None
-        assert "pricing is not numeric" not in caplog.text
+        assert NO_PRICE not in caplog.text
 
     def test_a_non_numeric_price_is_none_and_logged(self, monkeypatch, caplog):
         _install(monkeypatch, _Http({"data": [{"id": "m", "pricing": {"input_cache_write": "abc"}}]}))
         caplog.set_level(logging.DEBUG)
         assert cat._cache_write_cost_per_1m_or_none("m") is None
-        assert "_cache_write_cost_per_1m_or_none: pricing is not numeric: ValueError: " in caplog.text
+        assert f"A listing has 'abc' {NO_PRICE}" in caplog.text
 
 
 class TestUnpricedWarning:
@@ -363,18 +373,18 @@ class TestUnpricedWarning:
         caplog.set_level(logging.WARNING)
         assert cat._per_token_cost_pair("x") == (0.0, 0.0)
         assert cat._per_token_cost_pair("x") == (0.0, 0.0)
-        warnings = [r for r in caplog.records if r.levelno == logging.WARNING and "no catalogue pricing" in r.getMessage()]
+        warnings = [r for r in caplog.records if r.levelno == logging.WARNING and "names no price" in r.getMessage()]
         assert len(warnings) == 1
         assert warnings[0].getMessage() == (
-            "OpenRouter has no catalogue pricing for 'x' (catalogue unavailable or model absent); "
-            "per-token cost estimates for it are reported as 0. Reconcile with actual_cost_usd."
+            "OpenRouter names no price for 'x': the catalogue could not be read, does not list it, or its price depends on the route. "
+            "Cost estimates for it are 0. Reconcile with actual_cost_usd."
         )
 
     def test_a_priced_model_is_returned_and_not_warned(self, monkeypatch, caplog):
         _install(monkeypatch, _Http({"data": [{"id": "m", "pricing": {"prompt": "0.000001", "completion": "0"}}]}))
         caplog.set_level(logging.WARNING)
         assert cat._per_token_cost_pair("m")[0] == pytest.approx(1.0, abs=1e-9)
-        assert "no catalogue pricing" not in caplog.text
+        assert "names no price" not in caplog.text
 
     def test_each_unpriced_model_is_warned_separately(self, monkeypatch, caplog):
         _install(monkeypatch, _Http({"data": []}))

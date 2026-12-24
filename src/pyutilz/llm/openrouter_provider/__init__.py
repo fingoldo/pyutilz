@@ -18,6 +18,7 @@ monkeypatched, and every submodule resolves them LATE (``_pkg.X`` at call
 time) so a patch on this module is seen everywhere. Submodules:
 
   * ``_catalogue`` — ``/api/v1/models`` cache + per-token pricing / limits.
+  * ``_endpoint_prices`` — what each provider of a model charges.
   * ``_health``    — live ``/endpoints`` health cache + concurrent
     enrichment + ``list_openrouter_models`` / ``clear_openrouter_caches``.
   * ``_provider``  — the ``OpenRouterProvider`` class itself.
@@ -52,7 +53,6 @@ logger = logging.getLogger("pyutilz.llm.openrouter_provider")
 # ── process-wide mutable caches (owned here; see module docstring) ────────
 # Catalogue side.
 _MODELS_CATALOGUE: dict[str, dict[str, Any]] | None = None
-_MODELS_LOCK = threading.Lock()
 _MODELS_URL = "https://openrouter.ai/api/v1/models"
 # Regression fix (2026-07-21 audit round 2, MEDIUM): the catalogue used to be fetched once and
 # cached indefinitely -- pricing/context-limit data went stale forever in a long-running process

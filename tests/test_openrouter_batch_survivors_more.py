@@ -65,10 +65,13 @@ class TestModuleConstants:
         client = _client(lambda request: httpx.Response(200, json={"data": listed}))
         assert client.recover_submit("m", [_request("a")], state) == "x"
 
-    def test_a_missing_submitting_time_uses_zero_as_the_anchor(self):
-        listed = [{"id": "x", "model": "m", "created_at": -119.95, "request_counts": {"total": 1}}]
-        client = _client(lambda request: httpx.Response(200, json={"data": listed}))
-        assert client.recover_submit("m", [_request("a")], {}) == "x"
+    def test_a_missing_submitting_time_is_refused_before_the_listing_is_read(self):
+        """Counted from 1970 no batch matched, and the requests were paid for a second time."""
+        asked = []
+        client = _client(lambda request: asked.append(request) or httpx.Response(200, json={"data": []}))
+        with pytest.raises(OpenRouterBatchError, match="its marker does not say when"):
+            client.recover_submit("m", [_request("a")], {})
+        assert asked == []
 
     def test_the_submit_defaults_to_the_chat_endpoint(self):
         assert ob.CHAT_ENDPOINT == "/v1/chat/completions"
@@ -204,7 +207,7 @@ class TestSubmitMessages:
     def test_an_error_body_is_cut_at_five_hundred_characters(self):
         with pytest.raises(OpenRouterBatchError) as info:
             _client(lambda request: httpx.Response(500, text="z" * 900)).submit("m", [_request("a")])
-        assert str(info.value) == "submit: HTTP 500: " + "z" * 500
+        assert str(info.value) == "submit: HTTP 500: " + "z" * 500 + "... (900 characters)"
 
     def test_a_missing_id_message_is_cut_at_three_hundred_characters(self):
         with pytest.raises(OpenRouterBatchError) as info:
@@ -295,7 +298,8 @@ class TestRecoverMessages:
             {"id": "other", "model": "x", "created_at": 1000.0, "request_counts": {"total": 1}},
             {"id": "found", "model": "m", "created_at": 1000.0, "request_counts": {"total": 1}},
         ]
-        client = _client(lambda request: httpx.Response(200, json={"data": batches}))
+        names = {"data": {"id": "m", "canonical_slug": "m-20261007"}}
+        client = _client(lambda request: httpx.Response(200, json=names if request.url.path.endswith("/model/m") else {"data": batches}))
         assert client.recover_submit("m", [_request("a")], {"submitting_at": 1000.0}) == "found"
 
 

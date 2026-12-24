@@ -88,7 +88,7 @@ def test_the_client_of_every_event_loop_goes_through_the_proxy(monkeypatch, kind
     assert proxy.targets == [f"http://llm.example/{path}"] * 3
 
 
-@pytest.mark.parametrize("kind", ["shared client", "Anthropic", "Gemini"])
+@pytest.mark.parametrize("kind", KINDS)
 def test_every_call_that_the_provider_admits_has_a_connection(monkeypatch, kind):
     """An HTTP client that opens fewer lets the rest wait, and ends their wait with a timeout."""
     at_once = 120
@@ -108,10 +108,11 @@ def test_every_call_that_the_provider_admits_has_a_connection(monkeypatch, kind)
         provider, call = _client(monkeypatch, kind, server.url)
         provider._max_concurrent = at_once
 
-        async def together() -> list[str]:
+        async def together() -> list[Any]:
             return await asyncio.gather(*(call() for _ in range(at_once)))
 
-        assert asyncio.run(together()) == ["ok"] * at_once
+        assert len(asyncio.run(together())) == at_once
+    assert len(server.targets) == at_once
 
 
 @pytest.mark.parametrize("by_hand", [False, True], ids=["asyncio.run", "a loop closed by hand"])
@@ -294,7 +295,9 @@ def test_the_certificates_are_read_once_for_all_clients(monkeypatch):
     import ssl
 
     from pyutilz.llm import _tls
+    from pyutilz.llm.openrouter_batch import OpenRouterBatchClient
     from pyutilz.llm.openrouter_decisions import OpenRouterDecisionsClient
+    from pyutilz.llm.openrouter_speech import OpenRouterSpeech
 
     reads = []
     real = ssl.SSLContext.load_verify_locations
@@ -306,8 +309,8 @@ def test_the_certificates_are_read_once_for_all_clients(monkeypatch):
     monkeypatch.setattr(ssl.SSLContext, "load_verify_locations", counting)
     _tls._context_for.cache_clear()
     made = [make_provider(monkeypatch, name) for name in COMPATIBLE_PROVIDERS]
-    made.append(OpenRouterDecisionsClient(KEY))
-    assert len(made) == 5
+    made += [client(KEY) for client in (OpenRouterDecisionsClient, OpenRouterBatchClient, OpenRouterSpeech)]
+    assert len(made) == 7
     assert len(reads) == 1
 
     certifi = pytest.importorskip("certifi")

@@ -6,9 +6,17 @@
 
 from ._logproxy import logger
 
-from typing import Any, Dict, Iterable, Optional, Sequence, Tuple, Union
+from collections import deque
+from collections.abc import Mapping
+from typing import Any, Dict, Iterable, Optional, Sequence, Set, Tuple, Union, overload
+import datetime
+import enum
+import inspect
 import math
+import numbers
+import os
 import re
+import uuid
 
 from pyutilz.core import jsonlib
 
@@ -19,13 +27,29 @@ _ESCAPED_NUL = "\\u0000"
 # A lone UTF-16 surrogate is not valid Unicode: orjson refuses it and postgres rejects its escape.
 _LONE_SURROGATE = re.compile("[\ud800-\udfff]")
 
+# Values that are one thing and no collection of attributes. Those of a date or of a path are dates and paths again, without an end.
+_SINGLE_VALUES = (
+    numbers.Number,
+    bytes,
+    bytearray,
+    memoryview,
+    datetime.date,
+    datetime.time,
+    datetime.timedelta,
+    datetime.tzinfo,
+    uuid.UUID,
+    enum.Enum,
+    os.PathLike,
+)
+_SEQUENCES = (list, tuple, set, frozenset, deque)
+# Stands for an object at a place inside itself.
+_ENCLOSES_ITSELF = object()
+
 
 def json_serial(obj: Any) -> str:
     """JSON serializer for objects not serializable by default json code. Sample: json.dumps(oProduct,default=json_serial)"""
 
-    from datetime import datetime, date
-
-    if isinstance(obj, (datetime, date)):
+    if isinstance(obj, datetime.date):  # a datetime is one too
         return obj.isoformat()
     raise TypeError("Type %s not serializable" % type(obj))
 
@@ -47,64 +71,85 @@ def _within_recursion_limit(recursion_level: int, max_recursion_level: Optional[
     return max_recursion_level is None or max_recursion_level >= recursion_level
 
 
-def _jsonize_mapping(obj: dict, exclude: list, strip: Optional[bool], skip_functions: Optional[bool], recursion_level: int, max_recursion_level: Optional[int]) -> dict:
-    """Recursively jsonize every value of a plain dict, keeping its keys."""
-    res: dict = {}
-    for key, value in obj.items():
-        res[key] = jsonize_atrtributes(
-            obj=value,
-            exclude=exclude,
-            strip=strip,
-            skip_functions=skip_functions,
-            recursion_level=recursion_level + 1,
-            max_recursion_level=max_recursion_level,
-        )
-    return res
+def _field_names(obj: Any) -> Optional[tuple]:
+    """The names of the fields of a named tuple or of a row of a database, or None for an object without such a list."""
+    names = getattr(obj, "_fields", None)
+    return names if isinstance(names, tuple) else None
 
 
-def _jsonize_sequence(obj: Any, exclude: list, strip: Optional[bool], skip_functions: Optional[bool], recursion_level: int, max_recursion_level: Optional[int]) -> list:
-    """Recursively jsonize every element of a list, set or tuple, returning a list."""
-    return [
-        jsonize_atrtributes(
-            obj=elem,
-            exclude=exclude,
-            strip=strip,
-            skip_functions=skip_functions,
-            recursion_level=recursion_level + 1,
-            max_recursion_level=max_recursion_level,
-        )
-        for elem in obj
-    ]
+class _Jsonizer:
+    """One run of :func:`jsonize_atrtributes` over an object and all that it holds."""
 
+    def __init__(self, exclude: Sequence, strip: Optional[bool], skip_functions: Optional[bool], first_level: int, max_level: Optional[int]) -> None:
+        self.exclude = exclude
+        self.strip = strip
+        self.skip_functions = skip_functions
+        self.first_level = first_level
+        self.max_level = max_level
+        self.enclosing: Set[int] = set()
+        # The objects that are described already, by id and level. The object is kept as well: the id of one that is gone can be given to the next one.
+        self.described: Dict[Tuple[int, int], Tuple[Any, dict]] = {}
 
-def _jsonize_public_attributes(obj: Any, exclude: list, strip: Optional[bool], skip_functions: Optional[bool], recursion_level: int, max_recursion_level: Optional[int]) -> dict:
-    """Recursively jsonize the public (non-underscore) attributes of an arbitrary object, skipping failures."""
-    res: dict = dict()
-    for attr in dir(obj):
-        if attr in exclude or attr.startswith("_"):
-            continue
+    def value(self, obj: Any, level: int) -> Any:
+        """``obj`` as a text, a dict or a list, or as it is when it has no parts of its own or lies too deep."""
+        if isinstance(obj, str):
+            return obj.strip() if self.strip else obj
+        if obj is None or isinstance(obj, _SINGLE_VALUES) or hasattr(type(obj), "__array__"):
+            return obj
+        if not _within_recursion_limit(level, self.max_level):
+            return obj
+        if id(obj) in self.enclosing:
+            return _ENCLOSES_ITSELF
+        self.enclosing.add(id(obj))
         try:
-            val = getattr(obj, attr)
-            if skip_functions and type(val).__name__ == "builtin_function_or_method":
+            return self._parts(obj, level)
+        finally:
+            self.enclosing.discard(id(obj))
+
+    def _parts(self, obj: Any, level: int) -> Any:
+        """The entries, the elements or the attributes of ``obj``, without a reference back to something that encloses it."""
+        if isinstance(obj, Mapping):
+            entries = {key: self.value(entry, level + 1) for key, entry in obj.items()}
+            return {key: entry for key, entry in entries.items() if entry is not _ENCLOSES_ITSELF}
+        if isinstance(obj, _SEQUENCES) and _field_names(obj) is None:
+            elements = [self.value(element, level + 1) for element in obj]
+            return [element for element in elements if element is not _ENCLOSES_ITSELF]
+        key = (id(obj), 0 if self.max_level is None else level)
+        if key not in self.described:
+            self.described[key] = (obj, self._attributes(obj, level))
+        return self.described[key][1]
+
+    def _attributes(self, obj: Any, level: int) -> dict:
+        """The public (non-underscore) attributes of ``obj``, skipping failures."""
+        res: dict = {}
+        names = _field_names(obj)
+        for attr in dir(obj) if names is None else names:
+            if attr in self.exclude or attr.startswith("_"):
                 continue
-            res[attr] = jsonize_atrtributes(
-                obj=val,
-                exclude=exclude,
-                strip=strip,
-                skip_functions=skip_functions,
-                recursion_level=recursion_level + 1,
-                max_recursion_level=max_recursion_level,
-            )
-        except Exception as e:
-            # debug, not exception/warning: this runs once per attribute name returned by
-            # dir(obj), recursively over the whole object graph -- an object with a large or
-            # deeply-nested attribute surface (or one whose properties routinely raise, e.g. a
-            # lazy/proxy object) would otherwise emit one full traceback PER attribute, per
-            # nesting level, flooding the log for what is normal, expected, per-attribute
-            # skip-and-continue behavior (see the `continue` right below).
-            logger.debug("Failed to jsonize attribute %r of %r: %s", attr, obj, e)
-            continue
-    return res
+            try:
+                val = getattr(obj, attr)
+                if self.skip_functions and inspect.isroutine(val):
+                    continue
+                val = self.value(val, level + 1)
+            except RecursionError:
+                # Every object on this way leads to yet another one. To go on with the next attribute at each level would try all the branches of a tree
+                # without an end, so the whole attribute of the outermost object is given up.
+                if level > self.first_level:
+                    raise
+                logger.warning("Attribute %r of %s leads from object to object without an end and is left out", attr, type(obj).__name__)  # audit-exempt: unthrottled_hot_loop_log -- one line per item of one call
+                continue
+            except Exception as e:
+                # debug, not exception/warning: this runs once per attribute name returned by
+                # dir(obj), recursively over the whole object graph -- an object with a large or
+                # deeply-nested attribute surface (or one whose properties routinely raise, e.g. a
+                # lazy/proxy object) would otherwise emit one full traceback PER attribute, per
+                # nesting level, flooding the log for what is normal, expected, per-attribute
+                # skip-and-continue behavior (see the `continue` right below).
+                logger.debug("Failed to jsonize attribute %r of %r: %s", attr, obj, e)
+                continue
+            if val is not _ENCLOSES_ITSELF:
+                res[attr] = val
+        return res
 
 
 def jsonize_atrtributes(
@@ -114,34 +159,23 @@ def jsonize_atrtributes(
     skip_functions: Optional[bool] = True,
     recursion_level: Optional[int] = 0,
     max_recursion_level: Optional[int] = None,
-) -> dict:
+) -> Any:
     """
     Puts all of the object's properties (except starting with an underscore) into a dictionary
-    """
-    if exclude is None:
-        exclude = []
-    if recursion_level is None:
-        recursion_level = 0
-    import numbers
 
-    res: Any = None
-    if isinstance(obj, str):
-        res = obj.strip() if strip else obj
-    elif isinstance(obj, numbers.Number):
-        res = obj
-    elif type(obj) in (dict,):
-        if _within_recursion_limit(recursion_level, max_recursion_level):
-            res = _jsonize_mapping(obj, exclude, strip, skip_functions, recursion_level, max_recursion_level)
-        else:
-            res = obj
-    elif type(obj) in (list, set, tuple):
-        if _within_recursion_limit(recursion_level, max_recursion_level):
-            res = _jsonize_sequence(obj, exclude, strip, skip_functions, recursion_level, max_recursion_level)
-        else:
-            res = obj
-    else:
-        res = _jsonize_public_attributes(obj, exclude, strip, skip_functions, recursion_level, max_recursion_level)
-    return res  # type: ignore[no-any-return]  # res is genuinely a dict on this path; typed Any to accommodate the str/dict/list branches elsewhere in this function
+    Mappings, sequences, sets and objects inside are converted in the same way; sequences and sets become lists. A value without parts of its own
+    (None, a number, a date, an enum member, bytes, a path, an array) stays as it is: how to write it is up to the serializer, as in
+    ``json.dumps(..., default=json_serial)``. So does everything that lies deeper than ``max_recursion_level``.
+
+    An object that is met at several places is described once, and all these places hold the same dict. A reference back to an object that
+    encloses the present one is left out.
+
+    ``obj`` itself may be a mapping, a sequence or a single value too, and comes back as a dict, a list or that value; None gives an empty dict.
+    """
+    level = 0 if recursion_level is None else recursion_level
+    if obj is None and level == 0:
+        return {}
+    return _Jsonizer(exclude or [], strip, skip_functions, level, max_recursion_level).value(obj, level)
 
 
 def remove_json_attributes(json_obj: Optional[dict], attributes: Sequence) -> None:
@@ -161,9 +195,19 @@ def leave_json_attributes(json_obj: Optional[dict], attributes: Sequence) -> Non
             del json_obj[attr]
 
 
-def extract_json_attribute(json_obj: Optional[Union[dict, list]], attribute: Union[str, list]) -> dict:
+@overload
+def extract_json_attribute(json_obj: list, attribute: Union[str, list]) -> list:
+    """A list gives a list."""
+
+
+@overload
+def extract_json_attribute(json_obj: Optional[dict], attribute: Union[str, list]) -> dict:
+    """A dict gives a dict, and None an empty one."""
+
+
+def extract_json_attribute(json_obj: Optional[Union[dict, list]], attribute: Union[str, list]) -> Union[dict, list]:
     """
-    Extracts (if possible) ONE attribute from a dict of dicts and lists
+    Extracts (if possible) ONE attribute from a dict of dicts and lists. An entry or element that has no such attribute is kept as it is.
 
     >>> extract_json_attribute( {'category': {'uid': '531770282580668418', 'prefLabel': 'Web, Mobile & Software Dev'}, 'subcategories': [{'uid': '531770282589057031', 'prefLabel': 'QA & Testing'}], 'oservice': {'uid': '1313512633755545600', 'prefLabel': 'Manual Testing'}},'prefLabel')
     {'category': 'Web, Mobile & Software Dev', 'subcategories': ['QA & Testing'], 'oservice': 'Manual Testing'}
@@ -194,19 +238,27 @@ def extract_json_attribute(json_obj: Optional[Union[dict, list]], attribute: Uni
     """
     if isinstance(attribute, str):
         attribute = [attribute]
-    elems: Any = {}
     if isinstance(json_obj, list):
-        elems = _extract_from_list(json_obj, attribute)
-    elif isinstance(json_obj, dict):
-        elems = _extract_from_dict(json_obj, attribute)
-    return elems  # type: ignore[no-any-return]  # elems is built from arbitrary decoded JSON
+        return _extract_from_list(json_obj, attribute)
+    if isinstance(json_obj, dict):
+        return _extract_from_dict(json_obj, attribute)
+    return {}
+
+
+def _entry(elem: Any, name: Any) -> Tuple[bool, Any]:
+    """Return ``(True, elem[name])``, or ``(False, None)`` when ``elem`` has no entry of that name."""
+    try:
+        return (True, elem[name]) if name in elem else (False, None)
+    except TypeError:  # best-effort: a text that contains the name, a list that holds it and a number have no entries with names
+        return False, None
 
 
 def _first_present_attribute(elem: Any, attribute: list) -> Tuple[bool, Any]:
     """Return ``(True, value)`` for the first non-null attribute of ``elem`` in priority order, else ``(False, None)``."""
     for next_attribute in attribute:
-        if next_attribute in elem and elem[next_attribute] is not None:
-            return True, elem[next_attribute]
+        found, value = _entry(elem, next_attribute)
+        if found and value is not None:
+            return True, value
     return False, None
 
 
@@ -220,16 +272,16 @@ def _extract_from_list(json_obj: list, attribute: list) -> list:
 
 
 def _extract_from_dict(json_obj: dict, attribute: list) -> dict:
-    """Map each dict value to its extracted attribute (dicts), itself (strings) or recursed value (lists)."""
+    """Map each dict value to its extracted attribute (dicts), its recursed value (lists) or itself (everything else)."""
     elems: dict = {}
     for key, item in json_obj.items():
         if isinstance(item, dict):
             found, value = _first_present_attribute(item, attribute)
             elems[key] = value if found else item
-        elif isinstance(item, str):
-            elems[key] = item
         elif isinstance(item, list):
-            elems[key] = extract_json_attribute(item, attribute)
+            elems[key] = _extract_from_list(item, attribute)
+        else:
+            elems[key] = item
     return elems
 
 
@@ -398,8 +450,9 @@ def get_jsonlist_property(
         return value
 
     for i, elem in enumerate(data):
-        if property_name in elem:
-            res.append(elem[property_name])
+        found, value = _entry(elem, property_name)
+        if found:
+            res.append(value)
             indices.append(i)
         else:
             if verbose:
@@ -427,8 +480,9 @@ def get_jsonlist_properties(data: list, property_names: list, verbose: Optional[
     for i, elem in enumerate(data):
         new_elem = {}
         for property_name in property_names:
-            if property_name in elem:
-                new_elem[property_name] = elem[property_name]
+            found, value = _entry(elem, property_name)
+            if found:
+                new_elem[property_name] = value
             else:
                 if verbose:
                     logger.warning(f"No {property_name} field for element {elem}")  # audit-exempt: unthrottled_hot_loop_log -- per element missing the property, only under the verbose caller opt-in

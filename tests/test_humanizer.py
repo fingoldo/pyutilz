@@ -13,6 +13,7 @@ from pyutilz.text.humanizer import (
     humanize,
     _get_adjacent,
 )
+from tests.timing_support import best_seconds
 
 # ── strip_ai_patterns ──────────────────────────────────────────────────────
 
@@ -600,3 +601,163 @@ class _Recorder(_Script):
     def choice(self, seq):
         self.seqs.append(list(seq))
         return super().choice(seq)
+
+
+# ── meaning, grammar and layout ────────────────────────────────────────────
+
+
+class TestWordsThatBelongToTheSentenceStay:
+    """The openers and phrases were removed wherever their words appeared, which reversed or destroyed sentences: "No
+    problem was found in the log." arrived as "Was found in the log."."""
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "No problem was found in the log.",
+            "I'd be happy to help you migrate the database.",
+            "I'd be happy to help, but I am booked.",
+            "Good questions matter.",
+            "Surely this works. Done.",
+            "Sure enough, it works.",
+            "Definitely not done.",
+            "Of course the build failed.",
+            "Fundamentally different designs exist.",
+            "Essentially unchanged since 2019.",
+            "The model is able to summarize long texts.",
+            "To summarize the results, we wrote a script.",
+            "In conclusion of the talks, we left.",
+            "As an AI engineer, I built it.",
+            "I work as an AI consultant.",
+            "We don't think it's worth noting that tests pass.",
+            "Did you test it? Absolutely.",
+            "Can you do it? Sure, but not today.",
+            "No problem, however small, was ignored.",
+        ],
+    )
+    def test_a_sentence_keeps_its_words(self, text):
+        assert strip_ai_patterns(text) == text
+
+    @pytest.mark.parametrize(
+        "text, expected",
+        [
+            ("Sure \u2014 here is the code.", "Here is the code."),
+            ("Certainly\nHere is the code.", "Here is the code."),
+            ("- Certainly! Restart it.", "- Restart it."),
+            ("One.\n\nIn conclusion, this works.", "One.\n\nThis works."),
+            ("Really? In conclusion, this works.", "Really? This works."),
+            ("It works.\nCertainly!\nRun it.", "It works.\n\nRun it."),
+            ("Trained to translate, to summarize, and to classify.", "Trained to translate, to summarize, and to classify."),
+        ],
+    )
+    def test_an_opener_that_is_one_still_goes(self, text, expected):
+        assert strip_ai_patterns(text) == expected
+
+    @pytest.mark.parametrize("text", ["Certainly!", "Sure.", "Great question!"])
+    def test_an_answer_that_is_all_there_is_stays(self, text):
+        assert strip_ai_patterns(text) == text
+
+
+class TestReplacementsKeepTheGrammar:
+    @pytest.mark.parametrize(
+        "text, expected",
+        [
+            ("The system utilizes Postgres.", "The system uses Postgres."),
+            ("We utilized Kafka.", "We used Kafka."),
+            ("It leverages Redis and ensures that jobs finish.", "It uses Redis and makes sure jobs finish."),
+            ("We leveraged it.", "We used it."),
+            ("He delved into the logs.", "He looked into the logs."),
+            ("It facilitated reviews and streamlines releases.", "It helped with reviews and simplifies releases."),
+            ("It ran seamlessly and was checked meticulously.", "It ran smoothly and was checked carefully."),
+            ("It ensured they run on time.", "It made sure they run on time."),
+            ("We ensure data is not lost.", "We make sure data is not lost."),
+            ("The report ensures compliance.", "The report makes sure of compliance."),
+            ("It stood as a testament to quality.", "It showed quality."),
+            ("This underscores the importance of tests.", "This shows the importance of tests."),
+            ("An innovative approach.", "A new approach."),
+            ("They play a key role.", "They are important."),
+            ("It will play a vital role.", "It will be important."),
+            ("I bring 1 year of work.", "I have 1 year of work."),
+            ("It was nevertheless successful.", "It was still successful."),
+            ("We moreover support Redis.", "We also support Redis."),
+        ],
+    )
+    def test_the_form_of_the_word_is_kept(self, text, expected):
+        assert strip_ai_patterns(text) == expected
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "This gives us leverage over them.",
+            "A leveraged buyout of the firm.",
+            "Research at the cutting edge of the field.",
+            "A more innovative plan.",
+            "It is slow and consequently expensive.",
+            "Does it play a vital role?",
+            "I play a key role here.",
+            "We ensure high availability and that jobs run.",
+        ],
+    )
+    def test_a_word_that_is_another_part_of_speech_stays(self, text):
+        assert strip_ai_patterns(text) == text
+
+
+class TestNamesAndLayoutStay:
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "See https://example.com/robust-etl for the code.",
+            "Run it with --robust or set robust=True.",
+            "Call ensure() from sklearn.utils and read src/robust/leverage.py.",
+            "Use `df.utilize()` and:\n```\n# leverage  the   cache -- here\n```",
+            "Mail me@robust.io today.",
+            "I use .NET Core and put keys in a .env file.",
+            "Pick any lib, e.g. pandas, vs. polars.",
+            "def f():\n    return 1\n\nname      qty\nbolt        5",
+            "Items:\n    - a\n    - b\nvalue   -5",
+        ],
+    )
+    def test_nothing_changes(self, text):
+        assert humanize(text, typo_count=0) == text
+
+    def test_a_dash_keeps_the_indentation_of_its_line(self):
+        assert fix_dashes("Items:\n    \u2014 one\nand \u2014\ntwo") == "Items:\n    - one\nand -\ntwo"
+
+    def test_a_double_hyphen_that_opens_a_line_is_left_alone(self):
+        assert fix_dashes("-- a comment\nSELECT 1") == "-- a comment\nSELECT 1"
+
+    def test_the_tag_characters_of_a_flag_go_with_the_flag(self):
+        flag = "\U0001f3f4\U000e0067\U000e0062\U000e0065\U000e006e\U000e0067\U000e007f"
+        assert strip_emojis(f"Flag {flag} done") == "Flag  done"
+
+    def test_a_long_run_of_blanks_takes_no_quadratic_time(self):
+        text = "a" + " " * 200_000 + "b"
+        assert best_seconds(lambda: (strip_ai_patterns(text), fix_dashes(text))) < 2.0
+
+
+class TestTheTypoCountIsKept:
+    @pytest.mark.parametrize("text", ["the developer quickly debugged the application", "We can do it for you in a day or two"])
+    def test_a_kind_without_a_place_gives_way_to_another(self, text):
+        for seed in range(200):
+            assert introduce_typos(text, count=1, rng=random.Random(seed)) != text, seed
+
+    def test_a_text_with_no_place_for_a_typo_is_returned_with_a_note(self, caplog):
+        with caplog.at_level("DEBUG", logger="pyutilz.text.humanizer"):
+            assert introduce_typos("Hi", count=3, rng=random.Random(0)) == "Hi"
+        assert [record.getMessage() for record in caplog.records] == ["introduce_typos(): the text has no place for another typo"]
+
+
+class TestTheProtectedCopyIsTheOneThatWasAskedFor:
+    def test_only_the_second_of_two_equal_words_is_protected(self):
+        """The first copy was guarded instead, and the second could be misspelled without a warning."""
+        text = "see the abcde now and keep abcde please today"
+        second = text.rindex("abcde")
+        for seed in range(200):
+            out = humanize(text, typo_count=6, rng=random.Random(seed), protected_spans=[(second, second + 5)])
+            assert re.search(r"keep +abcde +\S+ +today$", out), (seed, out)
+
+    def test_a_removed_copy_is_reported(self, caplog):
+        text = "In conclusion, we ship. We said: In conclusion of it."
+        with caplog.at_level("WARNING", logger="pyutilz.text.humanizer"):
+            out = humanize(text, typo_count=0, protected_spans=[(0, 13)])
+        assert out == "We ship. We said: In conclusion of it."
+        assert "cleaning removed a copy of 1 protected span(s)" in caplog.text

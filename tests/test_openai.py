@@ -8,6 +8,7 @@ tiktoken = pytest.importorskip("tiktoken")
 from pyutilz.core.openai import num_tokens_from_messages, num_tokens_from_string
 
 
+@pytest.mark.usefixtures("every_byte_is_a_token")
 class TestNumTokensFromMessages:
     def test_basic_string_messages(self):
         msgs = [{"role": "user", "content": "hello world"}]
@@ -29,6 +30,7 @@ class TestNumTokensFromMessages:
         assert n > 0
 
 
+@pytest.mark.usefixtures("every_byte_is_a_token")
 class TestNumTokensFromString:
     def test_cl100k_delegates_and_counts(self):
         from pyutilz.llm.token_counter import count_tokens

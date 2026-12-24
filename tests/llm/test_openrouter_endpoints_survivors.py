@@ -62,7 +62,7 @@ class TestFetchModelParameters:
 class TestCheckModelHealth:
     @staticmethod
     def _body():
-        return {"data": {"name": "Upstream", "endpoints": [{"uptime_last_30m": 0.995}]}}
+        return {"data": {"name": "Upstream", "endpoints": [{"uptime_last_30m": 99.5}]}}
 
     def test_the_default_model_goes_to_the_endpoints_path(self):
         seen = []
@@ -78,7 +78,7 @@ class TestCheckModelHealth:
 
     def test_the_endpoint_list_is_summarised(self):
         host = _Host(_json_handler(self._body(), []))
-        assert _run(host.check_model_health()).get("best_uptime_30m") == 0.995
+        assert _run(host.check_model_health()).get("best_uptime_30m") == pytest.approx(0.995)
 
     def test_a_payload_without_data_still_summarises_to_none(self):
         host = _Host(_json_handler({}, []))

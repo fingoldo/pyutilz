@@ -166,23 +166,11 @@ class TestEndpointsFetch:
         assert h._fetch_endpoints_for_model("m1", client=client) == []
 
 
-class TestUptimeShape:
-    def test_a_value_above_one_marks_the_whole_payload_as_percentages(self):
-        assert h._uptime_payload_is_percentage([{"uptime_last_5m": 1.05}]) is True
-
-    def test_a_value_of_exactly_one_is_not_a_percentage_shape(self):
-        assert h._uptime_payload_is_percentage([{"uptime_last_5m": 1.0}]) is False
-
-    def test_a_non_numeric_field_is_skipped_and_the_scan_goes_on(self):
-        endpoints = [{"uptime_last_5m": "n/a", "uptime_last_30m": 99.5}]
-        assert h._uptime_payload_is_percentage(endpoints) is True
-
-
 class TestNormalizeUptime:
     def test_a_non_numeric_value_is_none_and_logged_at_debug(self, caplog):
         caplog.set_level(logging.DEBUG)
         assert h._normalize_uptime("abc") is None
-        assert "_normalize_uptime: uptime is not numeric: ValueError: " in caplog.text
+        assert "OpenRouter gives an uptime that is no number: 'abc'" in caplog.text
 
     def test_a_value_above_one_hundred_is_out_of_range(self):
         assert h._normalize_uptime(150) is None
@@ -198,11 +186,11 @@ class TestNormalizeUptime:
         assert h._normalize_uptime(150) is None
         assert caplog.records[-1].getMessage() == "OpenRouter uptime out of expected [0, 100] range: 150; treating as None."
 
-    def test_a_fraction_payload_is_returned_unscaled(self):
-        assert h._normalize_uptime(0.98, is_percentage=False) == pytest.approx(0.98)
+    @pytest.mark.parametrize(("percentage", "fraction"), [(98.0, 0.98), (1.0, 0.01), (0.98, 0.0098), (0, 0.0)])
+    def test_every_value_is_a_percentage(self, percentage, fraction):
+        assert h._normalize_uptime(percentage) == pytest.approx(fraction)
 
-    def test_a_percentage_payload_is_divided_by_one_hundred(self):
-        assert h._normalize_uptime(98.0, is_percentage=True) == pytest.approx(0.98)
-
-    def test_a_missing_value_is_none(self):
+    def test_a_missing_value_is_none_without_a_line_in_the_log(self, caplog):
+        caplog.set_level(logging.DEBUG)
         assert h._normalize_uptime(None) is None
+        assert caplog.text == ""

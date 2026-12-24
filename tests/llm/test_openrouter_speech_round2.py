@@ -334,8 +334,7 @@ def test_r2_lib13_pcm_keeps_binary_samples_that_start_with_a_markup_byte() -> No
 def test_r2_lib14_negative_zero_http_date_is_read_as_utc() -> None:
     base = 1_700_000_000.0
     stamp = time.strftime("%a, %d %b %Y %H:%M:%S", time.gmtime(base + 60)) + " -0000"
-    resp = httpx.Response(429, headers={"retry-after": stamp})
-    assert osp._retry_after(resp, now=base) == pytest.approx(60, abs=1)
+    assert osp._parse_retry_after(stamp, now=base) == pytest.approx(60, abs=1)
 
 
 class _Far(dt.datetime):
@@ -344,8 +343,8 @@ class _Far(dt.datetime):
 
 
 def test_r2_lib14_unrepresentable_http_date_falls_back_to_backoff(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(osp.email.utils, "parsedate_to_datetime", lambda raw: _Far(2100, 1, 1, tzinfo=dt.timezone.utc))
-    assert osp._retry_after(httpx.Response(429, headers={"retry-after": "Fri, 01 Jan 2100 00:00:00 GMT"})) is None
+    monkeypatch.setattr("email.utils.parsedate_to_datetime", lambda raw: _Far(2100, 1, 1, tzinfo=dt.timezone.utc))
+    assert osp._parse_retry_after("Fri, 01 Jan 2100 00:00:00 GMT") is None
 
 
 # R2-LIB-15: a terminal failure carries its diagnostics

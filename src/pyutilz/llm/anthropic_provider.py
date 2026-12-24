@@ -37,7 +37,7 @@ from pyutilz.llm._pricing import CACHE_WRITE_1H_MULT, CACHE_WRITE_5M_MULT, Prici
 from pyutilz.llm._tls import tls_context
 from pyutilz.llm.base import LLMProvider, PerCallAttr, PerLoopHTTPClient
 from pyutilz.llm._thinking import MIN_THINKING_BUDGET, THINKING_BUDGETS  # re-exported: callers import them from here
-from pyutilz.llm._claude_models import CLAUDE_MODELS, UNKNOWN_CLAUDE_MODEL, ClaudeModelSpec, claude_model_spec
+from pyutilz.llm._claude_models import CLAUDE_MODELS, UNKNOWN_CLAUDE_MODEL, ClaudeModelSpec, claude_model_spec, look_up_unlisted
 from pyutilz.llm.exceptions import LLMStreamInterruptedError
 
 logger = logging.getLogger(__name__)
@@ -313,6 +313,7 @@ class AnthropicProvider(MessageBatchesMixin, LLMProvider):
         """
         import anthropic
 
+        await look_up_unlisted(self.model)
         fields = self._request_fields(**question)
         try:
             return await self._create(fields)

@@ -272,7 +272,7 @@ def test_f109_zero_reps_raises_instead_of_returning_the_sentinel():
 # ---------------------------------------------------------------------------
 
 
-def test_f57_a_failing_finalizer_does_not_replace_the_real_exception(monkeypatch):
+def test_f57_a_failing_finalizer_does_not_replace_the_real_exception(monkeypatch, known_address):
     """An exception raised from a `finally` SUPERSEDES whatever was propagating, so a transient DB
     outage hid every real error behind "DB DOWN"."""
     from pyutilz.dev import logginglib
@@ -290,7 +290,7 @@ def test_f57_a_failing_finalizer_does_not_replace_the_real_exception(monkeypatch
         failing()
 
 
-def test_f57_a_failing_finalizer_does_not_discard_the_return_value(monkeypatch):
+def test_f57_a_failing_finalizer_does_not_discard_the_return_value(monkeypatch, known_address):
     from pyutilz.dev import logginglib
 
     def boom(*args, **kwargs):

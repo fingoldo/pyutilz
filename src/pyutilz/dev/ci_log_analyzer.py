@@ -20,11 +20,17 @@ from __future__ import annotations
 
 import argparse
 from pyutilz.core import jsonlib
+from pyutilz.core._programs import find_program, run_program
 import re
-import subprocess  # nosec B404 - shells out to the trusted local `gh` CLI only, no untrusted input reaches the shell
+import subprocess  # nosec B404 - only its exceptions are used here; run_program starts `gh`, without a shell
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Sequence
 
+# Seconds that `gh` may take for one answer. The log of a big job has tens of megabytes.
+_GH_TIMEOUT_S = 600.0
+
+# Colours and the other sequences for terminals; with FORCE_COLOR, which many workflows set, pytest writes them around the word FAILED.
+_TERMINAL_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 # Strips the leading GH Actions log timestamp ("2026-08-21T20:27:50.7200744Z ") so lines compare cleanly.
 _TS_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T[\d:.]+Z\s?")
 # Warning lines from pytest's "warnings summary" section look like:
@@ -32,7 +38,14 @@ _TS_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T[\d:.]+Z\s?")
 # Collapse the path/line-number to a category key so the same warning from different call sites
 # (or across shards hitting different test files) groups together; keep one example path per group.
 _WARNING_RE = re.compile(r"^\s*(?P<path>\S+\.py):(?P<line>\d+):\s*(?P<category>\w+Warning):\s*(?P<message>.*)$")
-_FAILED_RE = re.compile(r"^(?P<kind>FAILED|ERROR)\s+(?P<nodeid>\S+)(?:\s*-\s*(?P<reason>.*))?$")
+# "FAILED path/test_x.py::test_a[some value] - the reason". The value in brackets can be any text, also one with spaces and with " - ".
+_FAILED_RE = re.compile(r"^(?P<kind>FAILED|ERROR)\s+(?P<nodeid>[^\s\[]+(?:\[.*?\])?)(?:\s+-\s+(?P<reason>.*))?\s*$")
+
+
+def _parse_failure(line: str) -> re.Match[str] | None:
+    """The match of a line that reports a failing test or a file that could not be collected, None for any other line that begins with the word ERROR."""
+    found = _FAILED_RE.match(line)
+    return found if found and ("::" in found.group("nodeid") or found.group("nodeid").endswith(".py")) else None
 
 
 @dataclass
@@ -65,7 +78,7 @@ class CIReport:
     failures: dict[str, FailureEntry] = field(default_factory=dict)  # nodeid -> FailureEntry
     warnings: dict[tuple[str, str], WarningGroup] = field(default_factory=dict)  # (category, message_prefix) -> WarningGroup
     job_names: dict[str, str] = field(default_factory=dict)  # job_id -> name
-    fetch_errors: list[str] = field(default_factory=list)  # "<job name> (job id <id>)" for each job whose log couldn't be fetched
+    fetch_errors: list[str] = field(default_factory=list)  # "<job name> (job id <id>): <reason>" for each job whose log couldn't be fetched
 
     def render(self, top: int = 30) -> str:
         """Human-readable summary: failures first (deduped, with every job they hit), then the
@@ -97,19 +110,31 @@ class CIReport:
         return "\n".join(lines)
 
 
+def _gh(args: Sequence[str]) -> str:
+    """What the `gh` CLI prints for ``args``.
+
+    Raises:
+        FileNotFoundError: `gh` is not installed.
+        subprocess.CalledProcessError: It reported a failure; what it said is in ``stderr``.
+        subprocess.TimeoutExpired: It gave no answer within ``_GH_TIMEOUT_S`` seconds.
+    """
+    gh = find_program("gh")
+    if gh is None:
+        raise FileNotFoundError("the GitHub CLI `gh` is not on PATH")
+    run = run_program([gh, *args], timeout=_GH_TIMEOUT_S)
+    run.check_returncode()
+    # The logs are UTF-8 on every platform. The code page of the console (cp1251 on a Russian Windows) would garble them, or lose a log to one byte without a
+    # meaning in it.
+    return run.stdout.decode("utf-8", errors="replace").replace("\r\n", "\n")
+
+
 def _gh_json(args: list[str]) -> Any:
     """Run a `gh` CLI command expecting JSON output; raises on non-zero exit.
 
     Returns ``Any`` deliberately: the shape is whatever the requested ``--json`` fields
     produce, so each caller annotates the concrete shape it asked for at its own use site.
     """
-    # encoding="utf-8", errors="replace" -- NOT text=True, which decodes with
-    # locale.getpreferredencoding(False) (cp1251 on a Russian-locale Windows box). CI logs are
-    # UTF-8: a byte undefined in the ambient codepage raises UnicodeDecodeError inside subprocess's
-    # own reader thread, where it is swallowed, and stdout silently becomes None -- jsonlib.loads(None)
-    # then raises TypeError with no trace of the real cause. Without such a byte it merely mojibakes.
-    result = subprocess.run(["gh", *args], capture_output=True, encoding="utf-8", errors="replace", check=True)  # nosec B603 B607 - fixed `gh` binary, args are caller-controlled repo/run identifiers, not untrusted input
-    return jsonlib.loads(result.stdout)
+    return jsonlib.loads(_gh(args))
 
 
 def _list_job_ids(repo: str, run_id: str, conclusion: str | None) -> dict[str, str]:
@@ -127,16 +152,16 @@ def _list_job_ids(repo: str, run_id: str, conclusion: str | None) -> dict[str, s
 def _fetch_job_log(repo: str, job_id: str) -> str:
     """Raw log text for one job. Raises ``CalledProcessError`` when the log is unavailable --
     notably while the run is still in progress, and after GitHub's retention window expires."""
-    result = subprocess.run(  # nosec B603 B607 - fixed `gh` binary, job_id/repo are caller-controlled identifiers
-        ["gh", "api", f"repos/{repo}/actions/jobs/{job_id}/logs"],
-        capture_output=True,
-        # See _gh_json: text=True would decode UTF-8 CI logs with the ambient codepage, losing the
-        # whole log to a swallowed UnicodeDecodeError.
-        encoding="utf-8",
-        errors="replace",
-        check=True,
-    )
-    return result.stdout
+    return _gh(["api", f"repos/{repo}/actions/jobs/{job_id}/logs"])
+
+
+def _why(error: Exception) -> str:
+    """Why a `gh` call failed, in one line: what `gh` said itself (404 when the log has expired), or that it did not answer. Empty when nothing was said."""
+    if isinstance(error, subprocess.CalledProcessError):
+        return " ".join((error.stderr or b"").decode("utf-8", errors="replace").split())
+    if isinstance(error, subprocess.TimeoutExpired):
+        return f"no answer within {error.timeout:.0f} s"
+    return str(error)
 
 
 def _message_prefix(message: str, words: int = 12) -> str:
@@ -147,10 +172,11 @@ def _message_prefix(message: str, words: int = 12) -> str:
 
 def analyze_log_text(text: str, job_id: str, job_name: str, report: CIReport) -> None:
     """Scan one job's raw log text, updating `report` in place."""
-    for raw_line in text.splitlines():
-        line = _TS_RE.sub("", raw_line)
+    # Only at the line ends of the log: splitlines() also cuts at characters such as U+2028, which can stand inside a message.
+    for raw_line in text.split("\n"):
+        line = _TS_RE.sub("", _TERMINAL_RE.sub("", raw_line.rstrip("\r")))
 
-        m = _FAILED_RE.match(line)
+        m = _parse_failure(line)
         if m:
             nodeid = m.group("nodeid")
             entry = report.failures.setdefault(nodeid, FailureEntry(kind=m.group("kind"), nodeid=nodeid, reason=m.group("reason") or ""))
@@ -184,16 +210,20 @@ def analyze_run(repo: str, run_id: str, conclusion: str | None = "failure") -> C
 
     Returns:
         The CIReport holding the warnings found in each fetched job log, plus any fetch errors.
+
+    Raises:
+        FileNotFoundError: The `gh` CLI is not installed.
+        subprocess.CalledProcessError: `gh` cannot list the jobs of the run, for example because there is no such run or nobody is logged in.
     """
     report = CIReport(run_id=run_id, repo=repo)
     job_ids = _list_job_ids(repo, run_id, conclusion)
     for job_id, job_name in job_ids.items():
         try:
             text = _fetch_job_log(repo, job_id)
-        except subprocess.CalledProcessError:
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
             # Name first: the raw numeric id is the least useful identifier for exactly the leg
             # that failed ("tests (windows-latest, 3.8)" is what the reader needs).
-            report.fetch_errors.append(f"{job_name} (job id {job_id})")
+            report.fetch_errors.append(": ".join(part for part in (f"{job_name} (job id {job_id})", _why(e)) if part))
             continue
         analyze_log_text(text, job_id, job_name, report)
     return report
@@ -209,7 +239,10 @@ def main() -> None:
     args = parser.parse_args()
 
     conclusion = None if args.conclusion == "all" else args.conclusion
-    report = analyze_run(args.repo, args.run_id, conclusion=conclusion)
+    try:
+        report = analyze_run(args.repo, args.run_id, conclusion=conclusion)
+    except (OSError, subprocess.SubprocessError) as e:
+        parser.exit(1, f"{parser.prog}: {_why(e) or e}\n")
     print(report.render(top=args.top))  # noqa: T201 -- this IS the CLI's output; a logger would send the report to stderr/nowhere
 
 

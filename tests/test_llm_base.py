@@ -69,6 +69,7 @@ class TestExtractJsonEdgeCases:
             LLMProvider.extract_json("not json", provider_name="MyProvider")
 
 
+@pytest.mark.usefixtures("every_byte_is_a_token")
 class TestFitMaxTokensToContext:
     """A model's output cap can exceed ``context_window - input`` (llama-3.3-70b: 128k cap in a 131k
     window), and forwarding it makes the upstream reject the whole request with HTTP 400 before

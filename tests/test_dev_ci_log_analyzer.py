@@ -10,6 +10,8 @@ makes, not that the parsing below is right, which is where the real logic is.
 
 from __future__ import annotations
 
+import pytest
+
 from pyutilz.dev.ci_log_analyzer import CIReport, _message_prefix, analyze_log_text
 
 _TS = "2026-08-21T20:27:50.7200744Z "
@@ -57,6 +59,31 @@ class TestFailureParsing:
         analyze_log_text(f"{_TS}FAILED tests/test_x.py::test_a", "j1", "n1", rep)
         analyze_log_text(f"{_TS}FAILED tests/test_x.py::test_a - ValueError: real cause", "j2", "n2", rep)
         assert rep.failures["tests/test_x.py::test_a"].reason == "ValueError: real cause"
+
+    @pytest.mark.parametrize(
+        ("line", "nodeid", "reason"),
+        [
+            ("FAILED tests/test_x.py::test_a[two words] - boom", "tests/test_x.py::test_a[two words]", "boom"),
+            ("FAILED tests/test_x.py::test_a[a - b] - boom", "tests/test_x.py::test_a[a - b]", "boom"),
+            ("FAILED tests/test_x.py::test_a[x[0]] - boom - and more", "tests/test_x.py::test_a[x[0]]", "boom - and more"),
+            ("FAILED tests/test_x.py::TestA::test_a[]", "tests/test_x.py::TestA::test_a[]", ""),
+            ("\x1b[31mFAILED\x1b[0m tests/test_x.py::\x1b[1mtest_a\x1b[0m - boom", "tests/test_x.py::test_a", "boom"),
+            ("FAILED tests/test_x.py::test_a - expected \u2028 here", "tests/test_x.py::test_a", "expected \u2028 here"),
+            ("ERROR tests/test_x.py - ImportError: no module", "tests/test_x.py", "ImportError: no module"),
+        ],
+        ids=["a space", "a dash", "brackets", "empty brackets", "colours", "a line separator", "a file"],
+    )
+    def test_every_way_to_name_a_test_is_understood(self, line, nodeid, reason):
+        """An id ended at its first space, so the failures of all cases with one were counted as a single one with a wrong name, or as none."""
+        rep = _report()
+        analyze_log_text(f"{_TS}{line}\r\n", "j1", "n", rep)
+        assert {entry.nodeid: entry.reason for entry in rep.failures.values()} == {nodeid: reason}
+
+    @pytest.mark.parametrize("line", ["ERROR something went wrong", "ERROR: failed to build", "ERROR   conftest:logging.py:12 no", "FAILED (errors=1)"])
+    def test_a_line_that_names_no_test_is_no_failure(self, line):
+        rep = _report()
+        analyze_log_text(f"{_TS}{line}\n", "j1", "n", rep)
+        assert rep.failures == {}
 
     def test_unrelated_lines_are_ignored(self):
         rep = _report()

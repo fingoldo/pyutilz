@@ -347,6 +347,7 @@ def test_base_cache_hit_falls_back_to_the_input_rate_when_no_rate_is_published()
     assert _Stub._cache_hit_cost_per_1m(stub, "m") == 3.0
 
 
+@pytest.mark.usefixtures("openrouter_lists_nothing")
 def test_openrouter_prices_cache_hits_from_the_catalogue_cached_input_rate(monkeypatch):
     """OpenRouter tracks cache-hit tokens but used to bill every one at the full input rate."""
     from pyutilz.llm.openrouter_provider import _provider as provider_module
@@ -360,6 +361,7 @@ def test_openrouter_prices_cache_hits_from_the_catalogue_cached_input_rate(monke
     assert OpenRouterProvider._cache_hit_cost_per_1m(provider, "m") == 0.3
 
 
+@pytest.mark.usefixtures("openrouter_lists_nothing")
 def test_openrouter_falls_back_to_the_input_rate_when_the_catalogue_has_no_cached_rate(monkeypatch):
     from pyutilz.llm.openrouter_provider import _provider as provider_module
     from pyutilz.llm.openrouter_provider._provider import OpenRouterProvider

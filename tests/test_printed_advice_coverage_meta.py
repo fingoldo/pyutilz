@@ -14,7 +14,7 @@ PRINTED_ADVICE_TESTS = {
     "src/pyutilz/database/db/upsert.py::build_upsert_query#1": "tests/test_printed_advice_messages.py::test_upsert_raw_fragment_refusal_names_raw_sql",
     "src/pyutilz/database/redislib.py::rexecute#1": "tests/database/test_redislib_server.py::test_the_caller_can_say_that_a_repetition_does_no_harm",
     "src/pyutilz/text/strings/configfiles.py::_normalise_encryption#1": "tests/test_printed_advice_messages.py::test_xor_encryption_warning_names_base64_spelling",
-    "src/pyutilz/dev/freevar_analysis.py::split_out_module#1": "tests/test_dev_freevar_analysis.py::test_refusal_to_split_names_back_import_ok_escape_hatch",
+    "src/pyutilz/dev/_module_move.py::ModuleMove._back_import#1": "tests/test_dev_freevar_analysis.py::test_refusal_to_split_names_back_import_ok_escape_hatch",
     "src/pyutilz/dev/logginglib.py::init_logging#1": "tests/test_logginglib.py::TestInitLoggingStderrAdvice::test_failed_stderr_reconfigure_is_logged_with_its_errors_replace_note",
     "src/pyutilz/llm/config.py::resolve_api_key#1": "tests/test_llm_config.py::TestResolveApiKey::test_the_advice_of_the_error_works",
     "src/pyutilz/llm/openrouter_decisions.py::build_payload#1": "tests/test_llm_openrouter_decisions.py::test_build_payload_moving_alias_error_names_allow_moving_alias_opt_in",

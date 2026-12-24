@@ -16,7 +16,7 @@ except ImportError:  # optional extra 'llm': absent in a core-only install
     httpx = None
 
 from pyutilz.llm._messages import build_chat_messages
-from pyutilz.llm._openai_compat_http import merge_extra_body, raise_for_error_in_body
+from pyutilz.llm._openai_compat_http import first_choice, merge_extra_body, raise_for_error_in_body
 
 logger = logging.getLogger("pyutilz.llm.openai_compat")
 
@@ -217,5 +217,5 @@ class RequestBodyMixin:
         to be skipped, so a failed stream returned its fragment as a success. So was an ``error`` that is a plain text, the
         form of many gateways. See `raise_for_error_in_body`.
         """
-        if payload.get("error"):
+        if payload.get("error") or (first_choice(payload.get("choices")) or {}).get("error"):
             raise_for_error_in_body(payload, request, self._provider_name, "".join(partial) if partial else "")

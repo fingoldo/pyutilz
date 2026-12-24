@@ -397,9 +397,11 @@ class TestListAndGet:
         client = _client(lambda request: httpx.Response(200, json={"batches": [{"id": "2"}]}))
         assert client.list_batches() == [{"id": "2"}]
 
-    def test_a_listing_that_is_not_a_list_is_empty(self):
+    def test_a_listing_that_is_not_a_list_is_refused(self):
+        """Taken for an empty one it said that the batch of an interrupted submit had never been created."""
         client = _client(lambda request: httpx.Response(200, json={"data": "nope"}))
-        assert client.list_batches() == []
+        with pytest.raises(OpenRouterBatchError, match="no list in the answer"):
+            client.list_batches()
 
     def test_the_limit_is_sent_as_a_query_parameter(self):
         seen = {}
@@ -445,7 +447,8 @@ class TestRecoverSubmit:
         assert client.recover_submit("m", [_request("a")], self._state()) is None
 
     def test_another_model_is_not_ours(self):
-        client = _client(lambda request: httpx.Response(200, json={"data": [self._batch(model="other")]}))
+        names = {"data": {"id": "m", "canonical_slug": "m-20261007"}}
+        client = _client(lambda request: httpx.Response(200, json=names if request.url.path.endswith("/model/m") else {"data": [self._batch(model="other")]}))
         assert client.recover_submit("m", [_request("a")], self._state()) is None
 
     def test_a_batch_created_before_the_window_is_not_ours(self):

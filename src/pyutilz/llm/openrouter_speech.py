@@ -13,24 +13,30 @@ helpers in ``openrouter_provider`` cannot price them; :func:`speech_catalogue` f
 Retry policy: deliberately not the chat providers' ``_retry.py`` policy (tenacity, 50 attempts, no call deadline). Every
 speech call is billed per character, so this client makes at most ``max_retries + 1`` attempts and stops at a total
 wall-clock budget (``max_call_s``). Retried: transport errors, timeouts, 408, 425, 429, 5xx and 200 bodies that are not audio.
+Not retried: what stays as it is (501 and 505 among the 5xx, a base URL or a key that cannot be sent), and an empty account (402).
 """
 
 from __future__ import annotations
 
+import copy
 import datetime as dt
-import email.utils
 import hashlib
 import json
 import logging
 import math
 import random
 import re
+import sys
 import threading
 import time
 from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Dict, Mapping, Optional, Sequence, Set, Tuple, Type
 
-from ._tls import lookup_client
+from ..core.retry_after import retry_after_seconds
+from ._client_errors import is_unsendable, may_have_been_served
+from ._openai_compat_http import status_is_transient
+from ._pricing import listed_price
+from ._tls import lookup_client, need_httpx, tls_context
 from .config import clean_api_key
 from .exceptions import LLMProviderError
 
@@ -96,8 +102,7 @@ SEED_RANGE = (0, 2**32 - 1)
 TEXT_NORMALIZATION = frozenset({"auto", "on", "off"})
 UNVERIFIED_TEXT_NORMALIZATION = frozenset({"on"})  # documented as possibly enterprise-only on v2.5; refused until checked live
 RESPONSE_FORMATS = frozenset({"mp3", "pcm"})
-#: Statuses that will not change on a second try. 402 (out of credit) is fatal for a run, so it is not retried either.
-_NON_RETRYABLE = frozenset({400, 401, 402, 403, 404, 405, 410, 413, 422})
+#: The statuses below 500 after which another try may help. 402 (out of credit) is none of them: it is fatal for a run.
 _RETRYABLE_4XX = frozenset({408, 425, 429})
 MAX_RETRY_AFTER_S = 120.0  # a server asking for longer is treated as this long: one worker must not stall for hours
 MIN_RETRY_DELAY_S = 1.0  # a Retry-After of 0 (or none) still waits, so many workers do not retry in lockstep
@@ -266,7 +271,10 @@ class SpeechRequest:
         return body
 
     def params_hash(self) -> str:
-        """Stable digest of everything that changes the audio EXCEPT the text (voice, model, format, settings).
+        """Stable digest of the settings: voice, model, format and options. None of the texts is in it.
+
+        The audio depends on ``text``, and with ElevenLabs on its neighbours ``previous_text`` and ``next_text`` too, which set the
+        intonation. A cache of audio therefore needs all three in its key beside this digest.
 
         Numbers are hashed as floats, so ``speed=1`` and ``speed=1.0`` (one setting) share one cache key.
         """
@@ -297,9 +305,10 @@ class SpeechResult:
 class SpeechAccounting:
     """Thread-safe running totals of what a synthesis run spent. ``cost_usd`` covers calls whose price was known.
 
-    ``request_bytes`` counts every upload attempt, failed ones included. ``possibly_billed_attempts`` counts attempts that
-    timed out after the request was sent (read or write timeout): the upstream may have generated and billed them, and no
-    response says so. ``possibly_billed_chars`` and ``possibly_billed_cost_usd`` are what those attempts would have cost.
+    ``request_bytes`` counts every upload attempt, failed ones included. ``possibly_billed_attempts`` counts attempts whose
+    request was sent and that brought no usable audio: the answer timed out, the connection broke off, or a 200 had a body
+    that is empty, cut off, too large or no audio. The upstream may have generated and billed them, and no response says
+    so. ``possibly_billed_chars`` and ``possibly_billed_cost_usd`` are what those attempts would have cost.
 
     The lock is not a field: :func:`dataclasses.asdict` and :func:`copy.deepcopy` work, and pickling drops and recreates it.
     :meth:`snapshot` is the export: a plain dict copy of the totals.
@@ -375,7 +384,7 @@ class SpeechAccounting:
             self.retries += 1
 
     def record_possibly_billed(self, chars: int = 0, cost_usd: Optional[float] = None) -> None:
-        """Count one attempt that timed out after the upload, with the characters and cost it may have billed (cost None: no price)."""
+        """Count one attempt that was sent and brought no audio, with the characters and cost it may have billed (cost None: no price)."""
         with self._lock:
             self.possibly_billed_attempts += 1
             self.possibly_billed_chars += chars
@@ -466,12 +475,17 @@ def reset_speech_catalogue_cache() -> None:
 
 
 def speech_catalogue(client: Any = None, force: bool = False, base_url: str = BASE_URL) -> Dict[str, Dict[str, Any]]:
-    """Speech models by id from ``{base_url}/models?output_modalities=speech``.
+    """Speech models by id from ``{base_url}/models?output_modalities=speech``, in a copy that is the caller's own to change.
 
     Cached per base URL for an hour; an empty listing is a valid listing and is cached too. After a failed fetch the failure
     is remembered for a minute, so an outage costs one request per minute rather than one per call. Concurrent callers share
     one fetch: while a refresh is in flight, callers get the last listing, and callers with no listing at all wait for it.
     """
+    return copy.deepcopy(_cached_speech_catalogue(client, force, base_url))
+
+
+def _cached_speech_catalogue(client: Any, force: bool, base_url: str) -> Dict[str, Dict[str, Any]]:
+    """The listing that :func:`speech_catalogue` copies, as it lies in the cache: every price is read from it, so it is not to be changed."""
     key = base_url.rstrip("/")
     with _catalogue_cond:
         while True:
@@ -479,14 +493,14 @@ def speech_catalogue(client: Any = None, force: bool = False, base_url: str = BA
             now = time.monotonic()
             if not force:
                 if entry["at"] is not None and now - entry["at"] < _CATALOGUE_TTL_S:
-                    return dict(entry["data"])
+                    return entry["data"]  # type: ignore[no-any-return]  # the entries of the cache have values of several types
                 if entry["failed_at"] is not None and now - entry["failed_at"] < _CATALOGUE_FAILURE_BACKOFF_S:
-                    return dict(entry["data"])
+                    return entry["data"]  # type: ignore[no-any-return]  # as above
             if not entry["inflight"]:
                 entry["inflight"] = True
                 break
             if not force and (entry["at"] is not None or entry["failed_at"] is not None):
-                return dict(entry["data"])  # another thread is refreshing: serve the last listing meanwhile
+                return entry["data"]  # type: ignore[no-any-return]  # another thread is refreshing: serve the last listing meanwhile
             _catalogue_cond.wait()
     data: Optional[Dict[str, Dict[str, Any]]] = None
     try:
@@ -500,7 +514,7 @@ def speech_catalogue(client: Any = None, force: bool = False, base_url: str = BA
                 entry["failed_at"] = time.monotonic()
             _catalogue_cond.notify_all()
     with _catalogue_cond:
-        return dict(entry["data"])
+        return entry["data"]  # type: ignore[no-any-return]  # as above
 
 
 def _fetch_speech_catalogue(client: Any, base_url: str = BASE_URL) -> Optional[Dict[str, Dict[str, Any]]]:
@@ -581,27 +595,16 @@ def _warn_if_expiring(model: str, entry: Mapping[str, Any]) -> None:
 
 def price_per_char(model: str, client: Any = None, base_url: str = BASE_URL) -> Optional[float]:
     """USD per input character for ``model``, or None when the catalogue does not price it. A price of zero is a price."""
-    entry = speech_catalogue(client, base_url=base_url).get(model)
+    entry = _cached_speech_catalogue(client, False, base_url).get(model)
     if not entry:
         return None
     _warn_if_expiring(model, entry)
-    raw = (entry.get("pricing") or {}).get("prompt")
-    if raw is None:
-        return None
-    try:
-        return float(raw)
-    except (TypeError, ValueError):  # best-effort: a malformed price is reported as unknown, never as zero
-        return None
+    return listed_price((entry.get("pricing") or {}).get("prompt"))
 
 
 def _transport_errors() -> Tuple[Type[BaseException], ...]:
     """The exceptions that mean no response arrived: httpx's when httpx is installed, else OS-level socket errors."""
     return (httpx.RequestError,) if httpx is not None else (OSError,)
-
-
-def _billable_timeout(exc: BaseException) -> bool:
-    """A read or write timeout: the request left, so the upstream may have billed it. Connect and pool timeouts never sent it."""
-    return httpx is not None and isinstance(exc, (httpx.ReadTimeout, httpx.WriteTimeout))
 
 
 def _declared_length(raw: Optional[str]) -> Optional[int]:
@@ -653,10 +656,14 @@ def _body_problem(reply: _Reply, response_format: str) -> Optional[str]:
 def _judge(reply: _Reply, response_format: str) -> Tuple[Optional[str], str, bool]:
     """Classify one attempt as (body problem, message, retryable). A usable 200 has no body problem and no message."""
     if reply.transport_error is not None:
-        return None, f"speech request failed: {type(reply.transport_error).__name__}: {reply.transport_error}", True
+        message = f"speech request failed: {type(reply.transport_error).__name__}: {reply.transport_error}"
+        return None, message, not is_unsendable(reply.transport_error)
     if reply.status != 200:
-        retryable = reply.status not in _NON_RETRYABLE and (reply.status >= 500 or reply.status in _RETRYABLE_4XX)
-        return None, f"speech request returned HTTP {reply.status}: {reply.text[:300]}", retryable
+        retryable = reply.status in _RETRYABLE_4XX or (reply.status >= 500 and status_is_transient(reply.status))
+        reason = reply.text[:300]
+        if 300 <= reply.status < 400:  # the page that comes with one says no more than "Moved Permanently"
+            reason = f"a redirect to {reply.headers.get('location')}, which is not followed"
+        return None, f"speech request returned HTTP {reply.status}: {reason}", retryable
     problem = _body_problem(reply, response_format)
     if problem == "too_large":
         return problem, f"speech response is larger than {reply.limit} bytes", False
@@ -679,7 +686,8 @@ class OpenRouterSpeech:
     at once; the call then raises :class:`SpeechError` with kind ``cancelled`` (naming the last failed attempt, if any).
     A request already in flight is not interrupted. ``max_call_s`` bounds the whole call: a retry that would start after
     the budget raises the last failure instead. ``max_audio_bytes`` caps a 200 body; a larger one is refused, not retried.
-    The constructor stores the client settings and checks that an API key and an HTTP client are available.
+    The constructor stores the client settings and checks that an API key and an HTTP client are available. ``client`` is an
+    ``httpx.Client`` of the caller's, with settings of its own; the key goes with every request, whoever made the client.
     """
 
     def __init__(
@@ -700,8 +708,8 @@ class OpenRouterSpeech:
         key = clean_api_key("OpenRouter", api_key) if api_key else ""
         if not key:
             raise ValueError("OpenRouter API key not provided")
-        if client is None and httpx is None:
-            raise ImportError("OpenRouterSpeech needs httpx: install the optional extra 'llm'")
+        if client is None:
+            need_httpx(httpx, type(self).__name__)
         self.base_url = base_url.rstrip("/")
         self.max_retries = max_retries
         self.backoff_s = backoff_s
@@ -710,8 +718,11 @@ class OpenRouterSpeech:
         self.max_audio_bytes = max_audio_bytes
         self.max_call_s = max_call_s
         self._sleep = sleep
+        self._headers = {"Content-Type": "application/json", "Authorization": f"Bearer {key}"}
         self._owns_client = client is None
-        self._client = client if client is not None else httpx.Client(headers={"Authorization": f"Bearer {key}"}, timeout=httpx.Timeout(timeout_s, connect=10.0))
+        if client is None:  # without limits: httpx stops at 100 connections by itself, whatever the number of threads
+            client = httpx.Client(timeout=httpx.Timeout(timeout_s, connect=10.0), verify=tls_context(), limits=httpx.Limits())
+        self._client = client
 
     def __enter__(self) -> "OpenRouterSpeech":
         """Return the client so it can be used in a with-statement."""
@@ -754,13 +765,15 @@ class OpenRouterSpeech:
             attempt += 1
             started = time.perf_counter()
             self.accounting.record_upload(len(payload))
-            reply = self._send(request, payload)
+            reply = self._send(payload)
             problem, message, retryable = _judge(reply, request.response_format)
             if reply.transport_error is None and reply.status == 200 and problem is None:
                 return self._finish(request, reply.content, reply.headers, time.perf_counter() - started)
             transport = reply.transport_error is not None
             kind = error_kind(reply.status, transport, problem)
             self.accounting.record_attempt_error(kind)
+            if problem is not None or (reply.transport_error is not None and may_have_been_served(reply.transport_error)):
+                self.accounting.record_possibly_billed(request.billed_chars, self._price(request))
             retry_after = None if transport else _parse_retry_after(reply.headers.get("retry-after"))
             details = {
                 "status": reply.status,
@@ -782,29 +795,30 @@ class OpenRouterSpeech:
             last_message = message
             self._wait(delay)
 
-    def _send(self, request: SpeechRequest, payload: bytes) -> _Reply:
+    def _send(self, payload: bytes) -> _Reply:
         """One POST, body read up to ``max_audio_bytes``. A transport error is returned in the reply, not raised."""
         reply = _Reply(limit=self.max_audio_bytes)
         try:
-            with self._client.stream("POST", f"{self.base_url}/audio/speech", content=payload, headers={"Content-Type": "application/json"}) as resp:
+            with self._client.stream("POST", f"{self.base_url}/audio/speech", content=payload, headers=self._headers) as resp:
                 reply.status = resp.status_code
                 reply.headers = resp.headers
                 reply.content, reply.too_large = _read_capped(resp, self.max_audio_bytes)
         except _transport_errors() as exc:  # transport errors and timeouts are transient; programming errors propagate
             reply.transport_error = exc
-            if _billable_timeout(exc):
-                rate = price_per_char(request.model, self._client, self.base_url)
-                self.accounting.record_possibly_billed(request.billed_chars, None if rate is None else rate * request.billed_chars)
         return reply
+
+    def _price(self, request: SpeechRequest) -> Optional[float]:
+        """What the characters of ``request`` cost by the catalogue, None when it has no price for the model."""
+        rate = price_per_char(request.model, self._client, self.base_url)
+        return None if rate is None else rate * request.billed_chars
 
     def _finish(self, request: SpeechRequest, content: bytes, headers: Any, latency: float) -> SpeechResult:
         """Build the result for a successful response, price it from the catalogue and record it in the accounting."""
-        rate = price_per_char(request.model, self._client, self.base_url)
         result = SpeechResult(
             audio=content,
             request=request,
             chars=request.billed_chars,
-            cost_usd=None if rate is None else rate * request.billed_chars,
+            cost_usd=self._price(request),
             latency_s=latency,
             generation_id=headers.get("x-generation-id"),
             content_type=headers.get("content-type"),
@@ -814,24 +828,8 @@ class OpenRouterSpeech:
 
 
 def _parse_retry_after(raw: Optional[str], now: Optional[float] = None) -> Optional[float]:
-    """Seconds a ``Retry-After`` value asks for: a number of seconds or an HTTP date. None when absent or unusable."""
-    if raw is None:
-        return None
-    try:
-        seconds = float(raw)
-    except ValueError:
-        try:
-            when = email.utils.parsedate_to_datetime(raw)
-            if when.tzinfo is None:  # "-0000" parses as naive; it means UTC, not the local time timestamp() would assume
-                when = when.replace(tzinfo=dt.timezone.utc)
-            seconds = when.timestamp() - (time.time() if now is None else now)
-        except (TypeError, ValueError, OverflowError, OSError):  # best-effort: an unreadable Retry-After falls back to exponential backoff
-            return None
-    if not math.isfinite(seconds):
-        return MAX_RETRY_AFTER_S if seconds > 0 else None
-    return max(0.0, seconds)
+    """Seconds a ``Retry-After`` value asks for: a number of seconds or an HTTP date. None when absent or unusable.
 
-
-def _retry_after(resp: Any, now: Optional[float] = None) -> Optional[float]:
-    """Seconds the response's ``Retry-After`` header asks for (see :func:`_parse_retry_after`)."""
-    return _parse_retry_after(resp.headers.get("retry-after"), now)
+    The number is the one that the server gave, for the diagnostics; :func:`_retry_delay` cuts it. An endless one stays longer than any limit.
+    """
+    return retry_after_seconds(raw, max_seconds=sys.float_info.max, accept_http_date=True, now=now)

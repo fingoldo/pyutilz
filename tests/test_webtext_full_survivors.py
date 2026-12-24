@@ -202,10 +202,11 @@ class TestFixBrokenSentences:
 
 class TestMissedSpaceBetweenSentences:
     def test_a_terminator_at_the_start_is_split_from_a_letter(self):
-        assert wt.fix_missed_space_between_sentences(".a") == ". a"
+        assert wt.fix_missed_space_between_sentences("!a") == "! a"
 
-    def test_a_terminator_at_the_start_before_a_digit_is_split(self):
-        assert wt.fix_missed_space_between_sentences(".5") == ". 5"
+    def test_a_dot_at_the_start_belongs_to_the_name_or_number(self):
+        assert wt.fix_missed_space_between_sentences(".a") == ".a"
+        assert wt.fix_missed_space_between_sentences(".5") == ".5"
 
     def test_a_terminator_at_the_end_is_left_alone(self):
         assert wt.fix_missed_space_between_sentences("end.") == "end."

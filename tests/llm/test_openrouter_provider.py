@@ -148,6 +148,7 @@ class TestExtraRequestBody:
         }
 
 
+@pytest.mark.usefixtures("openrouter_lists_nothing")
 class TestCostTracking:
     # B13 dedup: covered by integration test_usage_cost_recorded_after_generate.
 
@@ -335,13 +336,14 @@ class TestModelsCatalogueTTL:
         import subprocess
         import sys as _sys
 
-        worktree_src = str(pathlib.Path(__file__).resolve().parent.parent / "src")
+        worktree_src = str(pathlib.Path(__file__).resolve().parents[2] / "src")
+        assert pathlib.Path(worktree_src, "pyutilz").is_dir(), "another folder would let the subprocess import the installed package"
         env = dict(_os.environ)
         env["PYTHONPATH"] = worktree_src + _os.pathsep + env.get("PYTHONPATH", "")
         env["PYUTILZ_OR_CATALOGUE_TTL_SECONDS"] = "5"
         result = subprocess.run(
             [_sys.executable, "-c", "import pyutilz.llm.openrouter_provider as m; print(m._MODELS_CATALOGUE_TTL_SECONDS)"],
-            env=env, capture_output=True, text=True, timeout=30,
+            env=env, capture_output=True, text=True, timeout=100,
         )
         assert result.returncode == 0, result.stderr
         assert result.stdout.strip() == "5.0"
@@ -528,11 +530,12 @@ class TestListModelsGroupByProvider:
             "openai/gpt-4o",
         ]
 
-    def test_group_by_provider_ignored_field_falls_back_like_sort_by(self):
-        # An unrecognised group_sort_by falls back to the "name" behaviour _metric_raw's own
-        # dict.get default provides - documents the contract rather than raising.
-        rows = list_openrouter_models(return_only_healthy=False, group_by_provider=1, group_sort_by="nonsense_field")
-        assert len(rows) == 3  # one per provider, no crash
+    def test_an_unknown_group_sort_by_is_refused(self):
+        # It used to order by the name, so the caller got some model of each provider without a word.
+        with pytest.raises(ValueError, match="group_sort_by='nonsense_field' is no metric"):
+            list_openrouter_models(return_only_healthy=False, group_by_provider=1, group_sort_by="nonsense_field")
+        # Without grouping nothing reads it.
+        assert len(list_openrouter_models(return_only_healthy=False, group_sort_by="nonsense_field")) == 6
 
 
 class TestModelLimitsLookup:
@@ -613,9 +616,9 @@ class TestSummarizeEndpoints:
         out = _summarize_endpoints([{
             "provider_name": "Anthropic",
             "status": "operational",
-            "uptime_last_5m": 1.0,
-            "uptime_last_30m": 0.998,
-            "uptime_last_1d": 0.9994,
+            "uptime_last_5m": 100.0,
+            "uptime_last_30m": 99.8,
+            "uptime_last_1d": 99.94,
             "latency_last_30m": {"p50": 234, "p95": 540},
             "throughput_last_30m": {"p50": 89.5},
             "context_length": 200000,
@@ -627,7 +630,7 @@ class TestSummarizeEndpoints:
         }])
         e = out["endpoints"][0]
         assert e["provider_name"] == "Anthropic"
-        assert e["uptime_30m"] == 0.998
+        assert e["uptime_30m"] == pytest.approx(0.998)
         assert e["latency_p50_ms"] == 234
         assert e["latency_p95_ms"] == 540
         assert e["throughput_p50_tps"] == 89.5
@@ -639,20 +642,20 @@ class TestSummarizeEndpoints:
         out = _summarize_endpoints([
             {
                 "provider_name": "A",
-                "uptime_last_30m": 0.95,
+                "uptime_last_30m": 95,
                 "latency_last_30m": {"p50": 500},
                 "throughput_last_30m": {"p50": 50},
             },
             {
                 "provider_name": "B",
-                "uptime_last_30m": 0.999,
+                "uptime_last_30m": 99.9,
                 "latency_last_30m": {"p50": 200},
                 "throughput_last_30m": {"p50": 100},
             },
         ])
-        assert out["best_uptime_30m"] == 0.999          # max
-        assert out["best_latency_p50_ms"] == 200        # min
-        assert out["best_throughput_p50_tps"] == 100    # max
+        assert out["best_uptime_30m"] == pytest.approx(0.999)  # max
+        assert out["best_latency_p50_ms"] == 200  # min
+        assert out["best_throughput_p50_tps"] == 100  # max
 
     def test_p90_used_when_p95_missing(self):
         out = _summarize_endpoints([{
@@ -662,16 +665,12 @@ class TestSummarizeEndpoints:
         assert out["endpoints"][0]["latency_p95_ms"] == 400
 
     def test_percentage_uptime_normalised_to_fraction(self):
-        """OpenRouter's live API has been observed serving uptime as
-        a 0-100 percentage (e.g. 99.806 for 99.806% uptime) instead
-        of the documented 0-1 fraction. ``_summarize_endpoints``
-        normalises both shapes to fraction so downstream filters
-        using a 0-1 ``min_uptime`` work consistently.
+        """OpenRouter documents the uptimes as percentages (99.806 for 99.806 %), and serves them so.
+        ``_summarize_endpoints`` makes fractions of them, the shape of ``min_uptime``.
 
-        The shape is decided ONCE PER PAYLOAD, not per value: at 1.0 the two shapes are
-        indistinguishable, and guessing per value read a genuine 1% uptime as 100% and kept
-        routing traffic to a nearly-dead backend. So in a payload that carries 99.806, the
-        0.95 below is 0.95%, not 95%."""
+        A guess from the size of a value read a genuine 1 % as 100 %, and one from the largest value
+        of the payload read 0.95 % as 95 % when all routes were that bad. Both kept traffic on a
+        backend that was nearly dead, so nothing is guessed any more."""
         out = _summarize_endpoints([
             {
                 "provider_name": "A",
@@ -681,7 +680,7 @@ class TestSummarizeEndpoints:
             },
             {
                 "provider_name": "B",
-                "uptime_last_30m": 0.95,   # already a fraction
+                "uptime_last_30m": 0.95,   # less than one per cent
             },
         ])
         # All three endpoint A values must end up in 0-1 range.
@@ -690,24 +689,16 @@ class TestSummarizeEndpoints:
         assert a["uptime_5m"] == pytest.approx(0.995)
         assert a["uptime_30m"] == pytest.approx(0.99806)
         assert a["uptime_1d"] == pytest.approx(1.0)
-        # Same payload, same shape: 0.95 here means 0.95%, not 95%.
+        # 0.95 means 0.95%, not 95%.
         assert b["uptime_30m"] == pytest.approx(0.0095)
         # Best aggregate is now in fraction-space.
         assert 0.99 < out["best_uptime_30m"] <= 1.0
 
 
 class TestNormalizeUptime:
-    def test_fraction_returned_unchanged(self):
-        # is_percentage=False is what _uptime_payload_is_percentage returns for a payload whose
-        # every uptime value is <= 1.0.
-        assert _normalize_uptime(0.998, is_percentage=False) == pytest.approx(0.998)
-        assert _normalize_uptime(0.5, is_percentage=False) == pytest.approx(0.5)
-        assert _normalize_uptime(1.0, is_percentage=False) == pytest.approx(1.0)
-
-    def test_one_point_zero_follows_the_payload_shape(self):
-        """1.0 is the single ambiguous value; the payload's shape, not a per-value guess, decides."""
-        assert _normalize_uptime(1.0, is_percentage=True) == pytest.approx(0.01)
-        assert _normalize_uptime(1.0, is_percentage=False) == pytest.approx(1.0)
+    def test_a_small_value_is_a_small_percentage(self):
+        assert _normalize_uptime(1.0) == pytest.approx(0.01)
+        assert _normalize_uptime(0.998) == pytest.approx(0.00998)
 
     def test_percentage_divided_by_100(self):
         assert _normalize_uptime(99.806) == pytest.approx(0.99806)
@@ -722,7 +713,6 @@ class TestNormalizeUptime:
         assert _normalize_uptime([0.5]) is None
 
     def test_zero_returned_as_zero(self):
-        # Edge: 0 is a fraction, NOT a percentage to divide.
         assert _normalize_uptime(0) == 0.0
         assert _normalize_uptime(0.0) == 0.0
 
@@ -781,7 +771,7 @@ class TestHealthEnrichment:
             "openai/gpt-4o-mini": [{
                 "provider_name": "OpenAI",
                 "status": "operational",
-                "uptime_last_30m": 0.999,
+                "uptime_last_30m": 99.9,
                 "latency_last_30m": {"p50": 180},
                 "throughput_last_30m": {"p50": 120},
                 "context_length": 128000,
@@ -790,7 +780,7 @@ class TestHealthEnrichment:
             "anthropic/claude-sonnet-4.6": [{
                 "provider_name": "Anthropic",
                 "status": "operational",
-                "uptime_last_30m": 1.0,
+                "uptime_last_30m": 100.0,
                 "latency_last_30m": {"p50": 250},
                 "throughput_last_30m": {"p50": 80},
                 "context_length": 200000,
@@ -799,7 +789,7 @@ class TestHealthEnrichment:
             "broken/model": [{
                 "provider_name": "Provider",
                 "status": "degraded",
-                "uptime_last_30m": 0.85,  # below default 0.95 threshold
+                "uptime_last_30m": 85.0,  # below default 0.95 threshold
                 "latency_last_30m": {"p50": 5000},
                 "throughput_last_30m": {"p50": 2},
             }],

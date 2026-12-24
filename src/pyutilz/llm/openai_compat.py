@@ -17,7 +17,7 @@ try:
 except ImportError:  # optional extra 'llm': absent in a core-only install
     httpx = None
 
-from pyutilz.dev.logginglib import ONCE, log_throttle
+from pyutilz.core._log_throttle import ONCE, log_throttle
 from pyutilz.llm.config import clean_api_key
 from pyutilz.llm._openai_compat_body import RequestBodyMixin
 from pyutilz.llm._openai_compat_stream import StreamingMixin
@@ -25,7 +25,7 @@ from pyutilz.llm.exceptions import LLMProviderError, LLMRefusalError, LLMTruncat
 from pyutilz.llm._retry import lazy_retry
 from pyutilz.llm._thinking import ThinkingControlMixin
 from pyutilz.llm._timeouts import CONNECT_TIMEOUT_S, DerivedTimeoutMixin
-from pyutilz.llm._tls import tls_context
+from pyutilz.llm._tls import need_httpx, tls_context
 from pyutilz.llm import _reasoning
 from pyutilz.llm.base import LLMProvider, PerCallAttr, PerLoopHTTPClient
 from pyutilz.llm._openai_compat_http import (  # noqa: F401 -- re-exported: this module stays the public facade for these helpers
@@ -116,8 +116,7 @@ class OpenAICompatibleProvider(RequestBodyMixin, _reasoning.ReasoningCaptureMixi
         model: str,
         max_concurrent: int = 10,
     ):
-        if httpx is None:
-            raise ImportError(f'{self._provider_name} needs httpx: pip install "pyutilz[llm]"', name="httpx")
+        need_httpx(httpx, self._provider_name)
         self.api_key = clean_api_key(self._provider_name, api_key)
         self.model_name = model
         self._max_concurrent = max_concurrent

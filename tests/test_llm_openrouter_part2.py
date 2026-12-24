@@ -69,7 +69,7 @@ class TestSharedClientPerf:
             client.__exit__ = lambda *a: None
             client.get = MagicMock(return_value=MagicMock(
                 json=lambda: {"data": {"endpoints": [
-                    {"uptime_last_30m": 1.0, "latency_last_30m": {"p50": 1},
+                    {"uptime_last_30m": 100.0, "latency_last_30m": {"p50": 1},
                      "throughput_last_30m": {"p50": 1}},
                 ]}},
                 raise_for_status=lambda: None,
@@ -151,7 +151,7 @@ class TestProviderHealthMethods:
                 "endpoints": [{
                     "provider_name": "Anthropic",
                     "status": "operational",
-                    "uptime_last_30m": 0.999,
+                    "uptime_last_30m": 99.9,
                     "latency_last_30m": {"p50": 234},
                     "throughput_last_30m": {"p50": 89},
                 }],
@@ -173,7 +173,7 @@ class TestProviderHealthMethods:
         p._client.get.assert_awaited_once_with("/models/anthropic/claude-sonnet-4.6/endpoints")
         assert out["model"] == "anthropic/claude-sonnet-4.6"
         assert out["name"] == "Claude Sonnet 4.6"
-        assert out["best_uptime_30m"] == 0.999
+        assert out["best_uptime_30m"] == pytest.approx(0.999)
         assert out["best_latency_p50_ms"] == 234
         assert len(out["endpoints"]) == 1
 
@@ -196,7 +196,7 @@ class TestProviderHealthMethods:
         p = _provider()
         body = {
             "data": {"endpoints": [{
-                "uptime_last_30m": 0.998,
+                "uptime_last_30m": 99.8,
             }]}
         }
         resp = httpx.Response(
@@ -210,7 +210,7 @@ class TestProviderHealthMethods:
     @pytest.mark.asyncio
     async def test_is_model_healthy_false_when_below_threshold(self):
         p = _provider()
-        body = {"data": {"endpoints": [{"uptime_last_30m": 0.85}]}}
+        body = {"data": {"endpoints": [{"uptime_last_30m": 85.0}]}}
         resp = httpx.Response(
             status_code=200, json=body,
             request=httpx.Request("GET", "https://openrouter.ai/x"),
@@ -245,6 +245,7 @@ class TestTimeout:
         assert p._get_timeout("openai/gpt-4o-mini") == 240.0
 
 
+@pytest.mark.usefixtures("openrouter_lists_nothing")
 class TestThinkingRequestField:
     """The OR provider routes ``thinking=`` to OR's unified
     ``reasoning`` field. Mapping: bool ``True`` -> medium effort,
@@ -323,6 +324,7 @@ class TestSpecialStatus:
         assert caplog.records == []
 
 
+@pytest.mark.usefixtures("openrouter_lists_nothing")
 class TestIntegrationViaGenerate:
     """End-to-end: mock httpx, exercise generate() and verify the cost
     capture is wired through the base class hook (proves the
@@ -469,6 +471,7 @@ class TestResponseLevelMetadata:
         assert p.last_native_finish_reason is None
 
 
+@pytest.mark.usefixtures("openrouter_lists_nothing")
 class TestLastCallSummary:
     @pytest.mark.asyncio
     async def test_summary_after_generate(self):
@@ -580,6 +583,7 @@ class TestGenerationLookup:
             await p.fetch_generation_stats()
 
 
+@pytest.mark.usefixtures("openrouter_lists_nothing")
 class TestExtendedSessionCost:
     def test_session_cost_includes_upstream(self):
         p = _provider()
@@ -760,6 +764,7 @@ class TestSubpackageSplitSensor:
         assert getattr(mod, cls_name).__name__ == "OpenRouterProvider"
 
 
+@pytest.mark.usefixtures("openrouter_lists_nothing")
 class TestThinkingOffMeansNotBilledForThinking:
     """Measured 2026-09-02 across eight models: `effort=minimal, exclude=true` still bills 13-348 reasoning
     tokens (and on z-ai/glm-4.7-flash returns nothing at all), while `enabled: false` bills zero - except on

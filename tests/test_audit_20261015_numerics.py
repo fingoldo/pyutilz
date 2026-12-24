@@ -192,6 +192,7 @@ def test_openrouter_lookup_eviction_tolerates_concurrently_evicted_key(monkeypat
 
     cache = _RacyCache({"old-1": None})
     monkeypatch.setattr(cm, "_openrouter_specs", cache)
+    monkeypatch.setattr(cm, "_openrouter_specs_source", _OTHER_MODELS)  # the entries come from this catalogue, or they would be dropped first
     monkeypatch.setattr(cm, "_OPENROUTER_LOOKUPS_MAX_SIZE", 1)
     monkeypatch.setattr(_catalogue, "_fetch_models_catalogue", lambda *a, **k: _OTHER_MODELS)
     assert cm._openrouter_claude_spec("claude-new-model") is None

@@ -64,7 +64,7 @@ The rest are reviewed false positives:
   None) or [node.target]`` (AnnAssign carries ``target``, not ``targets``): both are the ast idiom,
   not a caller-supplied default.
 
-* ``non_neutral_except_fallback [P1] dev/freevar_analysis.py:485`` -- the handler is a CLI ``main()``
+* ``non_neutral_except_fallback [P1] dev/freevar_analysis.py`` -- the handler is a CLI ``main()``
   error path: it prints the message to stderr and returns exit code 1. A process exit status is not a
   substituted measurement, and the caller is the shell.
 

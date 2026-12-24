@@ -19,8 +19,10 @@ WHAT
 Take a snapshot, run the writer, take another, and assert on the diff:
 
 * :func:`sql_snapshot` (async, any SQLAlchemy-style session) or :func:`records_snapshot` (records keyed by a
-  field, for JSONL/JSON stores) -- ``{table: {key: {column: value}}}``.
-* :func:`diff_snapshots` -- every changed, added and removed row, with the columns that changed.
+  field, for JSONL/JSON stores) -- ``{table: {key: {column: value}}}``. The key columns have to tell every row from
+  every other: two rows with one key raise, because one of them would hide what happens to the other.
+* :func:`diff_snapshots` -- every changed, added and removed row, with the columns that changed. A stored NaN is
+  equal to itself, ``True`` is not ``1``, and a column that is missing is not one that holds None.
 * :func:`blast_radius_violations` / :func:`assert_only_target_changed` -- fail when a row outside ``targets``
   changed, when a column outside ``allowed_columns`` changed on a target, or when a column that held a value
   became NULL (unless listed in ``may_clear``). A wider write is declared, never hidden.
@@ -30,6 +32,7 @@ from __future__ import annotations
 
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 
+from pyutilz.dev._same_value import same_value
 from pyutilz.dev.persistence_sweep import _quote
 
 __all__ = [
@@ -44,12 +47,15 @@ __all__ = [
 Key = Tuple[Any, ...]
 Snapshot = Dict[str, Dict[Key, Dict[str, Any]]]
 
+_ABSENT = "<absent>"  # stands for the value of a column that a record does not have
+
 
 async def sql_snapshot(session: Any, tables: Mapping[str, Sequence[str]], *, where: Optional[Mapping[str, str]] = None) -> Snapshot:
     """``{table: {key: row}}`` for each ``"schema.table"`` keyed by its given key columns.
 
     ``where`` narrows a large table to the rows a test can touch (a ``WHERE`` fragment with no user input);
-    keep it wide enough to include every sibling the writer could hit, or the check has nothing to see.
+    keep it wide enough to include every sibling the writer could hit, or the check has nothing to see. Raises
+    ValueError when two rows of a table have the same key.
     """
     from sqlalchemy import text
 
@@ -59,7 +65,7 @@ async def sql_snapshot(session: Any, tables: Mapping[str, Sequence[str]], *, whe
         clause = f" WHERE {where[table]}" if where and table in where else ""
         result = await session.execute(text(f"SELECT * FROM {qualified}{clause}"))  # nosec B608 -- identifiers quoted, fragment is the test's own
         rows = result.mappings().all()
-        out[table] = {tuple(row[c] for c in key_columns): dict(row) for row in rows}
+        out[table] = _by_key(table, key_columns, ((tuple(row[c] for c in key_columns), dict(row)) for row in rows))
     return out
 
 
@@ -68,7 +74,17 @@ def records_snapshot(tables: Mapping[str, Iterable[Mapping[str, Any]]], key_fiel
     out: Snapshot = {}
     for table, records in tables.items():
         keys = key_fields[table]
-        out[table] = {tuple(r.get(k) for k in keys): dict(r) for r in records}
+        out[table] = _by_key(table, keys, ((tuple(r.get(k) for k in keys), dict(r)) for r in records))
+    return out
+
+
+def _by_key(table: str, names: Sequence[str], rows: Iterable[Tuple[Key, Dict[str, Any]]]) -> Dict[Key, Dict[str, Any]]:
+    """The rows by their key. Raises ValueError when two have the same one: what happens to the first would be lost, and the check would pass."""
+    out: Dict[Key, Dict[str, Any]] = {}
+    for key, row in rows:
+        if key in out:
+            raise ValueError(f"{table}: more than one row has the key {', '.join(names)} = {key}; name columns that tell all rows apart")
+        out[key] = row
     return out
 
 
@@ -93,7 +109,7 @@ class Change:
 
     def __repr__(self) -> str:
         """The change with each changed column's before and after values."""
-        detail = {c: ((self.before or {}).get(c), (self.after or {}).get(c)) for c in sorted(self.columns)}
+        detail = {c: ((self.before or {}).get(c, _ABSENT), (self.after or {}).get(c, _ABSENT)) for c in sorted(self.columns)}
         return f"Change({self.table} {self.key} {self.kind} {detail})"
 
 
@@ -110,7 +126,7 @@ def diff_snapshots(before: Snapshot, after: Snapshot, *, ignore_columns: Iterabl
                 cols = set(present or {}) - ignored
                 changes.append(Change(table, key, "added" if a is None else "removed", cols, a, b))
                 continue
-            cols = {c for c in set(a) | set(b) if c not in ignored and a.get(c) != b.get(c)}
+            cols = {c for c in (set(a) | set(b)) - ignored if (c in a) != (c in b) or not same_value(a.get(c), b.get(c))}
             if cols:
                 changes.append(Change(table, key, "changed", cols, a, b))
     return changes

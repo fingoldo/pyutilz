@@ -273,6 +273,7 @@ class TestClassifyBatchException:
         assert p._classify_batch_exception(ValueError("x")) is None
 
 
+@pytest.mark.usefixtures("every_byte_is_a_token")
 class TestCountTokens:
     @pytest.mark.asyncio
     async def test_uses_gemini_api(self):

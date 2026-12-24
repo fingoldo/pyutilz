@@ -380,6 +380,7 @@ def test_deepseek_has_no_tier() -> None:
     assert cost["long_context_calls"] == 0 and cost["long_context_surcharge_usd"] == 0.0
 
 
+@pytest.mark.usefixtures("openrouter_lists_nothing")
 def test_openrouter_counts_cache_writes_once_and_never_resolves_pricing_per_call() -> None:
     from unittest.mock import MagicMock, patch
 

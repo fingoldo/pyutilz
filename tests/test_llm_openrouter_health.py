@@ -155,7 +155,7 @@ class TestHealthTTLCache:
                         "id": "openai/gpt-4o-mini",
                         "endpoints": [{
                             "provider_name": "OpenAI",
-                            "uptime_last_30m": 0.999,
+                            "uptime_last_30m": 99.9,
                             "latency_last_30m": {"p50": 180},
                             "throughput_last_30m": {"p50": 120},
                         }],
@@ -185,7 +185,7 @@ class TestHealthTTLCache:
         # Client constructor wasn't even called on the second invocation.
         assert ctor2.call_count == 0
         assert len(rows) == 1
-        assert rows[0]["health"]["best_uptime_30m"] == 0.999
+        assert rows[0]["health"]["best_uptime_30m"] == pytest.approx(0.999)
 
     def test_ttl_zero_bypasses_cache(self, monkeypatch):
         monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")

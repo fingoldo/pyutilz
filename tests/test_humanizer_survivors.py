@@ -1,67 +1,8 @@
 """Mutation-survivor pins for humanizer: the exact replacement tables, typo branches, span remapping and recheck survivors."""
 
 import random
+
 import pytest
-_AI_PATTERN_REPLACEMENTS = [
-    ("We think it's worth noting that tests pass.", "We think tests pass."),
-    ("We think it is important to note that tests pass.", "We think tests pass."),
-    ("We have, in conclusion, tests.", "We have, tests."),
-    ("We did, to summarize, the tests.", "We did, the tests."),
-    ("This stands as a testament to care.", "This shows to care."),
-    ("This underscores its importance here.", "This matters here."),
-    ("We, as an AI, ship it.", "We, ship it."),
-    ("We delve into data.", "We look into data."),
-    ("We delve deeper.", "We dig deeper."),
-    ("We leverage tools.", "We use tools."),
-    ("We utilize tools.", "We use tools."),
-    ("We facilitate work.", "We help with work."),
-    ("We streamline work.", "We simplify work."),
-    ("We need comprehensive tests.", "We need thorough tests."),
-    ("We ensure that tests pass.", "We make sure tests pass."),
-    ("We ensure tests pass.", "We make sure tests pass."),
-    ("A pivotal change.", "A key change."),
-    ("A seamless flow.", "A smooth flow."),
-    ("A robust design.", "A solid design."),
-    ("A meticulous review.", "A careful review."),
-    ("This innovative idea.", "This new idea."),
-    ("A cutting-edge tool.", "A modern tool."),
-    ("A cutting edge tool.", "A modern tool."),
-    ("Tests pass. Furthermore, we ship.", "Tests pass. Also, we ship."),
-    ("Tests pass. Moreover, we ship.", "Tests pass. Also, we ship."),
-    ("Tests pass. Additionally we ship.", "Tests pass. Also, we ship."),
-    ("Tests pass. Consequently we ship.", "Tests pass. So, we ship."),
-    ("Tests pass. Nevertheless we ship.", "Tests pass. Still, we ship."),
-    ("I'm thrilled to help.", "I'm glad to help."),
-    ("I'd love to help.", "I'd like to help."),
-    ("I bring 10 years of experience.", "I have 10 years of experience."),
-    ("This plays a vital role here.", "This is important here."),
-]
-_GLUED_NEGATIVES = [
-    "xIt is important to note that tests stay.",
-    "xIn conclusion, tests stay.",
-    "xTo summarize, tests stay.",
-    "xstands as a testament to care.",
-    "This underscores itsimportance here.",
-    "xdelve into data stay.",
-    "xdelve deeper and stay.",
-    "xleverage tools and stay.",
-    "xutilize tools and stay.",
-    "xfacilitate work and stay.",
-    "xstreamline work and stay.",
-    "xcomprehensive tests stay.",
-    "xensure that tests stay.",
-    "xensure tests stay.",
-    "xpivotal change stays.",
-    "xseamless flow stays.",
-    "xmeticulous review stays.",
-    "xcutting edge tool stays.",
-    "We xFurthermore, we stay.",
-    "xI'm thrilled to help and stay.",
-    "xI'd love to help and stay.",
-    "xI bring 10 years of work and stay.",
-    "This plays avital role here.",
-    "xplays a vital role here and stay.",
-]
 
 
 class _Script:
@@ -91,8 +32,8 @@ _AI_PATTERN_REPLACEMENTS = [
     ("We think it is important to note that tests pass.", "We think tests pass."),
     ("We have, in conclusion, tests.", "We have, tests."),
     ("We did, to summarize, the tests.", "We did, the tests."),
-    ("This stands as a testament to care.", "This shows to care."),
-    ("This underscores its importance here.", "This matters here."),
+    ("This stands as a testament to care.", "This shows care."),
+    ("This underscores its importance here.", "This shows its importance here."),
     ("We, as an AI, ship it.", "We, ship it."),
     ("We delve into data.", "We look into data."),
     ("We delve deeper.", "We dig deeper."),
@@ -467,7 +408,7 @@ def test_a_rule_does_not_fire_inside_a_glued_word_or_a_broken_phrase(text):
 def test_a_double_space_before_the_number_is_not_a_bring_years_phrase():
     from pyutilz.text.humanizer import strip_ai_patterns
 
-    assert strip_ai_patterns("I bring  years of work.") == "I bring years of work."
+    assert strip_ai_patterns("I bring  years of work.") == "I bring  years of work."
     assert strip_ai_patterns("I bring years of work.") == "I bring years of work."
 
 @pytest.mark.parametrize(
@@ -505,10 +446,10 @@ def test_a_transition_or_hedge_rule_does_not_fire_glued_or_without_its_spacing(t
 
     assert strip_ai_patterns(text) == text
 
-def test_the_as_an_ai_phrase_keeps_its_language_model_words_when_they_are_not_separated():
+def test_the_as_an_ai_phrase_stays_when_its_words_are_glued():
     from pyutilz.text.humanizer import strip_ai_patterns
 
-    assert strip_ai_patterns("We, as an AIlanguage model, ship it.") == "We, language model, ship it."
+    assert strip_ai_patterns("We, as an AIlanguage model, ship it.") == "We, as an AIlanguage model, ship it."
 
 class TestTypoEngineBoundariesAndArguments:
     """Protected-range overlap at its edges, the word picker's first, last and capital rules, each character typo's draw
@@ -770,9 +711,8 @@ class TestOpenSurvivorsOfTheHumanizerRecheck:
         assert (pos, delta) == (6, 0)
 
 class TestHumanizeSpanRemappingExactly:
-    """What humanize hands to introduce_typos: the cursor starts at zero, a repeated snippet claims its next occurrence,
-    a snippet found only through the global fallback keeps its position, and nothing is lost when the cursor search fails
-    but the fallback succeeds (humanizer.py 540-556)."""
+    """What humanize hands to introduce_typos: each span at the same copy of its text after cleaning, overlapping spans
+    each at their own place, and no warning while nothing is lost."""
 
     def _capture(self, monkeypatch):
         from pyutilz.text import humanizer as h
@@ -791,12 +731,12 @@ class TestHumanizeSpanRemappingExactly:
         h.humanize("aa", typo_count=1, protected_spans=[(0, 1)])
         assert seen == [[(0, 1)]]
 
-    def test_a_repeated_snippet_claims_its_next_occurrence_after_the_first(self, monkeypatch):
+    def test_a_span_is_the_same_copy_of_its_text_after_cleaning(self, monkeypatch):
         h, seen = self._capture(monkeypatch)
-        h.humanize("aaa", typo_count=1, protected_spans=[(0, 1), (0, 1)])
-        assert seen == [[(0, 1), (1, 2)]]
+        h.humanize("aaa", typo_count=1, protected_spans=[(1, 2), (1, 2)])
+        assert seen == [[(1, 2), (1, 2)]]
 
-    def test_a_snippet_found_only_by_the_fallback_keeps_its_earlier_position(self, monkeypatch):
+    def test_overlapping_spans_keep_their_places(self, monkeypatch):
         h, seen = self._capture(monkeypatch)
         import logging
 

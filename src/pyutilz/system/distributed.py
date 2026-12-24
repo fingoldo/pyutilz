@@ -28,7 +28,7 @@ class Container:
     """Mutable holder for the current process's resolved node id."""
 
     def __init__(self,):
-        self.node_id = None
+        self.node_id: Any = None
 
 
 pid = None
@@ -65,25 +65,22 @@ def _content_version(frame: Any) -> str:
     return f"{datetime.now().strftime('%Y.%m.%d')}.{file_hash}"  # noqa: DTZ005 -- date-only (%Y.%m.%d) version tag, not a point-in-time value; local calendar date is intentional
 
 
-def _resolve_node_id(info: Any, scraper_name: Optional[str]) -> None:
-    """Populate ``_container.node_id`` by selecting the node row, inserting it when absent; raises if neither yields an id."""
+def _resolve_node_id(info: Any, scraper_name: Optional[str]) -> Any:
+    """The id of this machine's row in ``nodes``, which is added when there is none yet; raises if neither yields an id."""
     fields = "host_name,os_machine_guid,os_serial"
 
-    db.db_command("select", "nodes", where_fields=fields, returning="id", source=info, fetch_into=_container)
-    # Re-read into a local after each call: db_command populates _container.node_id as a
-    # side effect, which a type checker cannot see, so reading the attribute directly
-    # keeps it narrowed to None from the enclosing `if` and types the raise below away.
-    node_id = getattr(_container, "node_id", None)
-    if node_id is None:
-        db.db_command("insert", "nodes", set_fields=fields, returning="id", source=info, fetch_into=_container)
-        node_id = getattr(_container, "node_id", None)
-    if node_id is None:
+    row = Container()  # db_command puts the id into it
+    db.db_command("select", "nodes", where_fields=fields, returning="id", source=info, fetch_into=row)
+    if row.node_id is None:
+        db.db_command("insert", "nodes", set_fields=fields, returning="id", source=info, fetch_into=row)
+    if row.node_id is None:
         # Same contract as the get_system_info branch above: returning None here left
         # the caller with a scraper that never registered, never heartbeats and is
         # invisible to the monitoring system, without one log line saying why.
         raise RuntimeError(
             f"register_scraper: nodes table returned no id for scraper {scraper_name!r} (both select and insert failed to yield one); NOT registered"
         )
+    return row.node_id
 
 
 def register_scraper(scraper_name: Optional[str] = None, version: Optional[str] = None, app_name: Optional[str] = None, ip: Optional[str] = None) -> Optional[Any]:
@@ -151,16 +148,18 @@ def register_scraper(scraper_name: Optional[str] = None, version: Optional[str] 
                 logger.exception(e)
                 raise
             else:
-                _resolve_node_id(info, scraper_name)
+                node_id = _resolve_node_id(info, scraper_name)
                 db.db_command(
                     "insert",
                     "nodes_info",
                     set_fields=((set(info.keys()) - set(["host_name", "os_machine_guid", "os_serial"])) | set(["node"])),
-                    replace_values={"node": _container.node_id},
+                    replace_values={"node": node_id},
                     returning="",
                     source=info,
                     jsonize=True,
                 )
+                # Only now: the id also says that everything above is done. Set earlier, it would make the caller's retry after an error skip the rest.
+                _container.node_id = node_id
                 logger.info("Registered as %s with node_id %s", m_scraper_name, _container.node_id)
                 just_registered = True
 

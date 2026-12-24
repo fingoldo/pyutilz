@@ -228,16 +228,24 @@ class CircuitBreaker:
         self._lock = threading.Lock()
         with self._lock:
             self._state = CircuitState()
+            # The last failure by the monotonic clock, None before the first one. The waits go by it and not by last_failure_time: the wall clock can step, for
+            # example after the machine slept, and an hour back would keep a service that is up again closed off for that hour.
+            self._last_failure_at: Optional[float] = None
 
     def __getstate__(self) -> Dict[str, Any]:
-        # threading.Lock is unpicklable; drop it and rebuild on unpickle.
+        # threading.Lock is unpicklable; drop it and rebuild on unpickle. A monotonic time means nothing on another machine or after a restart.
         state = self.__dict__.copy()
         del state["_lock"]
+        del state["_last_failure_at"]
         return state
 
     def __setstate__(self, state: Dict[str, Any]) -> None:
         self.__dict__.update(state)
         self._lock = threading.Lock()
+        failed = self._state.last_failure_time
+        ago = None if failed is None else max(0.0, (datetime.now(timezone.utc) - failed).total_seconds())
+        with self._lock:
+            self._last_failure_at = None if ago is None else time.monotonic() - ago
 
     @property
     def state(self) -> CircuitState:
@@ -291,6 +299,7 @@ class CircuitBreaker:
                     self._state.failure_count += 1
                     self._state.total_failures += 1
                     self._state.last_failure_time = datetime.now(timezone.utc)
+                    self._last_failure_at = time.monotonic()
 
                     if self._state.is_half_open:
                         # The probe call failed: the service has not recovered, so re-open at once
@@ -309,23 +318,19 @@ class CircuitBreaker:
 
     def _should_attempt_reset(self) -> bool:
         """True if enough time passed to attempt recovery."""
-        if not self._state.last_failure_time:
-            return True
-        elapsed = datetime.now(timezone.utc) - self._state.last_failure_time
-        return elapsed.total_seconds() >= self.recovery_timeout_sec
+        return self._time_until_reset() <= 0
 
     def _time_until_reset(self) -> float:
         """Time remaining until a reset attempt (seconds)."""
-        if not self._state.last_failure_time:
+        if self._last_failure_at is None:
             return 0.0
-        elapsed = datetime.now(timezone.utc) - self._state.last_failure_time
-        remaining = self.recovery_timeout_sec - elapsed.total_seconds()
-        return max(0.0, remaining)
+        return max(0.0, self.recovery_timeout_sec - (time.monotonic() - self._last_failure_at))
 
     def reset(self) -> None:
         """Manually reset the circuit breaker to CLOSED state."""
         with self._lock:
             self._state = CircuitState()
+            self._last_failure_at = None
             logger.info("Circuit %s manually reset", self.name)
 
     def get_stats(self) -> Dict[str, Any]:

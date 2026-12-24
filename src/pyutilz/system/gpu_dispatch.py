@@ -30,6 +30,7 @@ from contextlib import contextmanager
 from functools import lru_cache
 from typing import Any, Iterator, Optional
 
+from pyutilz.core._log_throttle import ONCE, log_throttle
 from pyutilz.core.pythonlib import is_cuda_available
 from pyutilz.system.system import (
     get_gpu_cuda_capabilities,
@@ -181,8 +182,9 @@ def _gputil_to_cuda_ids(gpus: list) -> list:
     returned unchanged, which is only right when the two orders agree (single GPU, no ``CUDA_VISIBLE_DEVICES``)."""
     ordinals = _cuda_ordinals_by_uuid()
     if ordinals is None:
-        if len(gpus) > 1 or os.environ.get("CUDA_VISIBLE_DEVICES"):
-            logger.warning("select_best_gpu: cannot map nvidia-smi GPU ids to CUDA ordinals (no cupy/numba); the returned id may name a different GPU")
+        # Once: a monitor asks for the ids with every sample.
+        if (len(gpus) > 1 or os.environ.get("CUDA_VISIBLE_DEVICES")) and log_throttle("gpu_dispatch:no_uuid_map", ONCE):
+            logger.warning("cannot map nvidia-smi GPU ids to CUDA ordinals (no cupy/numba); a GPU id may name a different GPU than it does for CUDA")
         return list(gpus)
     mapped = []
     for g in gpus:

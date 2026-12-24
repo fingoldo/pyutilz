@@ -37,6 +37,20 @@ They stay in the default run (nothing is skipped by default); `-m "not slow"` is
 way to drop them while iterating. The `gpu` marker is deselected in CI (no GPU runner) and
 `live` is skipped unless `--run-live` is passed.
 
+## No test leaves this machine
+
+`tests/conftest.py` puts a guard around every test without the mark `live`. A test that looks up or
+connects to a host outside this machine fails, even when the code under test swallows the refusal.
+Give the code a stub or a server on 127.0.0.1 (`tests/llm_server_support.py` and
+`tests/web_site_support.py` have some), or mark the test `live` when a real server is the point of it.
+
+Two fixtures are for tests that only happen to touch these: with `openrouter_lists_nothing` nobody asks
+OpenRouter for its list of models, and with `every_byte_is_a_token` tiktoken need not download an
+encoding, which it does once per machine, so the download is easy to miss.
+
+The guard replaces functions of Python's `socket` module. libcurl, libpq and child processes open their
+connections without them, so it does not see those.
+
 ## Static meta-tests
 
 `tests/test_meta/` is a static-check suite catching package-level

@@ -57,6 +57,9 @@ _ROUTE_FINGERPRINT_EXCLUDED: dict[str, str] = {
 #: Keywords that accept a mapping OR a tuple of ``(key, value)`` pairs: both spellings must digest identically.
 _MAPPING_KWARGS = frozenset({"provider_max_price", "provider_preferred_min_throughput", "provider_preferred_max_latency", "extra_body"})
 
+#: Keywords that take several names. One plain string is one name, not a list of its letters.
+_NAMES_KWARGS = frozenset({"provider_order", "provider_ignore", "provider_only", "provider_quantizations", "models_fallback", "transforms"})
+
 
 def route_plain(value: Any, *, mapping: bool = False) -> Any:
     """``value`` as JSON-ready plain data: tuples and lists both become lists, mappings (or pair tuples when
@@ -71,11 +74,12 @@ def route_plain(value: Any, *, mapping: bool = False) -> Any:
 
 
 def route_values(arguments: Mapping[str, Any]) -> dict[str, Any]:
-    """The routing keywords among the constructor's ``arguments``, copied to the last nested value.
+    """The routing keywords among the constructor's ``arguments``, copied to the last nested value, and one name where several may stand as a list of one.
 
     A list or a dict that the caller goes on using must change neither the key of this provider nor what it sends.
     """
-    return {name: route_plain(arguments[name], mapping=name in _MAPPING_KWARGS) for name in _ROUTE_FINGERPRINT_ATTRS}
+    own = {name: route_plain(arguments[name], mapping=name in _MAPPING_KWARGS) for name in _ROUTE_FINGERPRINT_ATTRS}
+    return {name: [value] if value and isinstance(value, str) and name in _NAMES_KWARGS else value for name, value in own.items()}
 
 
 class OpenRouterRouteMixin:

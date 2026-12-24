@@ -9,11 +9,13 @@ Re-exported unchanged from ``pyutilz.llm.openrouter_provider``.
 
 from __future__ import annotations
 
+import copy
 import logging
+import math
 import os
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
-from typing import Any
+from concurrent.futures import Future, ThreadPoolExecutor, as_completed
+from typing import Any, Callable, Mapping
 
 httpx: Any
 try:
@@ -22,7 +24,12 @@ except ImportError:  # optional extra 'llm': absent in a core-only install
     httpx = None
 
 from pyutilz.llm.config import clean_api_key
+from pyutilz.core.env_number import finite_float
+from pyutilz.llm._fetch_turns import forget_failures
+from pyutilz.llm._pricing import listed_price, listed_price_per_1m
+from pyutilz.llm._tls import tls_context
 from pyutilz.llm.openrouter_provider._catalogue import _fetch_models_catalogue, _pkg
+from pyutilz.llm.openrouter_provider._endpoint_prices import clear_endpoint_cache
 
 logger = logging.getLogger(__name__)
 
@@ -34,16 +41,19 @@ logger = logging.getLogger(__name__)
 
 
 def clear_openrouter_caches(*, models: bool = True, health: bool = True) -> None:
-    """Manually clear in-process caches for the OR catalogue and/or health.
+    """Forget what OpenRouter said, so that the next call asks again.
 
-    Useful for tests or long-running services that want to force a refresh
-    on next call. ``list_openrouter_models(refresh=True)`` already drops
-    the catalogue cache; this exists primarily for the health side, which
-    has no other knob besides waiting out the TTL.
+    To renew the catalogue without a time in which there is none, call ``list_openrouter_models(refresh=True)``: it keeps the present one until the new one is
+    there. For the health there is no other way besides waiting out the TTL.
+
+    Args:
+        models: the catalogue, the prices of Claude models that were taken from it, and the endpoint prices of every model.
+        health: the health of every model.
     """
     if models:
-        with _pkg()._MODELS_LOCK:
-            _pkg()._MODELS_CATALOGUE = None
+        _pkg()._MODELS_CATALOGUE = None
+        clear_endpoint_cache()
+        forget_failures()
     if health:
         with _pkg()._HEALTH_CACHE_LOCK:
             _pkg()._HEALTH_CACHE.clear()
@@ -131,64 +141,27 @@ def _fetch_endpoints_for_model(
     data = payload.get("data") or {}
     return data.get("endpoints") or []
 
-_UPTIME_FIELDS = ("uptime_last_5m", "uptime_last_30m", "uptime_last_1d")
 
+def _normalize_uptime(value: Any) -> float | None:
+    """An uptime of OpenRouter as a fraction from 0 to 1, None when there is none.
 
-def _uptime_payload_is_percentage(endpoints: list[dict[str, Any]]) -> bool:
-    """Decide whether one /endpoints payload reports uptime as 0-100 percentages.
-
-    The shape is a property of the RESPONSE, not of an individual value: at exactly 1.0 the two
-    shapes are indistinguishable, and resolving that per value (``v / 100 if v > 1 else v``) read
-    a genuine 1% uptime -- a nearly-dead backend -- as 100%, so is_model_healthy(min_uptime=0.99)
-    passed it and traffic kept being routed there. Any value above 1.0 anywhere in the payload
-    settles it for every value in the payload.
+    The API gives a percentage (99.806), and null for a time with too little traffic to tell. A small number is a small percentage too: 0.8 is a route that is
+    as good as dead, not one with 80 %. A value outside of 0 to 100 is no percentage. It is logged and counts as none, because a division would hide that the
+    API has changed.
     """
-    for e in endpoints:
-        for field in _UPTIME_FIELDS:
-            try:
-                v = float(e.get(field))  # type: ignore[arg-type]  # non-numeric/None is exactly what the except below handles
-            except (TypeError, ValueError):
-                continue
-            if v > 1.0:
-                return True
-    return False
-
-
-def _normalize_uptime(value: Any, is_percentage: bool = True) -> float | None:
-    """Coerce uptime to 0-1 fraction.
-
-    OpenRouter's live response sometimes returns uptime as a 0-100
-    percentage (e.g. 99.806 for 99.806% uptime) AND sometimes as a
-    0-1 fraction (e.g. 0.998). Both shapes appear in the wild.
-    Normalise to fraction so downstream code can compare against
-    a 0-1 ``min_uptime`` argument consistently.
-
-    ``is_percentage`` says which shape THIS payload uses; callers get it from
-    :func:`_uptime_payload_is_percentage` rather than guessing per value, because 1.0 is
-    ambiguous and guessing resolved it in the unsafe direction (1% read as 100%).
-
-    Values outside ``[0, 100]`` are treated as malformed (logged and
-    coerced to ``None``) — silently dividing 1.5 down to 0.015 hides
-    upstream schema drift.
-
-    Returns None on missing / non-numeric / out-of-range input.
-    """
-    if value is None:
+    uptime = finite_float(value)
+    if uptime is None:
+        if value is not None:
+            logger.debug("OpenRouter gives an uptime that is no number: %r", value)
         return None
-    try:
-        v = float(value)
-    except (TypeError, ValueError) as exc:
-        logger.debug("_normalize_uptime: uptime is not numeric: %s: %s", type(exc).__name__, exc)
-        return None
-    if v < 0.0 or v > 100.0:
+    if uptime < 0.0 or uptime > 100.0:
         logger.warning(
             "OpenRouter uptime out of expected [0, 100] range: %r; treating as None.",
             value,
         )
         return None
-    if not is_percentage:
-        return v
-    return v / 100.0
+    return uptime / 100.0
+
 
 def _summarize_endpoints(endpoints: list[dict[str, Any]]) -> dict[str, Any]:
     """Normalize the per-endpoint payload + compute best-of aggregates.
@@ -197,10 +170,7 @@ def _summarize_endpoints(endpoints: list[dict[str, Any]]) -> dict[str, Any]:
     chase OR's snake_case-with-suffix conventions: ``uptime_last_30m`` →
     ``uptime_30m``, ``latency_last_30m.p50`` → ``latency_p50_ms``, etc.
 
-    Uptime fields are normalised to 0-1 fractions via ``_normalize_uptime``
-    — the live API has been observed serving both 0-1 fractions and
-    0-100 percentages; this normalises to the documented fraction shape
-    so downstream filters using ``min_uptime`` (0-1) work consistently.
+    Uptimes become fractions from 0 to 1, the shape of ``min_uptime``, see ``_normalize_uptime``.
 
     Best-of aggregates pick the most favourable value across all upstreams
     for the model — useful as a single sortable metric per row:
@@ -216,8 +186,6 @@ def _summarize_endpoints(endpoints: list[dict[str, Any]]) -> dict[str, Any]:
             "best_throughput_p50_tps": None,
         }
 
-    # Decided once for the whole payload, not per value -- see _uptime_payload_is_percentage.
-    is_percentage = _uptime_payload_is_percentage(endpoints)
     norm: list[dict[str, Any]] = []
     for e in endpoints:
         latency = e.get("latency_last_30m") or {}
@@ -226,9 +194,9 @@ def _summarize_endpoints(endpoints: list[dict[str, Any]]) -> dict[str, Any]:
             "provider_name": e.get("provider_name"),
             "name": e.get("name"),
             "status": e.get("status"),
-            "uptime_5m": _normalize_uptime(e.get("uptime_last_5m"), is_percentage),
-            "uptime_30m": _normalize_uptime(e.get("uptime_last_30m"), is_percentage),
-            "uptime_1d": _normalize_uptime(e.get("uptime_last_1d"), is_percentage),
+            "uptime_5m": _normalize_uptime(e.get("uptime_last_5m")),
+            "uptime_30m": _normalize_uptime(e.get("uptime_last_30m")),
+            "uptime_1d": _normalize_uptime(e.get("uptime_last_1d")),
             "latency_p50_ms": latency.get("p50"),
             # `or`, not a None-check: a genuinely-0ms p95 would otherwise fall through to p90.
             "latency_p95_ms": latency.get("p95") if latency.get("p95") is not None else latency.get("p90"),
@@ -253,6 +221,31 @@ def _summarize_endpoints(endpoints: list[dict[str, Any]]) -> dict[str, Any]:
         "best_latency_p50_ms": _best("latency_p50_ms", min),
         "best_throughput_p50_tps": _best("throughput_p50_tps", max),
     }
+
+
+def _known_uptime(health: Mapping[str, Any]) -> float | None:
+    """The best uptime of a model over the last 30 minutes, else over the last day, else over the last 5 minutes; None when none was measured.
+
+    OpenRouter measures it only while there is enough traffic, so a model that few people use often has no value for the last 30 minutes.
+    """
+    best = health.get("best_uptime_30m")
+    if best is not None:
+        return float(best)
+    for window in ("uptime_1d", "uptime_5m"):
+        measured = [e[window] for e in health.get("endpoints") or () if e.get(window) is not None]
+        if measured:
+            return float(max(measured))
+    return None
+
+
+def reaches_uptime(health: Mapping[str, Any], min_uptime: float) -> bool | None:
+    """Whether the best route of a model has an uptime of ``min_uptime`` or more; None when nobody can say, because no uptime was measured."""
+    if health.get("endpoints") == []:
+        return False  # nobody serves the model
+    if min_uptime <= 0:
+        return True
+    uptime = _known_uptime(health)
+    return None if uptime is None else uptime >= min_uptime
 
 
 def _split_cached_rows(rows: list[dict[str, Any]], health_ttl_seconds: float, now: float) -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]]]:
@@ -290,29 +283,28 @@ def _fetch_fresh_health(to_fetch: list[dict[str, Any]], api_key: str, max_worker
     # to DEBUG; one aggregated WARNING is emitted after the fan-out completes.
     failures: list[tuple[str, BaseException]] = []
     with httpx.Client(
-        timeout=timeout, headers=client_headers, limits=limits,
+        timeout=timeout, headers=client_headers, limits=limits, verify=tls_context(),
     ) as client:
         with ThreadPoolExecutor(max_workers=max_workers) as ex:
-            futs = {
-                ex.submit(
-                    _fetch_endpoints_for_model,
-                    r.get("id", ""), None, timeout, client,
-                ): r
-                for r in to_fetch
-            }
-            for fut in as_completed(futs):
-                row = futs[fut]
-                mid = row.get("id", "")
-                try:
-                    endpoints = fut.result()
-                except Exception as exc:
-                    logger.debug(
-                        "Health check failed for %s (%s); excluding from results.",
-                        mid, exc,
-                    )
-                    failures.append((mid, exc))
-                    continue
-                fresh_health[mid] = _summarize_endpoints(endpoints)
+            futs: dict[Future[list[dict[str, Any]]], dict[str, Any]] = {}
+            try:
+                for r in to_fetch:
+                    futs[ex.submit(_fetch_endpoints_for_model, r.get("id", ""), None, timeout, client)] = r
+                for fut in as_completed(futs):
+                    row = futs[fut]
+                    mid = row.get("id", "")
+                    try:
+                        fresh_health[mid] = _summarize_endpoints(fut.result())
+                    except Exception as exc:
+                        logger.debug(
+                            "Health check failed for %s (%s); excluding from results.",
+                            mid, exc,
+                        )
+                        failures.append((mid, exc))
+            finally:
+                # The pool waits at its end for everything it was given. After Ctrl+C that is only the few requests under way, not the hundreds behind them.
+                for fut in futs:
+                    fut.cancel()
 
     if failures:
         example_mid, example_exc = failures[0]
@@ -348,8 +340,8 @@ def _enrich_with_health(
     timeout: float,
     health_ttl_seconds: float,
 ) -> list[dict[str, Any]]:
-    """Concurrently fetch /endpoints for each row, attach ``health``,
-    and drop rows where ``best_uptime_30m`` < ``min_uptime`` or fetch failed.
+    """Concurrently fetch /endpoints for each row, attach ``health``, and drop the rows
+    that do not reach ``min_uptime`` (see ``reaches_uptime``) or whose fetch failed.
 
     Three perf optimisations vs. the naive "spawn 300 httpx.get calls":
 
@@ -387,99 +379,84 @@ def _enrich_with_health(
             _write_health_cache(fresh_health)
 
     # ── Stage 2c: combine + filter by min_uptime ────────────────────
+    unmeasured: list[str] = []
     for r in rows:
         mid = r.get("id", "")
         health = cached_health.get(mid) or fresh_health.get(mid)
         if health is None:
             continue
-        uptime = health.get("best_uptime_30m")
-        if uptime is None or uptime < min_uptime:
+        verdict = reaches_uptime(health, min_uptime)
+        if verdict is None:
+            unmeasured.append(mid)
+        if not verdict:
             continue
         # Don't mutate the cached catalogue entry — copy first.
         enriched = dict(r)
         enriched["health"] = health
         out.append(enriched)
+    if unmeasured:
+        logger.info(
+            "OpenRouter has measured no uptime for %d of %d models, e.g. %s. They are left out; min_uptime=0 keeps them.",
+            len(unmeasured), len(rows), unmeasured[0],
+        )  # fmt: skip
     return out
 
-def _price_per_1m(r: dict, pricing_key: str) -> float:
-    """Return `r`'s ``pricing_key`` price per 1M tokens (USD), or infinity if the pricing
-    field is missing/unparsable.
 
-    2026-08-02 near-duplicate-function-body finding: the input/output price lookups
-    independently duplicated this parse-and-scale step, differing only in which pricing
-    key ("prompt" vs "completion") they read.
-    """
-    try:
-        return float((r.get("pricing") or {}).get(pricing_key, "0") or "0") * 1_000_000
-    except (TypeError, ValueError) as exc:
-        logger.warning("_price_per_1m: pricing is not numeric, endpoint ranked as infinitely expensive: %s: %s", type(exc).__name__, exc)
-        return float("inf")
+def _price_per_1m(r: Mapping[str, Any], pricing_key: str) -> float:
+    """The price ``pricing_key`` of row ``r`` in USD per million tokens, or infinity when the listing names none: an unknown price is under no limit."""
+    price = listed_price_per_1m((r.get("pricing") or {}).get(pricing_key))
+    return math.inf if price is None else price
 
 
-def _metric_raw(r: dict, field: str) -> float | int | str:
-    """Raw (non-negated) value of `field` on row `r` - shared by the `sort_by` ordering key
-    and the `group_by_provider` per-provider ranking step, so the two can never drift on what a
-    field name means (2026-08-08: extracted from `sort_by`'s own `_key`, which used to be the only
-    caller of this field-name -> value mapping)."""
-    pricing = r.get("pricing") or {}
-    try:
-        in_price = float(pricing.get("prompt", "0") or "0")
-        out_price = float(pricing.get("completion", "0") or "0")
-    except (TypeError, ValueError):
-        in_price = out_price = float("inf")
-    ctx = r.get("context_length") or 0
-    health = r.get("health") or {}
-    # `or`, not a None-check, would treat a genuinely-fastest 0ms latency as "missing" and sort it
-    # to the end -- the opposite of the intended behaviour, which only applies to an ACTUALLY
-    # missing measurement.
-    raw_latency = health.get("best_latency_p50_ms")
-    latency: float = float(raw_latency) if raw_latency is not None else float("inf")
-    values: dict[str, float | int | str] = {
-        "input_price": in_price,
-        "output_price": out_price,
-        "context": int(ctx),
-        "name": str(r.get("id", "")),
-        # Stage-2 metrics. Missing health -> lowest-priority raw value (0.0), same "sorts to the
-        # end under a descending rank" intent `sort_by`'s own comment states, just expressed as a
-        # raw magnitude here instead of a pre-negated one.
-        "uptime": float(health.get("best_uptime_30m") or 0.0),
-        "latency": latency,
-        "throughput": float(health.get("best_throughput_p50_tps") or 0.0),
-    }
-    return values.get(field, str(r.get("id", "")))
+#: What ``sort_by`` and ``group_sort_by`` can name, and how a row's value is read: None where it is not known.
+_METRICS: dict[str, Callable[[Mapping[str, Any]], float | str | None]] = {
+    "input_price": lambda r: listed_price((r.get("pricing") or {}).get("prompt")),
+    "output_price": lambda r: listed_price((r.get("pricing") or {}).get("completion")),
+    "context": lambda r: finite_float(r.get("context_length")),
+    "name": lambda r: str(r.get("id", "")),
+    # From the health of the model, so not known without it.
+    "uptime": lambda r: _known_uptime(r.get("health") or {}),
+    "latency": lambda r: finite_float((r.get("health") or {}).get("best_latency_p50_ms")),
+    "throughput": lambda r: finite_float((r.get("health") or {}).get("best_throughput_p50_tps")),
+}
+#: The metrics of which more is better: ``sort_by`` puts the highest value first.
+_HIGHEST_FIRST = frozenset({"context", "uptime", "throughput"})
 
 
-def _top_rows_per_provider(rows: list[dict], group_by_provider: int, group_sort_by: str, group_sort_desc: bool) -> list[dict]:
+def _check_metric(option: str, name: str) -> None:
+    """Raise ValueError when ``name``, the value of ``option``, is no metric. A typo would otherwise give a list in some other order."""
+    if name not in _METRICS:
+        raise ValueError(f"list_openrouter_models: {option}={name!r} is no metric, the ones to choose from are {', '.join(_METRICS)}")
+
+
+def _ranked(rows: list[dict[str, Any]], metric: str, *, highest_first: bool) -> list[dict[str, Any]]:
+    """``rows`` in the order of ``metric``. Those for which it is not known come after the others in both directions, by their ids."""
+    known: list[tuple[Any, dict[str, Any]]] = []
+    unknown: list[dict[str, Any]] = []
+    for r in rows:
+        value = _METRICS[metric](r)
+        if value is None:
+            unknown.append(r)
+        else:
+            known.append((value, r))
+    known.sort(key=lambda pair: pair[0], reverse=highest_first)
+    unknown.sort(key=lambda r: str(r.get("id", "")))
+    return [r for _, r in known] + unknown
+
+
+def _top_rows_per_provider(rows: list[dict[str, Any]], group_by_provider: int, group_sort_by: str, group_sort_desc: bool) -> list[dict[str, Any]]:
     """Keep at most ``group_by_provider`` rows per provider, ranked by ``group_sort_by``; a pure filter."""
     # Groups by the `id` substring before its first "/" (e.g. "openai" for "openai/gpt-5-mini").
     # Ranks each provider's rows independently by `group_sort_by`/`group_sort_desc`, keeps at most
     # `group_by_provider` of them, then flattens - a pure FILTER step, so the final `sort_by` block
     # still controls the returned list's overall order.
-    grouped: dict[str, list[dict]] = {}
+    grouped: dict[str, list[dict[str, Any]]] = {}
     for r in rows:
         grouped.setdefault(str(r.get("id", "")).split("/", 1)[0], []).append(r)
-    survivors: list[dict] = []
+    survivors: list[dict[str, Any]] = []
     for provider_rows in grouped.values():
-        provider_rows.sort(key=lambda r: _metric_raw(r, group_sort_by), reverse=group_sort_desc)
-        survivors.extend(provider_rows[:group_by_provider])
+        survivors.extend(_ranked(provider_rows, group_sort_by, highest_first=group_sort_desc)[:group_by_provider])
     return survivors
-
-
-def _sort_rows(rows: list[dict], sort_by: str) -> None:
-    """Sort ``rows`` in place by the ``sort_by`` metric, highest-first for context/uptime/throughput."""
-    # `context`/`uptime`/`throughput` want their HIGHEST value first under a plain ascending sort,
-    # so those three (and only those three) get negated here - `_metric_raw` itself stays
-    # direction-agnostic so `group_by_provider` above can pick its own direction per call.
-    _descending_by_default = {"context", "uptime", "throughput"}
-
-    def _key(r: dict) -> float | int | str:
-        """Sort key for row `r` under the enclosing `sort_by` field - `_metric_raw`'s raw value,
-        negated for the three fields whose most-useful default is descending."""
-        value = _metric_raw(r, sort_by)
-        if sort_by in _descending_by_default and isinstance(value, (int, float)):
-            return -value
-        return value
-    rows.sort(key=_key)
 
 
 def list_openrouter_models(
@@ -508,9 +485,8 @@ def list_openrouter_models(
 
     **Stage 2 — live health enrichment (when ``return_only_healthy=True``)**:
     fetches /api/v1/models/{id}/endpoints in parallel for every row that
-    passed Stage 1, drops rows whose best-upstream uptime over the last
-    30 minutes is below ``min_uptime``, and attaches a ``health`` dict to
-    each survivor:
+    passed Stage 1, drops rows whose best upstream has an uptime below
+    ``min_uptime``, and attaches a ``health`` dict to each survivor:
 
         row["health"] = {
             "endpoints": [
@@ -534,14 +510,19 @@ def list_openrouter_models(
     output (matches old behaviour for backward compat).
 
     Args:
-        refresh: Drop the in-process catalogue cache and re-fetch from /models.
+        refresh: Fetch the catalogue from /models even when the present one is
+            fresh. If that fails the present one stays in use. In a running
+            event loop it is not fetched (a warning says so): do it in a thread.
         sort_by: ``"input_price"`` / ``"output_price"`` / ``"context"`` /
             ``"name"`` (Stage-1 metrics, always available); or
             ``"uptime"`` / ``"latency"`` / ``"throughput"`` (Stage-2,
-            requires ``return_only_healthy=True`` — silently falls back
-            to ``"name"`` ordering otherwise).
+            from the ``health`` that ``return_only_healthy=True`` attaches).
+            Context, uptime and throughput start with the highest value.
+            Models for which the metric is not known come last, by name.
         name_contains: Substring filter on ``id`` (case-insensitive).
         max_input_per_1m: Filter to models with input price <= this USD/1M.
+            A model without a known price, such as the router
+            ``openrouter/auto``, does not pass.
         max_output_per_1m: Filter to models with output price <= this USD/1M.
             Set both ``max_input_per_1m`` and ``max_output_per_1m`` to drop
             expensive models BEFORE Stage 2 fires its per-model HTTP calls
@@ -550,8 +531,11 @@ def list_openrouter_models(
             filter. Default ``True`` because routing through a degraded
             upstream is the most common silent failure mode of meta-providers.
             Set ``False`` to skip the per-model HTTP call entirely.
-        min_uptime: Minimum ``best_uptime_30m`` (0.0-1.0) for a row to
-            survive Stage 2. Default 0.95.
+        min_uptime: Minimum uptime (0.0-1.0) for a row to survive Stage 2:
+            the ``best_uptime_30m``, and for a model with too little traffic
+            to have one the best uptime of the last day, else of the last 5
+            minutes. A model without any of them is dropped, unless this is 0.
+            Default 0.95.
         api_key: Override env-resolved key for the /endpoints calls.
         max_workers: ThreadPoolExecutor size for Stage 2 concurrent fetch.
             Default 8. Above 16 we observed 408 timeouts from OR's edge.
@@ -582,7 +566,11 @@ def list_openrouter_models(
             ``group_by_provider`` is falsy.
 
     Returns:
-        List of dicts. Empty on catalogue fetch failure.
+        List of dicts, which are the caller's own to change. Empty while no
+        catalogue could be fetched.
+
+    Raises:
+        ValueError: ``sort_by`` or ``group_sort_by`` names no metric.
 
     Example:
         >>> # cheapest healthy Claude variant under $1/1M input
@@ -605,11 +593,12 @@ def list_openrouter_models(
         ...     sort_by="output_price",
         ... )
     """
-    if refresh:
-        with _pkg()._MODELS_LOCK:
-            _pkg()._MODELS_CATALOGUE = None
-    catalogue = _fetch_models_catalogue()
-    rows = list(catalogue.values())
+    if sort_by:
+        _check_metric("sort_by", sort_by)
+    per_provider = 0 if group_by_provider is None else group_by_provider
+    if per_provider:
+        _check_metric("group_sort_by", group_sort_by)
+    rows = list(_fetch_models_catalogue(refresh=refresh).values())
 
     if name_contains:
         needle = name_contains.lower()
@@ -634,9 +623,10 @@ def list_openrouter_models(
                 rows, key, min_uptime, max_workers, timeout, health_ttl_seconds,
             )
 
-    if group_by_provider:
-        rows = _top_rows_per_provider(rows, group_by_provider, group_sort_by, group_sort_desc)
+    if per_provider:
+        rows = _top_rows_per_provider(rows, per_provider, group_sort_by, group_sort_desc)
 
     if sort_by:
-        _sort_rows(rows, sort_by)
-    return rows
+        rows = _ranked(rows, sort_by, highest_first=sort_by in _HIGHEST_FIRST)
+    # The rows belong to the caches that every price and limit is read from, down to the last nested dict.
+    return copy.deepcopy(rows)

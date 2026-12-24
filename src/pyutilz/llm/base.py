@@ -12,7 +12,7 @@ from typing import Any, AsyncIterator
 
 from pyutilz.core import jsonlib
 from pyutilz.llm import _progress
-from pyutilz.dev.logginglib import ONCE, log_throttle
+from pyutilz.core._log_throttle import ONCE, log_throttle
 from pyutilz.llm._client_errors import raise_provider_error, status_of
 from pyutilz.llm.exceptions import (
     JSONParsingError,

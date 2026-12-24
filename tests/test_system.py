@@ -1,7 +1,7 @@
 """Tests for system.py - Phase 2 refactoring
 
 Tests cover:
-- Command injection fix (shell=True removed from Mac UUID extraction)
+- Command injection fix (no shell in the Mac UUID extraction)
 - Tracemalloc resource leak fix (always call tracemalloc.stop())
 - Platform compatibility (wintypes import guarded)
 """
@@ -9,84 +9,27 @@ Tests cover:
 import pytest
 import tracemalloc
 
-# The OS-probe binaries are resolved to an absolute path via `_resolve_binary()` (shutil.which per
-# PATH entry) before being spawned, so a planted executable in the process's current directory can
-# never win -- see its docstring. That resolution is a different concern from the output parsing
-# these tests exercise, and most of the probed binaries (lscpu, ioreg, getprop, pylspci) do not
-# exist on every OS this suite runs on, so it is stubbed to an identity here in all three modules
-# that call it.
-@pytest.fixture(autouse=True)
-def _stub_binary_resolution(monkeypatch):
-    for module in ("probing", "sysinfo", "fsutils"):
-        monkeypatch.setattr(f"pyutilz.system.system.{module}._resolve_binary", lambda name: name, raising=False)
+from tests.probe_support import FakePrograms
 
 
 class TestGetSystemInfo:
     """Test get_system_info function - command injection fix"""
 
-    def test_no_shell_true_in_mac_uuid_extraction(self, monkeypatch):
-        """The macOS UUID probe chains ioreg|grep through pipes, never through a shell.
+    def test_no_shell_in_the_question_for_the_uuid_of_a_mac(self, monkeypatch):
+        """ioreg is started once, with a list of arguments and by its full path; no shell and no grep behind it.
 
-        Behavioural replacement for an ``inspect.getsource()`` walk. That walk was doubly
-        broken: every assertion sat inside ``if in_mac_section:``, and ``in_mac_section`` was
-        only ever set by a line containing ``current_system == "Mac"`` -- but the source says
-        ``current_system == "Darwin"`` (``platform.system()`` never returns "Mac"), so the flag
-        stayed False and NOT ONE assertion ever ran. Here the Darwin branch is actually
-        executed with ``subprocess.Popen`` stubbed, and the recorded calls asserted directly.
+        Behavioural replacement for an ``inspect.getsource()`` walk that never ran a single assertion: it looked for ``current_system == "Mac"``, and
+        ``platform.system()`` calls macOS "Darwin". The keyword arguments of the start are checked in ``tests/core/test_programs.py``.
         """
-        import subprocess as _subprocess
-
         from pyutilz.system.system import sysinfo as sysinfo_mod
 
-        calls = []
-
-        class _FakeStdout:
-            def close(self):
-                pass
-
-        real_popen = _subprocess.Popen
-
-        class _FakePopen:
-            # Only the two probe binaries are intercepted: `subprocess` is a shared stdlib
-            # module, and `platform.platform()` (called from get_os_info earlier in the same
-            # get_system_info run) spawns its own child on Windows.
-            def __new__(cls, args, **kwargs):
-                if not (isinstance(args, (list, tuple)) and args and args[0] in ("ioreg", "grep")):
-                    return real_popen(args, **kwargs)
-                return super().__new__(cls)
-
-            def __init__(self, args, **kwargs):
-                calls.append((args, kwargs))
-                self.stdout = _FakeStdout()
-
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *exc):
-                return False
-
-            def communicate(self):
-                return (b'"IOPlatformUUID" = "AAAA-BBBB-CCCC"\n', b"")
-
+        programs = FakePrograms(monkeypatch)
+        programs.install("ioreg", '+-o J314sAP  <class IOPlatformExpertDevice>\n    "IOPlatformUUID" = "AAAA-BBBB-CCCC"\n    "IOPlatformSerialNumber" = "X1"\n')
         monkeypatch.setattr(sysinfo_mod.platform, "system", lambda: "Darwin")
-        monkeypatch.setattr(sysinfo_mod.subprocess, "Popen", _FakePopen)
 
-        info = sysinfo_mod.get_system_info(return_os_info=True, return_sensitive_info=True)
+        info = sysinfo_mod.get_system_info(return_sensitive_info=True)
 
-        assert len(calls) == 2, f"expected the ioreg|grep pair, got {calls!r}"
-        (ioreg_args, ioreg_kwargs), (grep_args, grep_kwargs) = calls
-
-        # argv passed as a LIST (no shell word-splitting), and shell= never enabled anywhere.
-        assert ioreg_args == ["ioreg", "-rd1", "-c", "IOPlatformExpertDevice"]
-        assert grep_args == ["grep", "-E", "(UUID)"]
-        for _args, kwargs in calls:
-            assert kwargs.get("shell", False) is False, "shell=True reintroduces the command-injection hole this fix closed"
-
-        # The pipeline is wired process-to-process, not through a shell pipe character.
-        assert ioreg_kwargs.get("stdout") is _subprocess.PIPE
-        assert isinstance(grep_kwargs.get("stdin"), _FakeStdout), "grep must read ioreg's stdout handle directly"
-        assert grep_kwargs.get("stdout") is _subprocess.PIPE
-
+        assert programs.started == [["ioreg", "-rd1", "-c", "IOPlatformExpertDevice"]]
         # And the parsed UUID really lands in the fields distributed.py requires.
         assert info["os_machine_guid"] == "AAAA-BBBB-CCCC"
         assert info["os_serial"] == "AAAA-BBBB-CCCC"
@@ -215,11 +158,9 @@ class TestGetCpuUsage:
         assert 0 <= usage <= 100
 
     def test_psutil_cpu_percent_called_correctly(self, monkeypatch):
-        """get_system_info asks psutil for BOTH the aggregate and the per-core CPU load.
+        """The load of the CPU is that of its threads, measured once over a time of its own.
 
-        Behavioural replacement for ``assert "cpu_percent" in inspect.getsource(...)``, which a
-        mere comment mentioning the name satisfied. The stubbed psutil returns distinguishable
-        values so the mapping into the returned dict is pinned too.
+        Two calls without an interval compared with whatever moment psutil was asked before, and the first one of a process answered 0.0.
         """
         pytest.importorskip("psutil")
 
@@ -227,17 +168,19 @@ class TestGetCpuUsage:
 
         calls = []
 
-        def fake_cpu_percent(percpu=False):
-            calls.append(percpu)
-            return [11.0, 12.0] if percpu else 42.5
+        def fake_cpu_percent(interval=None, percpu=False):
+            calls.append((interval, percpu))
+            return [11.0, 14.0]
 
         monkeypatch.setattr(sysinfo_mod.psutil, "cpu_percent", fake_cpu_percent)
 
         info = sysinfo_mod.get_system_info(return_usage_stats=True)
 
-        assert sorted(calls) == [False, True], f"expected one aggregate and one per-core query, got {calls!r}"
-        assert info["cpu_current_load_percent"] == 42.5
-        assert info["cpu_current_threads_load_percents"] == [11.0, 12.0]
+        ((interval, percpu),) = calls
+        assert interval >= 0.1, "shorter measurements mean nothing, says psutil's documentation"
+        assert percpu
+        assert info["cpu_current_load_percent"] == 12.5
+        assert info["cpu_current_threads_load_percents"] == [11.0, 14.0]
 
     def test_usage_stats_survive_a_platform_without_cpu_freq(self, monkeypatch):
         """Missing psutil.cpu_freq must cost only the frequency fields, not the whole result.
@@ -252,21 +195,13 @@ class TestGetCpuUsage:
         from pyutilz.system.system import sysinfo as sysinfo_mod
 
         monkeypatch.delattr(sysinfo_mod.psutil, "cpu_freq", raising=False)
-
-        calls = []
-
-        def fake_cpu_percent(percpu=False):
-            calls.append(percpu)
-            return [11.0, 12.0] if percpu else 42.5
-
-        monkeypatch.setattr(sysinfo_mod.psutil, "cpu_percent", fake_cpu_percent)
+        monkeypatch.setattr(sysinfo_mod.psutil, "cpu_percent", lambda interval=None, percpu=False: [11.0, 14.0])
 
         info = sysinfo_mod.get_system_info(return_usage_stats=True)
 
-        assert sorted(calls) == [False, True], f"expected one aggregate and one per-core query, got {calls!r}"
-        assert info["cpu_current_load_percent"] == 42.5
-        assert info["cpu_current_threads_load_percents"] == [11.0, 12.0]
-        assert info["cpu_current_frequency_hz"] is None, "an unmeasurable frequency must be reported as unknown, not fabricated"
+        assert info["cpu_current_load_percent"] == 12.5
+        assert info["cpu_current_threads_load_percents"] == [11.0, 14.0]
+        assert info["cpu_current_frequency_mhz"] is None, "an unmeasurable frequency must be reported as unknown, not fabricated"
         assert "ram_free_gb" in info
 
 
@@ -584,12 +519,13 @@ class TestSystemSubpackageFacade:
         assert ensure_dir_exists is deep_edx
 
     def test_public_surface_size_unchanged(self):
-        # The pre-split monolith exposed 85 public names, three of which were
-        # merely leaked module-level imports (unused stdlib/helpers re-exported
-        # via ``import *`` with no ``__all__``). Those 3 leaks were removed as an
-        # F401 cleanup, leaving 82 real public names. This pins the current
+        # The pre-split monolith exposed 85 public names, four of which were
+        # merely leaked module-level imports (stdlib/helpers re-exported
+        # via ``import *`` with no ``__all__``): three were removed as an
+        # F401 cleanup, and ``find_between`` of pyutilz.text.strings went with
+        # its last use here, leaving 81 real public names. This pins the current
         # surface so a future accidental change is caught.
         from pyutilz.system import system as m
 
         public = [n for n in dir(m) if not n.startswith("_")]
-        assert len(public) == 82, f"public surface drifted: {len(public)}"
+        assert len(public) == 81, f"public surface drifted: {len(public)}"

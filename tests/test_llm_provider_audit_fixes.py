@@ -120,6 +120,7 @@ class TestAnthropicSessionCost:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.usefixtures("openrouter_lists_nothing")
 class TestAnthropicPricingFallback:
     def test_exact_match_short_circuits_no_warning(self, caplog):
         p = _make_anthropic()
@@ -467,6 +468,7 @@ class TestThinkingRequestField:
         p = self._openrouter()
         assert p._thinking_request_field(True) == {"reasoning": {"effort": "medium"}}
 
+    @pytest.mark.usefixtures("openrouter_lists_nothing")
     def test_openrouter_false_excludes(self):
         p = self._openrouter()
         # The contract moved again on 2026-09-02: "as little as possible" is not "none". Re-measured

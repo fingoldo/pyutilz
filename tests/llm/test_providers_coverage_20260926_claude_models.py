@@ -35,6 +35,7 @@ class TestProv2Prov3ModelTable:
         assert p.max_output_tokens == max_out
         assert p.context_window == ctx
 
+    @pytest.mark.usefixtures("openrouter_lists_nothing")
     def test_a_future_model_is_not_priced_from_a_legacy_prefix(self, caplog: pytest.LogCaptureFixture) -> None:
         assert resolve_claude_model("claude-opus-4-9") is None, "claude-opus-4 is a prefix of it, but not the same model"
         with caplog.at_level(logging.WARNING):

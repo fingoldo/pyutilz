@@ -27,7 +27,12 @@ Design (2026-10-03, research in ``audits/implemented/2026-09-26/provider_pricing
 
 from __future__ import annotations
 
+import logging
 from typing import NamedTuple, Optional, Tuple
+
+from pyutilz.core.env_number import finite_float
+
+logger = logging.getLogger(__name__)
 
 #: Anthropic's 1-hour cache-write price as a multiple of input (the 5-minute one, 1.25x, is ``Pricing.cache_write``).
 CACHE_WRITE_1H_MULT = 2.0
@@ -79,6 +84,27 @@ class Pricing(NamedTuple):
     cache_hit: Optional[float] = None
     cache_write: Optional[float] = None
     long_context: Optional[LongContextTier] = None
+
+
+def listed_price(raw: object) -> Optional[float]:
+    """A price out of the listing of a provider as a number, or None when the listing names none.
+
+    Listings write prices as text. One that is missing or empty is unknown, which is not the same as free, and OpenRouter gives ``"-1"`` to its routers, whose
+    price is that of the model they pick. ``nan`` and ``inf`` would pass ``float()``, and then spoil for good every sum they get into.
+    """
+    if raw is None or raw == "":
+        return None
+    price = finite_float(raw)
+    if price is None or price < 0:
+        logger.debug("A listing has %r where a price belongs, so the price is unknown", raw)
+        return None
+    return price
+
+
+def listed_price_per_1m(raw: object) -> Optional[float]:
+    """The listed price of one token (see :func:`listed_price`) as the price of a million tokens."""
+    price = listed_price(raw)
+    return None if price is None else price * 1_000_000
 
 
 def _split(pricing: Pricing, prompt_tokens: int, cache_read: int, cache_write: int) -> Tuple[int, int, int, float, float]:

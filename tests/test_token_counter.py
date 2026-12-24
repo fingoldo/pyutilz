@@ -155,6 +155,7 @@ class TestWhichEncodingCounts:
         assert tiktoken.asked == ["vendor/other", "cl100k_base"]
         assert caplog.text == ""
 
+    @pytest.mark.live  # downloads the encoding where tiktoken has not kept it yet
     def test_the_published_encoding_gives_its_own_count(self):
         real = pytest.importorskip("tiktoken")
         text = "The quick brown fox jumps over the lazy dog, 12345."

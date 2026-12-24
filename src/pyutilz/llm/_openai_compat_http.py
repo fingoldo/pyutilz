@@ -20,6 +20,7 @@ except ImportError:  # optional extra 'llm': absent in a core-only install
     httpx = None
 
 from pyutilz.core import jsonlib
+from pyutilz.core.env_number import finite_float
 from pyutilz.llm._client_errors import is_transport_error
 from pyutilz.llm._retry import infinite_retry_kwargs, parse_retry_after, wait_honoring_retry_after  # noqa: F401 -- the last two are re-exported
 from pyutilz.llm.exceptions import (
@@ -101,6 +102,12 @@ _TRANSIENT_ERROR_WORDS: tuple[tuple[re.Pattern[str], int], ...] = (
 )
 
 
+def read_count(value: Any) -> int:
+    """A number of tokens, 0 when there is none to read: it must not cost the caller the answers beside it."""
+    number = finite_float(value)
+    return 0 if number is None else int(number)
+
+
 def error_object(payload: dict[str, Any]) -> dict[str, Any] | None:
     """The ``error`` of a parsed body in its documented form, a dict with ``message`` and maybe ``code``; None when the body carries none.
 
@@ -141,14 +148,15 @@ def error_status(error: dict[str, Any]) -> int:
 def raise_for_error_in_body(payload: dict[str, Any], request: httpx.Request, provider_name: str, partial_text: str = "") -> None:
     """Raise the error a 200 body or stream chunk carries; return when it carries none.
 
-    * An error beside choices (OpenRouter's mid-stream error event) raises :class:`LLMStreamInterruptedError` carrying ``partial_text``: the upstream had
-      started answering, so this is never an HTTP-level retry.
+    * An error beside choices (OpenRouter's mid-stream error event), or in the first of them, where OpenRouter puts it beside the part of an answer that was
+      not streamed, raises :class:`LLMStreamInterruptedError` carrying ``partial_text``: the upstream had started answering, so this is never an HTTP-level
+      retry.
     * An error alone that stands for a status of 400 or above raises ``httpx.HTTPStatusError`` with that status, so the shared policy retries 429/5xx and
       refuses 400/404 at once. String codes such as ``server_error`` map through :func:`error_code_status`; they used to become 0 and a non-retryable
       plain error.
     * Anything else raises ``LLMProviderError`` naming the message.
     """
-    error = error_object(payload)
+    error = error_object(payload) or error_object(first_choice(payload.get("choices")) or {})  # audit-exempt: default_via_or -- a boolean or a fallback for an empty value, both intended
     if error is None:
         return
     raw_code = error.get("code")
@@ -186,11 +194,11 @@ def reason_in_body(resp: Any) -> str:
 
 
 def reason_excerpt(resp: Any) -> str:
-    """:func:`reason_in_body` for an error or a log: one line, cut to a few hundred characters, secrets masked. A redirect without a text names its goal."""
-    text = reason_in_body(resp)
-    if not text.strip() and 300 <= resp.status_code < 400:
-        text = f"a redirect to {resp.headers.get('location')}"
-    return log_excerpt(text, _REASON_CHARS)
+    """:func:`reason_in_body` for an error or a log: one line, cut to a few hundred characters, secrets masked. For a redirect it is the goal of that."""
+    location = resp.headers.get("location") if 300 <= resp.status_code < 400 else None
+    if location:  # the page that comes with a redirect says no more than "Moved Permanently"
+        return log_excerpt(f"a redirect to {location}, which is not followed", _REASON_CHARS)
+    return log_excerpt(reason_in_body(resp), _REASON_CHARS)
 
 
 def refused_request_error(resp: Any, provider_name: str) -> LLMProviderError:

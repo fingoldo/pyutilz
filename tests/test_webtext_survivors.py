@@ -111,8 +111,11 @@ class TestMissedSpaceBetweenSentences:
         assert wt.fix_missed_space_between_sentences("$2.50") == "$2.50"
         assert wt.fix_missed_space_between_sentences("1.5") == "1.5"
 
-    def test_a_full_stop_before_a_digit_after_a_letter_is_split(self):
-        assert wt.fix_missed_space_between_sentences("a.1") == "a. 1"
+    def test_a_full_stop_before_a_digit_after_a_word_is_split(self):
+        assert wt.fix_missed_space_between_sentences("ended.1") == "ended. 1"
+
+    def test_a_single_letter_with_a_dot_is_an_abbreviation(self):
+        assert wt.fix_missed_space_between_sentences("a.1") == "a.1"
 
     def test_a_space_already_present_is_left_alone(self):
         assert wt.fix_missed_space_between_sentences("end. World") == "end. World"
@@ -124,7 +127,7 @@ class TestMissedSpaceBetweenSentences:
         assert wt.fix_missed_space_between_sentences("end.") == "end."
 
     def test_chained_sentences_are_each_split(self):
-        assert wt.fix_missed_space_between_sentences("x.y.z") == "x. y. z"
+        assert wt.fix_missed_space_between_sentences("one.two.Three") == "one. two. Three"
 
 
 class TestMergePunctuationSigns:

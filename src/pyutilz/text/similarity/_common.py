@@ -6,8 +6,9 @@ from __future__ import annotations
 # LOGGING
 # ----------------------------------------------------------------------------------------------------------------------------
 
-import unicodedata
 import logging
+import re
+import unicodedata
 
 # Pin the logger name to the historical flat-module path so log records keep the same channel after the split into a subpackage.
 logger = logging.getLogger("pyutilz.text.similarity")
@@ -17,13 +18,43 @@ logger = logging.getLogger("pyutilz.text.similarity")
 # ----------------------------------------------------------------------------------------------------------------------------
 
 
-levenshtein_distance: Any
+_jellyfish_distance: Any
 try:
-    from jellyfish import levenshtein_distance  # type: ignore[no-redef]
-except ImportError:  # optional extra 'nlp': absent in a core-only install
-    levenshtein_distance = None
+    from jellyfish import levenshtein_distance as _jellyfish_distance
+except ImportError:  # optional extra 'nlp': absent in a core-only install, the loop below does the work then
+    _jellyfish_distance = None
 from pyutilz.text.strings import strip_doubled_characters  # noqa: F401 -- re-exported for ``basics.py``
-from typing import Any, Optional  # re-exported for every submodule
+from typing import AbstractSet, Any, Optional, Union  # re-exported for every submodule
+
+# jellyfish counts what a reader sees as one character (a letter with its combining marks, an emoji sequence) as one
+# unit, and the numba kernel counts code points. For text of these characters alone the two counts are the same and
+# jellyfish is much the faster; everything else (Thai, Indic scripts, emoji) is counted here, code point by code point.
+_SEVERAL_CODE_POINTS_PER_CHARACTER_RE = re.compile(
+    r"[^\x20-\x7e\u00a0-\u02ff\u0370-\u0482\u048a-\u052f\u0531-\u0587\u05d0-\u05ea\u0620-\u064a\u1e00-\u1fff"
+    r"\u2010-\u2027\u3040-\u3098\u309b-\u30ff\u4e00-\u9fff\uac00-\ud7a3]"
+)
+
+
+def _levenshtein_by_code_points(a: str, b: str) -> int:
+    """The Levenshtein distance of *a* and *b*, one code point at a time."""
+    if a == b:
+        return 0
+    if len(a) < len(b):
+        a, b = b, a
+    previous = list(range(len(b) + 1))
+    for row, char in enumerate(a, 1):
+        current = [row]
+        for column, other in enumerate(b, 1):
+            current.append(min(previous[column] + 1, current[column - 1] + 1, previous[column - 1] + (char != other)))
+        previous = current
+    return previous[-1]
+
+
+def levenshtein_distance(a: str, b: str) -> int:
+    """The Levenshtein distance of *a* and *b* in code points, as the numba kernel counts it; works without jellyfish."""
+    if _jellyfish_distance is not None and not _SEVERAL_CODE_POINTS_PER_CHARACTER_RE.search(a) and not _SEVERAL_CODE_POINTS_PER_CHARACTER_RE.search(b):
+        return int(_jellyfish_distance(a, b))
+    return _levenshtein_by_code_points(a, b)
 
 # Above this many tokens per sentence, the O(w_min * N_a * N_b) greedy matching pass
 # (a full rescan of the similarity matrix for each of the w_min greedy picks, on top of the
@@ -47,7 +78,7 @@ def _check_word_coverage(
     min_word_similarity: float,
     required_coverage: Optional[float],
     required_matched_words: Optional[int],
-    stop_set: set,
+    stop_set: AbstractSet,
 ) -> bool:
     """True iff enough of `words`' non-stopword entries have an achieved match similarity
     (`matched_sims`, same length/order as `words`, 0.0 where a word went unmatched - always true for
@@ -58,7 +89,7 @@ def _check_word_coverage(
     coverage of. Both `required_matched_words` (absolute count) and `required_coverage` (fraction of
     content words) may be supplied together; both must pass.
     """
-    content_indices = [i for i, w in enumerate(words) if w not in stop_set]
+    content_indices = [i for i, w in enumerate(words) if _nfc(w) not in stop_set]
     if not content_indices:
         return True
     covered = sum(1 for i in content_indices if matched_sims[i] >= min_word_similarity)
@@ -67,6 +98,22 @@ def _check_word_coverage(
     if required_coverage is not None and covered / len(content_indices) < required_coverage:
         return False
     return True
+
+
+def _nfc(word: Any) -> Any:
+    """*word* in composed form (NFC); what is no string stays as it is."""
+    return unicodedata.normalize("NFC", word) if isinstance(word, str) else word
+
+
+class _StopSet(frozenset):
+    """A stop list that is already a set of NFC words."""
+
+
+def _stop_set(stop_words: Any) -> _StopSet:
+    """The stop list as a set of NFC words; build it once where it serves many sentences."""
+    if isinstance(stop_words, _StopSet):
+        return stop_words
+    return _StopSet(_nfc(word) for word in stop_words or ())
 
 
 def _nfc_words(words: list) -> list:
@@ -80,10 +127,10 @@ def _nfc_words(words: list) -> list:
     ``["cafe\u0301"]`` vs ``["caf\u00e9"]`` gave 0.775 pure-Python and 0.675 under numba.
     Normalizing BOTH sides to NFC makes the two paths see identical strings.
     """
-    return [unicodedata.normalize("NFC", w) if isinstance(w, str) else w for w in words]
+    return [_nfc(w) for w in words]
 
 
-def _strip_stop_words(words: list, stop_words: Optional[list]) -> list:
+def _strip_stop_words(words: list, stop_words: Optional[Union[list, frozenset]]) -> list:
     """`words` with every entry in `stop_words` removed, or `words` unchanged when that would empty the
     list (a sentence made entirely of stop words has nothing else to score against) or when `stop_words`
     is falsy.
@@ -98,8 +145,9 @@ def _strip_stop_words(words: list, stop_words: Optional[list]) -> list:
     API surface."""
     if not stop_words:
         return words
-    stop_set = set(stop_words)
-    filtered = [w for w in words if w not in stop_set]
+    stop_set = _stop_set(stop_words)
+    # Both sides composed: a stop word stored as a letter plus a combining mark did not equal the same word of the list.
+    filtered = [w for w in words if _nfc(w) not in stop_set]
     if not filtered:
         return words
     return filtered

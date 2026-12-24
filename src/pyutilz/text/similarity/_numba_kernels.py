@@ -402,9 +402,8 @@ if HAS_NUMBA:
         pos = 0
         for i, w in enumerate(words):
             offsets[i] = pos
-            # NFC before packing: the pure-Python reference measures distance with jellyfish, which treats
-            # a base character plus its combining marks as ONE unit, so an unnormalized NFD input scored
-            # differently on the two paths. See `_nfc_words` in `_common`.
+            # NFC before packing, as the pure-Python reference does (`_nfc_words` in `_common`): without it an NFD
+            # input (PDF extraction, macOS file names) scored differently on the two paths.
             chunk = np.frombuffer(unicodedata.normalize("NFC", w).encode("utf-32-le", errors="surrogatepass"), dtype="<u4").astype(np.int32)
             parts.append(chunk)
             pos += len(chunk)

@@ -12,20 +12,55 @@ logger = logging.getLogger(__name__)
 # Normal Imports
 # ----------------------------------------------------------------------------------------------------------------------------
 
+import re
 import psutil
 import threading
+import time
 from collections import deque
 
 import numpy as np
 
+from pyutilz.core._log_throttle import ONCE, log_throttle
+from pyutilz.system.gpu_dispatch import _gputil_to_cuda_ids
 from pyutilz.system.system import get_own_memory_usage, get_nvidia_smi_info
 from pyutilz.system.psutil_compat import get_cpu_freq_current_mhz, missing_psutil_functions
-from pyutilz.core.pythonlib import to_float
-from typing import Any as _Any, Deque as _Deque, Optional
+from typing import Any as _Any, Deque as _Deque, Dict as _Dict, List as _List, Optional, Tuple as _Tuple
 
 # Samples kept per series. At the default 1 Hz this is about 28 hours; older samples are dropped so a monitor that runs for
 # weeks no longer grows without bound. Statistics then cover the most recent max_samples samples.
 DEFAULT_MAX_SAMPLES = 100_000
+
+# Seconds that the first sample of a run covers. psutil's documentation asks for at least 0.1.
+_FIRST_CPU_INTERVAL_S = 0.1
+
+# The number at the start of a reading of nvidia-smi: "1024 MiB", "35 %", "99.01 W".
+_NUMBER = re.compile(r"\s*([+-]?\d+(?:\.\d+)?)")
+
+# Series of the monitor -> the places, as (block, field), in which nvidia-smi may give the reading of a GPU; the first one with a number counts. Newer drivers
+# have a block of its own for the power and tell the average from the value of the moment.
+_GPU_READINGS: _Dict[str, _Tuple[_Tuple[str, str], ...]] = {
+    "mean_gpu_ram_free": (("fb_memory_usage", "free"),),
+    "mean_gpu_ram_used": (("fb_memory_usage", "used"),),
+    "mean_gpu_clocks": (("clocks", "sm_clock"),),
+    "mean_gpu_utilizaton": (("utilization", "gpu_util"),),
+    "mean_gpu_power_draw": (
+        ("power_readings", "power_draw"),
+        ("gpu_power_readings", "power_draw"),
+        ("gpu_power_readings", "average_power_draw"),
+        ("gpu_power_readings", "instant_power_draw"),
+    ),
+    "mean_gpu_temp": (("temperature", "gpu_temp"),),
+}
+
+
+def _gpu_reading(gpu: dict, places: _Tuple[_Tuple[str, str], ...]) -> Optional[float]:
+    """The first number that the answer about one GPU holds in one of ``places``. None when the GPU does not report it: a zero would pass for a measurement."""
+    for block, field in places:
+        fields = gpu.get(block)
+        number = _NUMBER.match(str(fields.get(field))) if isinstance(fields, dict) else None
+        if number:
+            return float(number.group(1))
+    return None
 
 # ----------------------------------------------------------------------------------------------------------------------------
 # Hardware Utilization Monitor
@@ -53,7 +88,7 @@ class UtilizationMonitor:
 
     Args:
         sleep_interval_seconds: Sampling interval (default 1.0 second)
-        gpu_ids: List of GPU IDs to monitor (empty = all GPUs)
+        gpu_ids: The GPUs to monitor, by the numbers that CUDA gives them in this process (empty = all GPUs that nvidia-smi lists)
         max_samples: Maximum samples retained per series (default DEFAULT_MAX_SAMPLES); the oldest are dropped first.
     """
 
@@ -115,13 +150,20 @@ class UtilizationMonitor:
         self.stop_flag = threading.Event()
         self.thread = threading.Thread(target=self.query_utilization, daemon=True)
 
-    def query_utilization(self):
-        """Background thread function that monitors hardware utilization.
+    def query_utilization(self, stop_flag: Optional[threading.Event] = None) -> None:
+        """Background thread function that monitors hardware utilization, until ``stop_flag`` (the current one of the monitor by default) is set.
 
         Monitors CPU load %, clocks, RAM free/used.
         Also monitors per-GPU: load %, RAM free/used, temp, clocks, power draw.
+        A run takes at least one sample, however short it is.
         """
-        while not self.stop_flag.is_set():
+        if stop_flag is None:
+            stop_flag = self.stop_flag
+        # psutil measures the load of the CPU since the call before in the same thread. The first call has none and gives 0.0, so it only starts the
+        # measurement, and the first sample covers a short time of its own.
+        psutil.cpu_percent(percpu=False)
+        time.sleep(_FIRST_CPU_INTERVAL_S)
+        while True:
             try:
                 self._collect_sample()
             except Exception:
@@ -133,11 +175,20 @@ class UtilizationMonitor:
             # Waiting on the stop flag (rather than sleeping) lets stop() return immediately
             # instead of blocking for up to a full interval, and sampling BEFORE the wait means a
             # run shorter than one interval still yields data.
-            self.stop_flag.wait(self.sleep_interval_seconds)
+            if stop_flag.wait(self.sleep_interval_seconds):
+                return
 
     def _collect_sample(self) -> None:
         """Take one CPU/RAM/GPU sample and append it to the accumulators."""
-        # CPU
+        self._sample_cpu()
+        self._sample_ram()
+        self._sample_gpus()
+        # Counted at the END, not before the readings: they can raise (an nvidia-smi that hangs), and the caller then increments n_sampling_errors for the SAME
+        # sample -- 100 consecutively-failing samples used to be reported as "100 of 200 failed".
+        self.n_samples += 1
+
+    def _sample_cpu(self) -> None:
+        """Append the load of the CPU and, where the platform tells it, its clock."""
         self.cpu_utilizaton.append(psutil.cpu_percent(percpu=False))
         # CPU frequency is optional twice over: psutil has no cpu_freq attribute at all on some
         # platforms (macOS), and where it exists it can still return None on VMs/containers that
@@ -149,7 +200,8 @@ class UtilizationMonitor:
         if cpu_clock_mhz is not None:
             self.cpu_clocks.append(cpu_clock_mhz)
 
-        # RAM
+    def _sample_ram(self) -> None:
+        """Append the RAM used by this process and the used and free RAM of the machine."""
         # get_own_memory_usage() documents returning None if psutil raises AND there's no
         # prior successful reading to fall back on (e.g. psutil fails on the very first
         # sample) -- appending it unfiltered would make every later np.mean() over this list
@@ -161,73 +213,26 @@ class UtilizationMonitor:
         self.total_ram_used.append(mem.used)
         self.total_ram_free.append(mem.free)
 
-        # GPU
-        gpu_stats = get_nvidia_smi_info(include_stats=True)
+    def _sample_gpus(self) -> None:
+        """Append the mean of every reading over the watched GPUs that report it. What none of them reports adds nothing to its series."""
+        gpus = self._watched_gpus()
+        for series, places in _GPU_READINGS.items():
+            readings = [reading for reading in (_gpu_reading(gpu, places) for gpu in gpus) if reading is not None]
+            if readings:
+                getattr(self, series).append(sum(readings) / len(readings))
 
-        if gpu_stats is None:
-            self.n_samples += 1
-            return
-
-        total_gpu_ram_free = 0.0
-        total_gpu_ram_used = 0.0
-
-        total_gpu_clocks = 0.0
-        total_gpu_utilizaton = 0.0
-
-        total_gpu_power_draw = 0.0
-        total_gpu_temp = 0.0
-
-        n = 0
-
-        for gpu_info in gpu_stats.get("gpu", []):
-            # gpu_module_id may be a non-numeric string (e.g. from malformed
-            # nvidia-smi output); coerce safely instead of raising ValueError.
-            raw_gpu_id = gpu_info.get("gpu_module_id", 0)
-            try:
-                gpu_id = int(raw_gpu_id)
-            except (TypeError, ValueError):
-                gpu_id = 0
-            if self.gpu_ids and gpu_id not in self.gpu_ids:
-                continue
-
-            fb_memory_usage = gpu_info.get("fb_memory_usage", {})
-            free_mem = fb_memory_usage.get("free", "0 MiB")
-            used_mem = fb_memory_usage.get("used", "0 MiB")
-            total_gpu_ram_free += to_float(str(free_mem).replace(" MiB", ""))
-            total_gpu_ram_used += to_float(str(used_mem).replace(" MiB", ""))
-
-            utilization = gpu_info.get("utilization", {})
-            gpu_util = utilization.get("gpu_util", "0 %")
-            total_gpu_utilizaton += to_float(str(gpu_util).replace(" %", ""))
-
-            temperature = gpu_info.get("temperature", {})
-            gpu_temp = temperature.get("gpu_temp", "0 C")
-            total_gpu_temp += to_float(str(gpu_temp).replace(" C", ""))
-
-            power_readings = gpu_info.get("power_readings", {})
-            power_draw = power_readings.get("power_draw", "0 W")
-            total_gpu_power_draw += to_float(str(power_draw).replace(" W", ""))
-
-            clocks = gpu_info.get("clocks", {})
-            sm_clock = clocks.get("sm_clock", "0 MHz")
-            total_gpu_clocks += to_float(str(sm_clock).replace(" MHz", ""))
-
-            n += 1
-
-        if n:
-            self.mean_gpu_ram_free.append(total_gpu_ram_free / n)
-            self.mean_gpu_ram_used.append(total_gpu_ram_used / n)
-
-            self.mean_gpu_clocks.append(total_gpu_clocks / n)
-            self.mean_gpu_utilizaton.append(total_gpu_utilizaton / n)
-
-            self.mean_gpu_power_draw.append(total_gpu_power_draw / n)
-            self.mean_gpu_temp.append(total_gpu_temp / n)
-
-        # Counted at the END, not before the parse loop above: the loop can raise (a card
-        # reporting "N/A"), and the caller then increments n_sampling_errors for the SAME sample --
-        # 100 consecutively-failing samples used to be reported as "100 of 200 failed".
-        self.n_samples += 1
+    def _watched_gpus(self) -> _List[dict]:
+        """What nvidia-smi says about each of the GPUs to monitor."""
+        answer = get_nvidia_smi_info(include_ids=bool(self.gpu_ids), include_stats=True)
+        gpus: _List[dict] = (answer or {}).get("gpu", [])
+        if not self.gpu_ids:
+            return gpus
+        # nvidia-smi lists the GPUs in the order of their PCI addresses and knows nothing of CUDA_VISIBLE_DEVICES: the place in the list is not the number.
+        numbered = _gputil_to_cuda_ids([{"id": place, "uuid": gpu.get("uuid"), "stats": gpu} for place, gpu in enumerate(gpus)])
+        missing = [gpu_id for gpu_id in self.gpu_ids if gpu_id not in [gpu["id"] for gpu in numbered]]
+        if missing and log_throttle(f"hardware_monitor:no_such_gpu:{missing}", ONCE):
+            logger.warning("The monitor was asked for the GPUs %s, but there is no such GPU as %s here", self.gpu_ids, missing)
+        return [gpu["stats"] for gpu in numbered if gpu["id"] in self.gpu_ids]
 
     def start(self) -> None:
         """Start the background monitoring thread.
@@ -236,11 +241,13 @@ class UtilizationMonitor:
         can be started, stopped and started again -- including reuse as a context manager, which
         otherwise raised "threads can only be started once" on the second ``with``.
         """
-        if self.thread is not None and self.thread.is_alive():
+        if self.thread is not None and self.thread.is_alive() and not self.stop_flag.is_set():
             logger.debug("Hardware utilization monitoring already running")
             return
-        self.stop_flag.clear()
-        self.thread = threading.Thread(target=self.query_utilization, daemon=True)
+        # Every run has an Event of its own. After stop(timeout) the thread before may still be busy with its last sample; it has to end with that one, whatever
+        # is started meanwhile.
+        self.stop_flag = threading.Event()
+        self.thread = threading.Thread(target=self.query_utilization, args=(self.stop_flag,), daemon=True)
         self.thread.start()
         logger.info("Hardware utilization monitoring started")
 
@@ -270,7 +277,7 @@ class UtilizationMonitor:
             ndigits: Number of decimal places for rounding
 
         Returns:
-            dict: Average utilization metrics for CPU, RAM, and GPU
+            dict: Average utilization metrics for CPU, RAM, and GPU; None for what the machine does not report
         """
         if self.n_sampling_errors:
             logger.warning(

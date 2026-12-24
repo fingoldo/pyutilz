@@ -8,7 +8,8 @@ an indentation change and at any line that does not read as prose (a list item, 
 160), words joined by one space; ``--measure line`` (the default) counts the whole line, ``--measure text`` only the text after the indentation and the ``# `` marker.
 
 Safety: a file is written only when, after the rewrap, (1) every token other than comments and blank-line tokens is unchanged, (2) the words of all comments, in order,
-are unchanged, and (3) the AST is equal once each docstring's whitespace is normalised. Otherwise the file is left alone and reported.
+are unchanged, and (3) the AST is equal once each docstring's whitespace is normalised. Otherwise the file is left alone and reported. A file is read in the encoding
+that it declares and keeps it, with its byte order mark and its line ends.
 
 CLI: ``python -m pyutilz.dev.reflow_prose [--check] [--width N] [--measure line|text] PATH...`` (directories are walked for ``*.py``). ``--check`` writes nothing and exits 1 when a file would change.
 """
@@ -25,6 +26,7 @@ import warnings
 from pathlib import Path
 
 from pyutilz.dev._pruned_walk import iter_files_pruned
+from pyutilz.dev._source_file import FIRST_LINES, SourceFile
 
 __all__ = ["reflow_source", "main"]
 
@@ -408,7 +410,7 @@ def _reflow(source: str, width: int, measure: str) -> "tuple[str, str | None]":
         if t.type == tokenize.STRING:
             code_rows.update(range(t.start[0] - 1, t.end[0]))
     comment_rows = {t.start[0] - 1 for t in toks if t.type == tokenize.COMMENT} - code_rows
-    comment_rows = {r for r in comment_rows if r > 1 or not lines[r].startswith(("#!", "# -*-"))}
+    comment_rows = {r for r in comment_rows if r > 1 or not FIRST_LINES.match(lines[r])}
     spans = sorted(_docstring_spans(tree))
     out: list = []
     row = 0
@@ -449,28 +451,29 @@ def main(argv: "list[str] | None" = None) -> int:
     files: list = []
     for p in map(Path, args.paths):
         files.extend(iter_files_pruned(p, (".py",)) if p.is_dir() else [p])
-    changed = 0
-    for f in files:
-        raw = f.read_bytes()
-        try:
-            text = raw.decode("utf-8")
-        except UnicodeDecodeError:
-            continue
-        crlf = "\r\n" in text
-        src = text.replace("\r\n", "\n")
-        refusals: list = []
-        new = reflow_source(src, args.width, args.measure, refusals)
-        for refused in refusals:
-            sys.stderr.write(f"left alone {f}: {refused}\n")
-        if new != src:
-            changed += 1
-            if args.check:
-                sys.stdout.write(f"would reflow {f}\n")
-            else:
-                f.write_bytes((new.replace("\n", "\r\n") if crlf else new).encode("utf-8"))
-                sys.stdout.write(f"reflowed {f}\n")
-    sys.stderr.write(f"{changed} file(s) {'would change' if args.check else 'changed'}\n")
+    results = [_reflow_file(f, args.width, args.measure, args.check) for f in files]
+    changed, left = results.count("changed"), results.count("left alone")
+    sys.stderr.write(f"{changed} file(s) {'would change' if args.check else 'changed'}{f', {left} left alone' if left else ''}\n")
     return 1 if (args.check and changed) else 0
+
+
+def _reflow_file(path: Path, width: int, measure: str, check: bool) -> str:
+    """Rewrap one file (with ``check`` only say that it would change); returns ``"changed"``, ``"left alone"`` for a file that is refused, or ``"same"``."""
+    refusals: "list[str]" = []
+    try:
+        source = SourceFile.read(path)
+        new = reflow_source(source.text, width, measure, refusals)
+    except (SyntaxError, UnicodeDecodeError) as exc:
+        refusals.append(f"it cannot be decoded: {exc}")
+    if refusals:
+        sys.stderr.write(f"left alone {path}: {refusals[0]}\n")
+        return "left alone"
+    if new == source.text:
+        return "same"
+    if not check:
+        source.write(new)
+    sys.stdout.write(f"{'would reflow' if check else 'reflowed'} {path}\n")
+    return "changed"
 
 
 if __name__ == "__main__":

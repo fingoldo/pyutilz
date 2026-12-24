@@ -9,7 +9,7 @@ the two branches below is ever live in a process, mirroring the original
 
 from __future__ import annotations
 
-from ._common import Optional, _validate_coverage_side
+from ._common import Optional, _stop_set, _validate_coverage_side
 from ._numba_kernels import HAS_NUMBA
 from .sentences import sentences_similarity
 
@@ -100,7 +100,7 @@ if HAS_NUMBA:
             result, matched_sim_a, matched_sim_b = _sentences_similarity_core_with_matches(buf, offsets, N_a, N_b, cMinLenTHreshold)
             if result < 0:
                 return None
-            stop_set = set(stop_words) if stop_words else set()
+            stop_set = _stop_set(stop_words)
             ok = True
             if coverage_side in ("max", "both"):
                 words, matched = (SentenceA, matched_sim_a) if N_a >= N_b else (SentenceB, matched_sim_b)
@@ -229,7 +229,8 @@ if HAS_NUMBA:
             # filtered here too (not just in the packed buffer) so the coverage gate's own per-word
             # `matched_sim_b` array (built against the packed, filtered length) stays index-aligned with
             # `self._candidates[idx]` below.
-            candidates = [_strip_stop_words(c, stop_words) for c in candidates]
+            self._stop_set = _stop_set(stop_words)
+            candidates = [_strip_stop_words(c, self._stop_set) for c in candidates]
             self._candidates = candidates  # kept for the coverage gate's word-list lookups
             # Pre-pack all candidates into a single flat buffer
             all_cand_words = []
@@ -248,7 +249,7 @@ if HAS_NUMBA:
 
         def query(self, query_words: list[str]) -> list:
             """Compare query against all indexed candidates. Returns list of similarities."""
-            query_words = _strip_stop_words(query_words, self.stop_words)
+            query_words = _strip_stop_words(query_words, self._stop_set)
             n_query = len(query_words)
             if n_query < 1:
                 return [None] * self.n_candidates
@@ -283,7 +284,7 @@ if HAS_NUMBA:
             # self.parallel) instead of looping per-candidate in pure Python - the latter was measured
             # infeasible at scale (383,345/11,555-candidate pools; see autopsia's
             # audits/2026-08-13-similarity-coverage-gate-survey/survey.md).
-            stop_set = set(self.stop_words) if self.stop_words else set()
+            stop_set = self._stop_set
             if self.parallel:
                 raw, matched_sim_a_all, matched_sim_b_flat = _sentences_similarity_batch_with_matches_parallel(
                     buf, offsets, wc, cand_starts, self.n_candidates, n_query, self.cMinLenTHreshold
@@ -370,6 +371,7 @@ else:
             self.required_matched_words = required_matched_words
             self.coverage_side = coverage_side
             self.stop_words = stop_words
+            self._stop_set = _stop_set(stop_words)
             if required_coverage is not None or required_matched_words is not None:
                 _validate_coverage_side(coverage_side)
         def query(self, query_words: list) -> list:
@@ -383,7 +385,7 @@ else:
                     required_coverage=self.required_coverage,
                     required_matched_words=self.required_matched_words,
                     coverage_side=self.coverage_side,
-                    stop_words=self.stop_words,
+                    stop_words=self._stop_set,
                 )
                 for c in self.candidates
             ]

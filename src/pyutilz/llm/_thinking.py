@@ -18,7 +18,7 @@ import re
 from collections.abc import Collection
 from typing import Any
 
-from pyutilz.dev.logginglib import ONCE, log_throttle
+from pyutilz.core._log_throttle import ONCE, log_throttle
 from pyutilz.llm._gemini_models import gemini_model_spec
 from pyutilz.llm.base import normalize_thinking
 

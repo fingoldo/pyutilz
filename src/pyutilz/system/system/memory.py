@@ -45,6 +45,8 @@ import ctypes.wintypes
 
 
 _LAST_OWN_MEMORY_USAGE_GB: float = 0.0
+# Whether the reading before was the implausibly low one that get_own_memory_usage did not pass on yet.
+_DROP_NOT_CONFIRMED: bool = False
 _IS_WINDOWS: bool = platform.system() == "Windows"
 
 
@@ -80,8 +82,10 @@ def get_own_memory_usage() -> "Optional[float]":
         never succeeded".
       * If there IS a prior cached reading, return it — a transient
         failure shouldn't discard a known-good reading and show 0 GB.
+
+    A fall from above 1 GB to below 0.1 GB in one step is reported only when the next reading confirms it.
     """
-    global _LAST_OWN_MEMORY_USAGE_GB
+    global _LAST_OWN_MEMORY_USAGE_GB, _DROP_NOT_CONFIRMED
     try:
         pid = os.getpid()
         py = psutil.Process(pid)
@@ -100,55 +104,74 @@ def get_own_memory_usage() -> "Optional[float]":
     # reports implausibly low rss after large Arrow/Polars frees there.
     # On Windows this branch should now never trigger since ``private``
     # doesn't exhibit the working-set-trim plunge.
-    if _LAST_OWN_MEMORY_USAGE_GB > 1.0 and memory_usage < 0.1:
+    # Such a glitch is gone with the next reading. A second low one means that the process really gave the memory back.
+    if _LAST_OWN_MEMORY_USAGE_GB > 1.0 and memory_usage < 0.1 and not _DROP_NOT_CONFIRMED:
+        _DROP_NOT_CONFIRMED = True
         logger.warning(
-            "psutil reported memory=%.3fGB after previous %.1fGB; likely transient reporting glitch, returning previous value to keep the RAM log honest.",
+            "psutil reported memory=%.3fGB after previous %.1fGB; likely a transient glitch, returning the previous value until a second reading confirms it.",
             memory_usage,
             _LAST_OWN_MEMORY_USAGE_GB,
         )
         return _LAST_OWN_MEMORY_USAGE_GB
 
+    _DROP_NOT_CONFIRMED = False
     _LAST_OWN_MEMORY_USAGE_GB = memory_usage
     return float(memory_usage)  # float(): psutil ships no stubs, so its memory_info() reading is Any
 
 
+# The right that SetProcessWorkingSetSizeEx needs on the process, and its flag that lets Windows go below the lower limit.
+_PROCESS_SET_QUOTA = 0x0100
+_QUOTA_LIMITS_HARDWS_MIN_DISABLE = 0x00000002
+
+
+def _kernel32() -> _Any:
+    """The functions of Windows that trim_windows_process_memory needs, with their types. A library object of our own: the types set on ``ctypes.windll`` would
+    hold for everybody else in the process who uses it."""
+    HANDLE, DWORD, BOOL = ctypes.wintypes.HANDLE, ctypes.wintypes.DWORD, ctypes.wintypes.BOOL
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined]  # absent on the Linux CI runner
+    kernel32.GetCurrentProcess.restype = HANDLE
+    kernel32.OpenProcess.argtypes, kernel32.OpenProcess.restype = [DWORD, BOOL, DWORD], HANDLE
+    kernel32.CloseHandle.argtypes, kernel32.CloseHandle.restype = [HANDLE], BOOL
+    kernel32.SetProcessWorkingSetSizeEx.argtypes = [HANDLE, ctypes.c_size_t, ctypes.c_size_t, DWORD]
+    kernel32.SetProcessWorkingSetSizeEx.restype = BOOL
+    return kernel32
+
+
+def _windows_error() -> int:
+    """The error code of the last call through :func:`_kernel32` in this thread."""
+    return int(ctypes.get_last_error())  # type: ignore[attr-defined]  # absent on the Linux CI runner
+
+
 def trim_windows_process_memory(pid: Optional[int] = None) -> bool:
-    """Causes effect similar to malloc_trim on -nix. A no-op returning False off Windows, where ctypes.windll does not exist."""
+    """Causes effect similar to malloc_trim on -nix. A no-op returning False off Windows, where ctypes.windll does not exist.
+
+    Args:
+        pid: The process whose memory is trimmed, our own by default. Windows allows it for processes of the same user, others need administrator rights.
+
+    Returns:
+        True when Windows did it, False (with an ERROR in the log) when it refused.
+    """
     if platform.system() != "Windows":
         return False
 
-    # Define SIZE_T based on the platform (32-bit or 64-bit)
-    if ctypes.sizeof(ctypes.c_void_p) == 4:
-        SIZE_T: _Any = ctypes.c_uint32
-    else:
-        SIZE_T = ctypes.c_uint64
-
-    # Get a handle to the current process
+    kernel32 = _kernel32()
     if pid is None:
-        pid = ctypes.windll.kernel32.GetCurrentProcess()  # type: ignore[attr-defined]  # Windows-only: ctypes.windll / ctypes.WinDLL are absent on the Linux CI runner, where this same line is a genuine attr-defined
-
-    # Define argument and return types for SetProcessWorkingSetSizeEx
-    ctypes.windll.kernel32.SetProcessWorkingSetSizeEx.argtypes = [  # type: ignore[attr-defined]  # Windows-only: ctypes.windll / ctypes.WinDLL are absent on the Linux CI runner, where this same line is a genuine attr-defined
-        ctypes.wintypes.HANDLE,  # Process handle
-        SIZE_T,  # Minimum working set size
-        SIZE_T,  # Maximum working set size
-        ctypes.wintypes.DWORD,  # Flags
-    ]
-    ctypes.windll.kernel32.SetProcessWorkingSetSizeEx.restype = ctypes.wintypes.BOOL  # type: ignore[attr-defined]  # Windows-only: ctypes.windll / ctypes.WinDLL are absent on the Linux CI runner, where this same line is a genuine attr-defined
-
-    # Define constants for SetProcessWorkingSetSizeEx
-    QUOTA_LIMITS_HARDWS_MIN_DISABLE = 0x00000002
-
-    # Attempt to set the working set size
-    result = ctypes.windll.kernel32.SetProcessWorkingSetSizeEx(pid, SIZE_T(-1), SIZE_T(-1), QUOTA_LIMITS_HARDWS_MIN_DISABLE)  # type: ignore[attr-defined]  # Windows-only: ctypes.windll / ctypes.WinDLL are absent on the Linux CI runner, where this same line is a genuine attr-defined
-
-    if result == 0:
-        # Retrieve the error code
-        error_code = ctypes.windll.kernel32.GetLastError()  # type: ignore[attr-defined]  # Windows-only: ctypes.windll / ctypes.WinDLL are absent on the Linux CI runner, where this same line is a genuine attr-defined
-        logger.error("SetProcessWorkingSetSizeEx failed with error code: %s", error_code)
-        return False
+        process = kernel32.GetCurrentProcess()  # stands for this process and is not closed
     else:
-        return True
+        process = kernel32.OpenProcess(_PROCESS_SET_QUOTA, False, pid)
+        if not process:
+            logger.error("Process %s cannot be opened to trim its memory, error code: %s", pid, _windows_error())
+            return False
+    try:
+        # The highest number there is, as both limits, asks for as much as possible to be taken out of the working set.
+        no_limit = ctypes.c_size_t(-1).value
+        if kernel32.SetProcessWorkingSetSizeEx(process, no_limit, no_limit, _QUOTA_LIMITS_HARDWS_MIN_DISABLE):
+            return True
+        logger.error("SetProcessWorkingSetSizeEx failed with error code: %s", _windows_error())
+        return False
+    finally:
+        if pid is not None:
+            kernel32.CloseHandle(process)
 
 
 def clean_ram() -> None:
@@ -228,9 +251,13 @@ def show_biggest_session_objects(session: dict, N: int = 5, min_size_bytes: int 
 def show_tracemalloc_snapshot(N: int = 10) -> tracemalloc.Snapshot:
     """Take a snapshot of memory usage and display top N lines.
 
-    Note: This function properly starts and stops tracemalloc to avoid resource leaks.
+    The snapshot has what was allocated while tracemalloc was running, so call ``tracemalloc.start()`` before the code you want to know about. When it is not
+    running, it is started for the length of this call, and the snapshot shows next to nothing (a warning says so). A trace that the caller started goes on.
     """
-    tracemalloc.start()
+    was_tracing = tracemalloc.is_tracing()
+    if not was_tracing:
+        logger.warning("tracemalloc was not running, so the snapshot has only what this call itself allocates; start it before the code you want to know about")
+        tracemalloc.start()
     try:
         # Take a snapshot of memory usage
         snapshot = tracemalloc.take_snapshot()
@@ -242,5 +269,5 @@ def show_tracemalloc_snapshot(N: int = 10) -> tracemalloc.Snapshot:
 
         return snapshot
     finally:
-        # Always stop tracemalloc to prevent resource leak
-        tracemalloc.stop()
+        if not was_tracing:
+            tracemalloc.stop()

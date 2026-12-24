@@ -15,6 +15,7 @@ import numpy as np
 import pytest
 from pyutilz.core.disk_cache import DiskCache, hash_array_summary
 from pyutilz.core.array_summary import column_sum_min_max
+from tests.probe_support import FakePrograms
 
 def _write(tmp_path: Path, name: str, src: str) -> Path:
     path = tmp_path / name
@@ -162,26 +163,13 @@ def test_f05_gh_calls_decode_as_utf8_not_the_ambient_codepage(monkeypatch):
     silently becomes None."""
     from pyutilz.dev import ci_log_analyzer as cla
 
-    captured = {}
+    # "И" is the bytes D0 98, and 98 has no meaning in cp1251.
+    programs = FakePrograms(monkeypatch, cla, "find_program", "run_program")
+    programs.install("gh", '{"name": "Итог"}'.encode())
+    assert cla._gh_json(["run", "view"]) == {"name": "Итог"}
 
-    class _Result:
-        stdout = "{}"
-
-    def fake_run(args, **kwargs):
-        captured.update(kwargs)
-        return _Result()
-
-    monkeypatch.setattr(cla.subprocess, "run", fake_run)
-    cla._gh_json(["run", "view"])
-    assert captured.get("encoding") == "utf-8"
-    assert captured.get("errors") == "replace"
-    assert "text" not in captured
-
-    captured.clear()
-    cla._fetch_job_log("owner/repo", "1")
-    assert captured.get("encoding") == "utf-8"
-    assert captured.get("errors") == "replace"
-    assert "text" not in captured
+    programs.install("gh", "Итог: ok\r\n".encode() + b"cut in the middle: \xd0")
+    assert cla._fetch_job_log("owner/repo", "1") == "Итог: ok\ncut in the middle: \ufffd"
 
 
 def test_f147_failed_log_fetch_is_reported_by_job_name(monkeypatch):
@@ -228,14 +216,15 @@ def test_f150_function_parameters_are_not_reported_as_free(tmp_path: Path):
     assert not ({"a", "b", "args", "kw"} & {u.name for u in report.needs_incoming_value})
 
 
-def test_f138_body_identity_check_covers_decorators(tmp_path: Path):
-    """_top_level_span deliberately includes decorators in the moved range, but the byte-identity
-    check sliced from the `def` line -- a move that dropped an @lru_cache passed as verified-safe."""
-    from pyutilz.dev.freevar_analysis import _top_level_bodies
+def test_f138_a_moved_function_keeps_its_decorators(tmp_path: Path):
+    """The statements were compared from the `def` line on, so a move that dropped an @lru_cache passed as verified."""
+    from pyutilz.dev.freevar_analysis import split_out_module
 
-    src = "import functools\n\n\n@functools.lru_cache\ndef f():\n    return 1\n"
-    bodies = _top_level_bodies(src)
-    assert "@functools.lru_cache" in bodies["f"]
+    decorated = "@functools.lru_cache\ndef f():\n    return 1\n"
+    path = _write(tmp_path, "big.py", f"import functools\n\n\n{decorated}\n\ndef g():\n    return f()\n")
+    split_out_module(path, tmp_path / "part.py", "f", "f")
+    assert decorated in (tmp_path / "part.py").read_text(encoding="utf-8")  # audit-exempt: source_text_assertion -- the file is the output of the tool under test
+    assert "lru_cache" not in path.read_text(encoding="utf-8")  # audit-exempt: source_text_assertion -- the file is the output of the tool under test
 
 
 # ---------------------------------------------------------------------------
@@ -275,28 +264,13 @@ def test_f40_dmidecode_runs_non_interactively_with_a_timeout(monkeypatch):
     register_scraper holds _identity_lock, deadlocking every other thread's heartbeat."""
     from pyutilz.system.system import probing
 
-    captured = {}
-
-    class _Res:
-        stdout = ""
-        returncode = 0
-
-    def fake_run(argv, **kwargs):
-        captured["argv"] = argv
-        captured.update(kwargs)
-        return _Res()
-
-    # parse_dmidecode_info now resolves both binaries to an ABSOLUTE path through _resolve_binary()
-    # (B603/B607 hardening), which raises on a box with no sudo -- e.g. every Windows leg. Stub the
-    # resolver so the argv shape under test is reachable there; the contract asserted below is
-    # unchanged (non-interactive sudo, a timeout, and a detached stdin).
-    monkeypatch.setattr(probing, "_resolve_binary", lambda name: f"/usr/bin/{name}")
-    monkeypatch.setattr(probing.subprocess, "run", fake_run)
+    programs = FakePrograms(monkeypatch)
+    programs.install("sudo")
+    programs.install("dmidecode")
     probing.parse_dmidecode_info()
-    assert [Path(captured["argv"][0]).name, captured["argv"][1]] == ["sudo", "-n"]
-    assert Path(captured["argv"][2]).name == "dmidecode"
-    assert captured.get("timeout")
-    assert captured.get("stdin") == subprocess.DEVNULL
+    assert programs.started == [["sudo", "-n", "dmidecode"]]
+    assert programs.timeouts == [10.0]
+    # That no program gets an input is the matter of run_program, see tests/core/test_programs.py.
 
 
 # ---------------------------------------------------------------------------
@@ -364,9 +338,12 @@ def test_f112_a_sample_failing_after_the_gpu_query_is_counted_once(monkeypatch):
     incremented n_sampling_errors -- 100 consecutively-failing samples read as "100 of 200 failed"."""
     from pyutilz.system import hardware_monitor as hm
 
+    def broken(include_ids, include_stats):
+        raise ValueError("nvidia-smi printed something else")
+
     monitor = hm.UtilizationMonitor()
-    monkeypatch.setattr(hm, "get_nvidia_smi_info", lambda include_stats=True: {"gpu": [{"gpu_module_id": 0, "fb_memory_usage": {"free": "N/A"}}]})
-    with pytest.raises(ValueError):
+    monkeypatch.setattr(hm, "get_nvidia_smi_info", broken)
+    with pytest.raises(ValueError, match="something else"):
         monitor._collect_sample()
     assert monitor.n_samples == 0
 
@@ -472,9 +449,9 @@ def test_f41_missing_identity_fields_propagate_instead_of_returning_a_partial_di
 def test_f127_child_output_decoder_never_raises_on_a_bad_byte():
     """A localized non-ASCII error message raised UnicodeDecodeError, was caught by the broad
     handler and reported as the generic "Could not extract Windows serial!"."""
-    from pyutilz.system.system.sysinfo import _decode_child_output
+    from pyutilz.system.system._common import _decode_child_output
 
-    assert isinstance(_decode_child_output(b"\x98\xff plain"), str)
+    assert _decode_child_output(b"\x98\xff plain").endswith(" plain")
 
 
 # ---------------------------------------------------------------------------

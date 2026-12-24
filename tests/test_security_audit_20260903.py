@@ -93,7 +93,7 @@ class TestRedirectHeaderStripping:
 
 
 class TestLoggedRedaction:
-    def test_credential_kwargs_and_error_text_are_redacted(self):
+    def test_credential_kwargs_and_error_text_are_redacted(self, known_address):
         from pyutilz.dev.logginglib import logged
 
         captured = {}
@@ -241,43 +241,19 @@ class TestResponseSizeCap:
 
 class TestBinaryResolution:
     def test_resolve_binary_returns_an_absolute_path(self):
-        from pyutilz.system.system.probing import _resolve_binary
+        from pyutilz.system.system._common import _resolve_binary
 
         resolved = _resolve_binary(Path(sys.executable).stem)
         assert Path(resolved).is_absolute()
 
     def test_missing_binary_raises_oserror(self):
-        from pyutilz.system.system.probing import _BinaryNotFoundError, _resolve_binary
+        from pyutilz.system.system._common import _BinaryNotFoundError, _resolve_binary
 
         with pytest.raises(_BinaryNotFoundError):
             _resolve_binary("pyutilz-no-such-binary-xyz")
         assert issubclass(_BinaryNotFoundError, OSError), "call sites already tolerate OSError"
 
-    @pytest.mark.parametrize(
-        "module_name, bare_names",
-        [
-            ("pyutilz.system.system.probing", ("lscpu", "vm_stat", "pmset", "powercfg", "nvidia-smi", "sudo", "dmidecode")),
-            ("pyutilz.system.system.sysinfo", ("wmic", "cat", "getprop", "ioreg", "grep", "nvcc")),
-            ("pyutilz.system.system.fsutils", ("pylspci",)),
-        ],
-    )
-    def test_no_bare_executable_name_reaches_subprocess(self, module_name, bare_names):
-        """A bare name lets Windows' CreateProcess search the CURRENT DIRECTORY before PATH."""
-        import importlib
-
-        module = importlib.import_module(module_name)
-        tree = ast.parse(Path(module.__file__).read_text(encoding="utf-8"))
-        for node in ast.walk(tree):
-            if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
-                continue
-            if node.func.attr not in {"run", "check_output", "check_call", "call", "Popen"}:
-                continue
-            if not node.args:
-                continue
-            argv = node.args[0]
-            elements = argv.elts if isinstance(argv, ast.List) else [argv]
-            spawned = [e for e in elements[:1] if isinstance(e, ast.Constant) and any(name in str(e.value) for name in bare_names)]
-            assert not spawned, f"{module_name}:{node.lineno} spawns a bare executable name; use _resolve_binary()"
+    # That no function starts a bare name is tried out in tests/system/test_started_programs.py, whose table a scan of the whole package keeps complete.
 
 
 # ---------------------------------------------------------------------------

@@ -15,11 +15,6 @@ def _isolated(monkeypatch):
     monkeypatch.setattr(pkg, "_HEALTH_CACHE", {})
 
 
-class TestUptimeFields:
-    def test_the_one_day_uptime_field_alone_marks_a_percentage_payload(self):
-        assert h._uptime_payload_is_percentage([{"uptime_last_1d": 50}]) is True
-
-
 class TestFetchFreshHealthWarning:
     def test_the_aggregated_warning_counts_failures_then_fetched_models(self, monkeypatch, caplog):
         def fake(model, api_key=None, timeout=30.0, client=None):
@@ -71,14 +66,6 @@ class TestMinUptimeFilter:
         assert [r["id"] for r in out] == ["b", "c"]
 
 
-class TestMetricRaw:
-    def test_an_empty_completion_price_reads_as_zero(self):
-        assert h._metric_raw({"pricing": {"prompt": "0", "completion": ""}}, "output_price") == 0.0
-
-    def test_an_unparsable_price_is_infinitely_expensive_on_both_sides(self):
-        row = {"pricing": {"prompt": "abc", "completion": "1"}}
-        assert h._metric_raw(row, "input_price") == float("inf")
-        assert h._metric_raw(row, "output_price") == float("inf")
-
-    def test_an_unknown_field_falls_back_to_the_row_id(self):
-        assert h._metric_raw({"id": "m/1"}, "bogus") == "m/1"
+def test_a_price_that_cannot_be_read_says_nothing_about_the_other_one():
+    row = {"pricing": {"prompt": "abc", "completion": "1"}}
+    assert (h._METRICS["input_price"](row), h._METRICS["output_price"](row)) == (None, 1.0)

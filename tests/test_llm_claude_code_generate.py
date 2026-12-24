@@ -28,6 +28,7 @@ class TestSupportsJsonMode:
         assert _provider().supports_json_mode() is False
 
 
+@pytest.mark.usefixtures("every_byte_is_a_token")
 class TestGenerateRetryOrchestration:
     @pytest.mark.asyncio
     async def test_transient_error_retries_then_succeeds(self):
@@ -179,6 +180,7 @@ class TestGenerateRetryOrchestration:
         assert result == "cli-result"
 
 
+@pytest.mark.usefixtures("every_byte_is_a_token")
 class TestCountTokens:
     @pytest.mark.asyncio
     async def test_uses_anthropic_api_when_available(self):

@@ -317,6 +317,15 @@ def _unpack_tab_extras(tabClassNames: list) -> Tuple[Any, Any, Any]:
     return tabClassName, labelClassName, tabTooltip
 
 
+def _may_see(user: Any, roles: Any, roles_separator: str) -> bool:
+    """Whether ``user`` may see a tab that is meant for ``roles``: a list of roles, a string with separators, or None for everybody."""
+    if roles is None:
+        return True
+    if isinstance(roles, str):
+        roles = [role.strip() for role in roles.split(roles_separator) if role.strip()]
+    return user is not None and user.role in roles
+
+
 def _build_tab_entries(
     tabsList: list,
     user: Any,
@@ -332,17 +341,14 @@ def _build_tab_entries(
     tabs = []
     tooltips = []
     for tab in tabsList:
-        tabUsers = None
         tabLabel, tabId, tabUsers, *tabClassNames = tab
         tabClassName, labelClassName, tabTooltip = _unpack_tab_extras(tabClassNames) if tabClassNames else (None, None, None)
         if tabId is None:
             tabId = tabLabel
         if tabLabel is None:
             tabLabel = tabId
-        if isinstance(tabUsers, str):
-            tabUsers = tabUsers.split(roles_separator)
 
-        if (tabUsers is None) or (user is not None and user.role in tabUsers):
+        if _may_see(user, tabUsers, roles_separator):
 
             logger.debug("tabLabel=%s, tabId=%s, tabUsers=%s", tabLabel, tabId, tabUsers)
 
@@ -423,6 +429,10 @@ def create_tabs(
     without the overlay a slow tab shows the PREVIOUS tab's content under the new tab's header,
     which reads as finished rather than pending. Pass False to opt out.
 
+    The body is drawn only for a tab that the current user may see: when the session remembers another one (the role was taken away, somebody else uses the
+    same browser), the first visible tab takes its place. This covers the drawing done here. The callback of the application that answers a click has to check
+    the role itself, because a browser can ask it for any tab.
+
     Args:
         tabsName: name of the tab group; it keys the session entry that remembers the active tab and the component ids.
         tabsList: tab specifications, each ``(label, tab_id, allowed_user_roles, ...)``; an empty list renders nothing.
@@ -445,26 +455,27 @@ def create_tabs(
         raise ImportError("create_tabs needs flask; install the dash extra")
 
     if not tabsList:
-        # tabsList[0] below is unguarded; an empty list raised IndexError at render time instead of
-        # simply rendering nothing.
+        # Said apart from the case below, in which there are tabs and the role filter leaves none.
         logger.debug("create_tabs(%s): empty tabsList, nothing to render", tabsName)
         return None
     authenticated, user = _resolve_current_user(tabsName)
     if not authenticated:
         return None
 
-    varName = get_active_tab_var_name(tabsName, prefix=prefix)
+    visible = [tab for tab in tabsList if _may_see(user, tab[2], roles_separator)]
+    if not visible:
+        logger.debug("create_tabs(%s): no tab passed the role filter for the current user, nothing to render", tabsName)
+        return None
 
-    if varName not in session:
-        # tabsList[0][1] is the tab ID; [0] is the LABEL. Seeding from the label produced an
-        # active_tab value matching no real tab id, so no tab rendered selected, activeLabelClassName
-        # never applied, and the content callback ran against a nonexistent id. The label remains the
-        # fallback because create_tabs itself defaults a missing id to the label below.
-        session[varName] = prefix + (tabsList[0][1] or tabsList[0][0])
+    # tab[1] is the tab ID; [0] is the LABEL. Seeding the session from the label produced an
+    # active_tab value matching no real tab id, so no tab rendered selected, activeLabelClassName
+    # never applied, and the content callback ran against a nonexistent id. The label remains the
+    # fallback because _build_tab_entries itself defaults a missing id to the label.
+    tab_ids = [prefix + (tab[0] if tab[1] is None else tab[1]) for tab in visible]
+    varName = get_active_tab_var_name(tabsName, prefix=prefix)
+    if session.get(varName) not in tab_ids:
+        session[varName] = tab_ids[0]
 
     active_tab = session[varName]
-    tabs, tooltips = _build_tab_entries(tabsList, user, content, prefix, roles_separator, activeLabelClassName, active_tab)
-    if len(tabs) > 0:
-        return _assemble_tabs(tabsName, tabs, tooltips, draw_tab_content_function, active_tab, prefix, tabsClassName, contentClassName, use_cardstyle, show_loading)
-    logger.debug("create_tabs(%s): no tab passed the role filter for the current user, nothing to render", tabsName)
-    return None
+    tabs, tooltips = _build_tab_entries(visible, user, content, prefix, roles_separator, activeLabelClassName, active_tab)
+    return _assemble_tabs(tabsName, tabs, tooltips, draw_tab_content_function, active_tab, prefix, tabsClassName, contentClassName, use_cardstyle, show_loading)

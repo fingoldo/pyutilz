@@ -176,6 +176,7 @@ class TestAnthropicProviderExtras:
         assert out == 42
 
     @pytest.mark.asyncio
+    @pytest.mark.usefixtures("every_byte_is_a_token")
     async def test_count_tokens_falls_back_to_tiktoken_on_failure(self):
         p = self._make()
         p.client = MagicMock()

@@ -61,9 +61,13 @@ class TestConstants:
         assert sp.UNVERIFIED_TEXT_NORMALIZATION == frozenset({"on"})
         assert sp.RESPONSE_FORMATS == frozenset({"mp3", "pcm"})
 
-    def test_the_non_retryable_statuses_are_fixed(self):
-        assert sp._NON_RETRYABLE == frozenset({400, 401, 402, 403, 404, 405, 410, 413, 422})
-        assert sp._RETRYABLE_4XX == frozenset({408, 425, 429})
+    @pytest.mark.parametrize("status", [302, 400, 401, 402, 403, 404, 405, 409, 410, 413, 422, 501, 505])
+    def test_a_status_that_stays_is_not_asked_for_again(self, status):
+        assert sp._judge(sp._Reply(limit=10, status=status), "mp3")[2] is False
+
+    @pytest.mark.parametrize("status", [408, 425, 429, 500, 502, 503, 504, 524, 529])
+    def test_a_status_that_passes_is(self, status):
+        assert sp._judge(sp._Reply(limit=10, status=status), "mp3")[2] is True
 
     def test_the_retry_and_budget_constants(self):
         assert sp.MAX_RETRY_AFTER_S == 120.0

@@ -1,4 +1,4 @@
-"""Common system/hardware-introspection helpers: dict/dataclass cleanup and WMI device summarization."""
+"""Common system/hardware-introspection helpers: starting the programs that the probes ask, dict/dataclass cleanup and WMI device summarization."""
 
 #!$ pip install pympler psutil gpu-info pylspci gputil py-cpuinfo
 #!$ pip install pycuda
@@ -8,7 +8,7 @@
 # ----------------------------------------------------------------------------------------------------------------------------
 
 import logging
-from typing import Any as _Any, Dict as _Dict, List as _List, Optional, Tuple as _Tuple
+from typing import Any as _Any, Callable as _Callable, Dict as _Dict, List as _List, Optional, Sequence as _Sequence, Tuple as _Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -21,28 +21,98 @@ logger = logging.getLogger(__name__)
 # Normal Imports
 # ----------------------------------------------------------------------------------------------------------------------------
 
+import os as _os
+import platform as _platform
+import subprocess as _subprocess  # nosec B404 - only its exceptions and the type of its answer are used here; run_program starts the probes
+
+from pyutilz.core._programs import find_program as _find_program, run_program as _run_program
+
+# ----------------------------------------------------------------------------------------------------------------------------
+# Child processes
+# ----------------------------------------------------------------------------------------------------------------------------
+
+# Seconds that a probe may take. register_scraper asks for the system info while it holds the lock of the node's identity: a tool that hangs would stop
+# every heartbeat.
+_PROBE_TIMEOUT_S = 10.0
+
+# Tools for administrators, dmidecode for one. An ordinary user of Debian does not have these folders on PATH, although sudo would let them run what lies there.
+_ADMIN_FOLDERS = () if _os.name == "nt" else ("/usr/sbin", "/sbin")
+
+
+class _BinaryNotFoundError(FileNotFoundError):
+    """Raised by :func:`_resolve_binary` when a probe's executable is not on PATH.
+
+    Subclasses FileNotFoundError, not OSError: "the binary is not there" is exactly what the
+    stdlib raises when subprocess cannot find it, and every caller here was already written
+    against that shape. Widening it to a bare OSError silently bypassed those handlers - GPU
+    probing on a machine without nvidia-smi went from a clean None to an exception on every
+    call, so hardware monitoring collected nothing at all on any GPU-less host.
+    """
+
+
+def _resolve_binary(name: str) -> str:
+    """Return the ABSOLUTE path of ``name`` as found on PATH, or raise :class:`_BinaryNotFoundError`.
+
+    Every probe of this package starts a tool of the operating system. Given a bare name, Windows looks into the current directory before PATH, so an
+    ``nvidia-smi.exe`` planted in the folder from which a script happens to be started would run with the rights of its user. See
+    :func:`pyutilz.core._programs.find_program`, which never looks there.
+    """
+    path = _find_program(name, also_in=_ADMIN_FOLDERS)
+    if path is None:
+        raise _BinaryNotFoundError(f"{name!r} not found on PATH")
+    return path
+
+
+def _decode_child_output(raw: bytes) -> str:
+    """Decode subprocess output using the platform's console encoding, never failing on a bad byte.
+
+    Tools for the console of Windows write in its OEM code page, neither in UTF-8 nor in the ANSI code page that ``text=True`` assumes. With the wrong one the
+    name of a power plan is garbled, or the output is lost altogether where a byte has no meaning in it.
+    """
+    if _platform.system() == "Windows":
+        try:
+            return raw.decode("oem", errors="replace")
+        except LookupError:  # pragma: no cover - "oem" codec is always present on Windows
+            pass
+    return raw.decode("utf-8", errors="replace")
+
+
+def _run_probe(argv: _Sequence[str], timeout: float = _PROBE_TIMEOUT_S) -> "_subprocess.CompletedProcess[str]":
+    """Ask one tool: its exit code and what it wrote, as text. It gets no input and is ended after ``timeout`` seconds (``subprocess.TimeoutExpired``)."""
+    run = _run_program(argv, timeout=timeout)
+    return _subprocess.CompletedProcess(run.args, run.returncode, _decode_child_output(run.stdout), _decode_child_output(run.stderr))
+
+
+def _probe_output(argv: _Sequence[str], timeout: float = _PROBE_TIMEOUT_S) -> str:
+    """What the tool prints. Raises ``subprocess.CalledProcessError`` when it reports a failure and ``TimeoutExpired`` when it does not answer in time."""
+    run = _run_probe(argv, timeout)
+    run.check_returncode()
+    return run.stdout
+
 
 # ----------------------------------------------------------------------------------------------------------------------------
 # String & Float Utilities
 # ----------------------------------------------------------------------------------------------------------------------------
 
 
-def remove_nas(obj: _Any) -> _Any:
+def remove_nas(obj: _Any, keep_text: Optional[_Callable[[str], object]] = None) -> _Any:
     """Recursively removes 'N/A' values from a dict and converts numeric strings to floats.
 
     Args:
         obj: Value to clean. Typically a dict at the top level, but the recursion below feeds
             itself arbitrary dict values / list items, so lists, strings and scalars are all
             valid inputs and each has its own branch.
+        keep_text: Asked with a key, says whether the string under it stays a string; it holds on every level. For versions, serial numbers and other names
+            that only look like a number: as a float "570.10" loses its last digit and "00123" its zeros. The ``search`` of a compiled pattern fits.
 
     Returns:
         The cleaned value: a dict for a dict, a list for a list, a float for a numeric string,
         and the input unchanged otherwise.
     """
     if isinstance(obj, dict):
-        return {k: remove_nas(v) for k, v in obj.items() if v != "N/A"}
+        return {k: v if keep_text and isinstance(v, str) and keep_text(k) else remove_nas(v, keep_text) for k, v in obj.items() if v != "N/A"}
     elif isinstance(obj, list):
-        return [remove_nas(item) for item in obj if item != "N/A"]
+        return [remove_nas(item, keep_text) for item in obj if item != "N/A"]
     elif isinstance(obj, str):
         try:
             return float(obj)
@@ -57,18 +127,29 @@ def remove_nas(obj: _Any) -> _Any:
 # WMI Helpers (Windows)
 # ----------------------------------------------------------------------------------------------------------------------------
 
-# WMI availability codes
+# WMI availability codes, as the schema of Win32_Processor.Availability names them
 availability_dict = {
-    3: "Running or Full Power",
+    1: "Other",
+    2: "Unknown",
+    3: "Running/Full Power",
     4: "Warning",
     5: "In Test",
-    10: "Not Installed",
-    11: "Off Line",
+    6: "Not Applicable",
+    7: "Power Off",
+    8: "Off Line",
+    9: "Off Duty",
+    10: "Degraded",
+    11: "Not Installed",
+    12: "Install Error",
     13: "Power Save - Unknown",
     14: "Power Save - Low Power Mode",
     15: "Power Save - Standby",
     16: "Power Cycle",
     17: "Power Save - Warning",
+    18: "Paused",
+    19: "Not Ready",
+    20: "Not Configured",
+    21: "Quiesced",
 }
 
 # WMI memory characteristics codes

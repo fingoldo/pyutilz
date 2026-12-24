@@ -82,7 +82,7 @@ class TestComputeEntropyStats:
 
     def test_order_zero_on_two_characters(self):
         raw, rate = textentropy.compute_entropy_stats("ab", order=0)
-        assert raw == pytest.approx(0.0)
+        assert raw == pytest.approx(1.0)
         assert rate == pytest.approx(1.0)
 
 

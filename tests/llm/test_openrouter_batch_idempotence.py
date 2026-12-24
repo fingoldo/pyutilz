@@ -26,7 +26,7 @@ REQS = [BatchRequest("q-a", {"messages": [{"role": "user", "content": "a"}]}), B
 
 
 class FakeApi:
-    """POST /batches, GET /batches (the listing) and GET /batches/<id>; each behaviour switchable per test."""
+    """POST /batches, GET /batches (the listing), GET /batches/<id>, and the names of a model; each behaviour switchable per test."""
 
     def __init__(self) -> None:
         self.posts = 0
@@ -45,6 +45,9 @@ class FakeApi:
             return httpx.Response(202, json={"id": f"batch_{self.posts}", "status": "validating"})
         if path.endswith("/batches"):
             return httpx.Response(404) if self.listing is None else httpx.Response(200, json={"data": self.listing})
+        if "/model/" in path:
+            name = path.split("/model/", 1)[1]
+            return httpx.Response(200, json={"data": {"id": name, "canonical_slug": f"{name}-20261007"}})
         batch_id = path.rsplit("/", 1)[1]
         self.gets.append(batch_id)
         results = [{"custom_id": r.custom_id, "response": {"status_code": 200, "body": {"choices": [{"message": {"content": batch_id}}]}}} for r in REQS]

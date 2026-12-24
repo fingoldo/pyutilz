@@ -6,28 +6,36 @@ lifted at all (an early ``return``, a ``break`` out of an enclosing loop), which
 must import, and - inside a loop - that the rest of the loop body both feeds the range and reads what it writes on the
 next iteration. This module plans and applies such an extraction.
 
-Name events are recorded in EVALUATION order, scope-aware:
+The answers come from the control flow graph of the function (:mod:`pyutilz.dev._name_flow`), so they hold for every way
+through it: a loop that runs zero times, an exception that leaves a ``try`` body in the middle, the next pass of a loop,
+a nested function that reads a variable later.
 
-* an assignment's value before its targets (``x = [... x ...]`` reads ``x`` first), ``x += 1`` as a read then a write,
-  a ``for`` loop's iterable before its target;
-* comprehensions, lambdas and nested ``def``s contribute only the names they read from the enclosing scope;
-* ``except ... as e`` binds ``e`` for its handler only (Python deletes it afterwards), so neither the binding nor the
-  reads of ``e`` inside that handler are data flow of the enclosing function.
+A plan's ``inputs`` are the names whose value the range needs from before; ``outputs`` are the names it binds that
+somebody reads afterwards. An output that the range binds on some paths only is an input as well, because on the other
+paths the old value has to come back.
 
-A plan's ``inputs`` are the names the range reads before binding them that are bound on EVERY path before the range
-(parameters included); ``outputs`` are the names it binds that the rest of the function reads. An output that already
-existed is also an input (the range may bind it on some paths only); a NEW name bound only on some paths and read later
-cannot be returned safely, so such a range is refused, as is one containing ``return``/``yield``/``await`` at its own
-level, a ``break``/``continue`` leaving it, or ``global``/``nonlocal``.
+Whatever would not mean the same in a helper is reported in ``problems``, and then nothing can be applied:
 
-A name that is bound before the range on only SOME paths (a loop target, a name assigned only in a loop body or in one
-arm of an ``if``) is never passed as an input: an eager read of it would raise ``UnboundLocalError`` on the path that
-skipped the binding. Such a name is reported in ``problems``; the caller binds it before the enclosing loop or ``if``
-(a sentinel such as ``seen = None``) and plans again. An ``elif`` clause is refused as a range (see :func:`plan_extraction`).
+* ``return``, ``yield``, ``await``, a ``break`` or ``continue`` that leaves the range, ``global`` and ``nonlocal``, and a
+  name that the function has declared ``global`` or ``nonlocal``;
+* a name that is bound before the range on only SOME paths (a loop target, a name assigned only in a loop body or in one
+  arm of an ``if``): an eager read of it would raise ``UnboundLocalError`` on the path that skipped the binding. Bind it
+  before the enclosing loop or ``if`` (a sentinel such as ``seen = None``) and plan again;
+* a new name that is bound on only some paths and read later, and a name that the range deletes and later code reads;
+* a value that somebody sees while the range is still at work: a handler outside it, a function made before it that reads
+  a name it binds, a function made in it that reads a name bound again afterwards;
+* what depends on the place in the file: ``super()`` and ``__private`` names in a class, ``locals()``, ``globals()``,
+  ``eval`` without a namespace, ``__name__``, and a module-level name that is rebound through ``global`` or that is not
+  there on every path.
+
+Two things the source does not tell and that are taken for granted: a context manager lets exceptions through unless it
+is a known one or is defined in the same module, and nobody replaces the module's names from outside while it runs.
 
 **State mode** (:func:`apply_extraction` ``state_names``): long-lived locals that many stages share can live on one
 state object instead of being threaded through 20-40 parameters. Those names are rewritten to ``<state>.<name>`` in the
-moved code at the TOKEN level, so comments and formatting survive (``ast.unparse`` would drop every comment).
+moved code at their positions, so comments and formatting survive (``ast.unparse`` would drop every comment). The function
+that the block came from gets the same change with :func:`rename_in_function` after its last extraction. A variable without a
+value raises AttributeError then, not UnboundLocalError.
 
 Typical use::
 
@@ -39,184 +47,69 @@ Typical use::
 from __future__ import annotations
 
 import ast
-import builtins
-import io
+import copy
+import keyword
+import os
 import re
-import textwrap
+import sys
 import tokenize
 from dataclasses import dataclass, field
+from itertools import takewhile
 from pathlib import Path
-from typing import Any, Iterable, Optional, Union
+from typing import Any, Dict, Iterable, Iterator, List, NamedTuple, Optional, Sequence, Set, Tuple, Union
 
-# ``match`` statements exist from 3.10; on older interpreters there is no such node to meet.
-_MATCH: "tuple[type, ...]" = (ast.Match,) if hasattr(ast, "Match") else ()
+from pyutilz.dev._module_names import (
+    BUILTINS,
+    OWN_NAMES,
+    SEES_VARIABLES,
+    ModuleNames,
+    absolute_module,
+    call_problem,
+    import_text,
+    module_name,
+    package_of,
+)
+from pyutilz.dev._name_flow import (
+    CAPTURE,
+    ENTER,
+    FUNCTIONS,
+    GLOBAL_LOAD,
+    GLOBAL_STORE,
+    LEAVE,
+    LOAD,
+    MENTION,
+    OUT,
+    REBIND,
+    STEP,
+    STORE,
+    UNBIND,
+    Flow,
+    Reach,
+    called_name,
+    first_line,
+    name_events,
+    own_level,
+    own_parts,
+    params_of,
+)
+from pyutilz.dev._source_file import Position, SourceFile, char_col, edited, must_compile, shifted, string_lines, tokens_of, write_two
 
-
-def _write(path: Path, text: str, *, newline: str) -> None:
-    """``Path.write_text(..., newline=)`` without the 3.10+ keyword: the same bytes on every supported Python."""
-    with open(path, "w", encoding="utf-8", newline=newline) as fh:
-        fh.write(text)
-
-__all__ = ["ExtractionPlan", "ExtractionResult", "rename_in_function", "name_events", "plan_extraction", "apply_extraction", "import_lines", "absolutise_relative_imports"]
+__all__ = [
+    "ExtractionPlan",
+    "ExtractionResult",
+    "absolutise_relative_imports",
+    "apply_extraction",
+    "import_lines",
+    "name_events",
+    "plan_extraction",
+    "rename_in_function",
+]
 
 _LOOPS = (ast.For, ast.AsyncFor, ast.While)
-_SCOPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
-
-
-class _Events(ast.NodeVisitor):
-    """Name loads/stores in evaluation order: ``(line, kind, name)`` with kind ``"load"``/``"store"``.
-
-    Starts with no events.
-    """
-
-    def __init__(self) -> None:
-        self.events: list = []
-
-    def _add(self, line: int, kind: str, name: str) -> None:
-        """Record one event."""
-        self.events.append((line, kind, name))
-
-    def visit_Name(self, node: ast.Name) -> None:
-        """A read or a write of a plain name."""
-        self._add(node.lineno, "load" if isinstance(node.ctx, ast.Load) else "store", node.id)
-
-    def _assign(self, node) -> None:
-        """Assignment: the value (and annotation) is evaluated before the targets are bound."""
-        if getattr(node, "value", None) is not None:
-            self.visit(node.value)
-        if isinstance(node, ast.AnnAssign) and node.annotation is not None:
-            self.visit(node.annotation)
-        for t in node.targets if isinstance(node, ast.Assign) else [node.target]:
-            self.visit(t)
-
-    visit_Assign = visit_AnnAssign = _assign  # noqa: N815 -- ast.NodeVisitor dispatch names
-
-    def visit_NamedExpr(self, node: ast.NamedExpr) -> None:
-        """Walrus: value first, then the binding."""
-        self.visit(node.value)
-        self.visit(node.target)
-
-    def visit_AugAssign(self, node: ast.AugAssign) -> None:
-        """``x += v``: ``v``, then a read and a write of ``x``."""
-        self.visit(node.value)
-        if isinstance(node.target, ast.Name):
-            self._add(node.lineno, "load", node.target.id)
-            self._add(node.lineno, "store", node.target.id)
-        else:
-            self.visit(node.target)
-
-    def _for(self, node) -> None:
-        """Loop: the iterable before the target, then the body and ``else``."""
-        self.visit(node.iter)
-        self.visit(node.target)
-        for st in node.body + node.orelse:
-            self.visit(st)
-
-    visit_For = visit_AsyncFor = _for  # noqa: N815
-
-    def visit_With(self, node) -> None:
-        """Each context expression before its ``as`` target, then the body."""
-        for item in node.items:
-            self.visit(item.context_expr)
-            if item.optional_vars is not None:
-                self.visit(item.optional_vars)
-        for st in node.body:
-            self.visit(st)
-
-    visit_AsyncWith = visit_With  # noqa: N815
-
-    def _free_of(self, nodes: Iterable[ast.AST], bound: set) -> None:
-        """Record the loads of ``nodes`` (a nested scope) that are not bound inside it."""
-        inner = _Events()
-        for n in nodes:
-            inner.visit(n)
-        local = set(bound) | {name for _, k, name in inner.events if k == "store"}
-        for line, k, name in inner.events:
-            if k == "load" and name not in local:
-                self._add(line, "load", name)
-
-    @staticmethod
-    def _params(args: ast.arguments) -> set:
-        """Every parameter name of a function or lambda signature."""
-        every = [*args.posonlyargs, *args.args, *args.kwonlyargs, *([args.vararg] if args.vararg else []), *([args.kwarg] if args.kwarg else [])]
-        return {a.arg for a in every}
-
-    def visit_FunctionDef(self, node) -> None:
-        """Nested def: decorators and defaults are read here, the name is bound, the body contributes only its free reads."""
-        for d in node.decorator_list + node.args.defaults + [d for d in node.args.kw_defaults if d is not None]:
-            self.visit(d)
-        self._add(node.lineno, "store", node.name)
-        self._free_of(node.body, self._params(node.args))
-
-    visit_AsyncFunctionDef = visit_FunctionDef  # noqa: N815
-
-    def visit_ClassDef(self, node: ast.ClassDef) -> None:
-        """Nested class: decorators, bases and keywords are read here, the name is bound, the body contributes its free reads."""
-        for d in node.decorator_list + node.bases + [k.value for k in node.keywords]:
-            self.visit(d)
-        self._add(node.lineno, "store", node.name)
-        self._free_of(node.body, set())
-
-    def visit_Lambda(self, node: ast.Lambda) -> None:
-        """Lambda: defaults are read here, the body contributes its free reads."""
-        for d in node.args.defaults + [d for d in node.args.kw_defaults if d is not None]:
-            self.visit(d)
-        self._free_of([node.body], self._params(node.args))
-
-    def _comprehension(self, node) -> None:
-        """Comprehension: the first iterable is read in the enclosing scope, the rest only through its free reads."""
-        self.visit(node.generators[0].iter)  # evaluated in the enclosing scope
-        inner_nodes: list = []
-        for i, gen in enumerate(node.generators):
-            inner_nodes.append(gen.target)
-            if i:
-                inner_nodes.append(gen.iter)
-            inner_nodes.extend(gen.ifs)
-        inner_nodes.extend(getattr(node, a) for a in ("elt", "key", "value") if hasattr(node, a))
-        self._free_of(inner_nodes, set())
-
-    visit_ListComp = visit_SetComp = visit_GeneratorExp = visit_DictComp = _comprehension  # noqa: N815
-
-    def visit_ExceptHandler(self, node: ast.ExceptHandler) -> None:
-        """Handler: its ``as`` name and the reads of it belong to the handler, not to the enclosing function."""
-        if node.type is not None:
-            self.visit(node.type)
-        inner = _Events()
-        for st in node.body:
-            inner.visit(st)
-        for ev in inner.events:
-            if node.name and ev[2] == node.name:
-                continue
-            self.events.append(ev)
-
-    def visit_Import(self, node) -> None:
-        """An import binds its (first-component or ``as``) name."""
-        for alias in node.names:
-            self._add(node.lineno, "store", (alias.asname or alias.name).split(".")[0])
-
-    visit_ImportFrom = visit_Import  # noqa: N815
-
-    def visit_Delete(self, node: ast.Delete) -> None:
-        """``del name`` counts as a write (the binding changes)."""
-        for t in node.targets:
-            if isinstance(t, ast.Name):
-                self._add(node.lineno, "store", t.id)
-            else:
-                self.visit(t)
-
-    def visit_Global(self, node) -> None:
-        """``global``/``nonlocal`` bind nothing themselves (a block containing one is refused elsewhere)."""
-        pass
-
-    visit_Nonlocal = visit_Global  # noqa: N815
-
-
-def name_events(nodes: Iterable[ast.AST]) -> list:
-    """Evaluation-ordered, scope-aware ``(line, kind, name)`` events of ``nodes`` (see the module docstring)."""
-    v = _Events()
-    for n in nodes:
-        v.visit(n)
-    return v.events
+_BEGIN, _FINISH = "# --- imports (managed) ---", "# --- end imports ---"
+#: Events that have to do with a name of the module, or with none, although the function has a variable of that name: a class body that binds the name reads
+#: the module's one, and an annotation in a function is not evaluated.
+_NOT_THE_VARIABLE = (MENTION, GLOBAL_LOAD, GLOBAL_STORE)
 
 
 @dataclass
@@ -229,465 +122,743 @@ class ExtractionResult:
 
 @dataclass
 class ExtractionPlan:
-    """What lifting ``[start, end]`` of ``func`` into a helper needs; ``problems`` non-empty means it cannot be lifted."""
+    """What lifting ``[start, end]`` of ``func`` into a helper needs; ``problems`` non-empty means it cannot be lifted.
+
+    ``module_names`` are the names that the helper's module has to import, ``typing_names`` those that only annotations mention, ``lazy_imports`` the imports
+    of the function itself that the helper repeats. ``source`` is the text that the plan was made for.
+    """
 
     path: Path
     func: str
     start: int
     end: int
-    inputs: list = field(default_factory=list)
-    outputs: list = field(default_factory=list)
-    module_names: list = field(default_factory=list)
-    lazy_imports: list = field(default_factory=list)
-    problems: list = field(default_factory=list)
+    inputs: List[str] = field(default_factory=list)
+    outputs: List[str] = field(default_factory=list)
+    module_names: List[str] = field(default_factory=list)
+    lazy_imports: List[str] = field(default_factory=list)
+    problems: List[str] = field(default_factory=list)
     in_loop: bool = False
+    typing_names: List[str] = field(default_factory=list)
+    source: str = field(default="", repr=False)
 
 
-def _find_function(tree: ast.Module, func: str):
-    """The (first) function or async function named ``func`` anywhere in ``tree``."""
-    for n in ast.walk(tree):
-        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name == func:
-            return n
-    raise ValueError(f"no function {func!r}")
+# ---- the statements
 
 
-def _container(fn, start: int, end: int):
-    """The statement list holding exactly the statements from ``start`` to ``end``, and whether a loop encloses it."""
-    found: list = []
+class _Place(NamedTuple):
+    """Where a function stands in its module."""
 
-    def walk(node, in_loop: bool) -> None:
-        """Find the body whose overlapped statements all lie inside the range; track whether a loop encloses it."""
-        for fld in ("body", "orelse", "finalbody"):
-            stmts = getattr(node, fld, None)
-            if isinstance(stmts, list) and stmts and isinstance(stmts[0], ast.stmt):
-                # the range may start/end on comment lines: every statement it overlaps must lie fully inside it
-                overlap = [s for s in stmts if s.lineno <= end and s.end_lineno >= start]
-                # the range must also stay inside the statement that owns this body: a range that runs past a loop's
-                # last line into the statement after it would be moved from the loop body alone, and the rest of the
-                # range would be silently dropped from the helper
-                owned = node is fn or (node.lineno <= start and end <= node.end_lineno)
-                if overlap and owned and all(start <= s.lineno and s.end_lineno <= end for s in overlap):
-                    found.append((stmts, in_loop))
-                    return
-        for child in ast.iter_child_nodes(node):
-            if isinstance(child, _SCOPES) and child is not fn:
-                continue
-            if not found:
-                walk(child, in_loop or (isinstance(child, _LOOPS) and child is not fn))
-
-    walk(fn, False)
-    return found[0] if found else (None, False)
+    node: Any  # the definition
+    name: str  # with the classes and functions around it: ``Class.method``
+    around: Tuple[Any, ...]  # those classes and functions, the outermost first
 
 
-def _control_problems(block: list) -> list:
-    """Why ``block`` cannot become a helper: an early return/yield/await, a break/continue leaving it, global/nonlocal."""
-    problems: list = []
+class _Block(NamedTuple):
+    """The statements that a range of lines covers."""
 
-    def walk(node, in_loop: bool) -> None:
-        """Record control-flow problems below ``node``; ``in_loop``: a loop inside the block encloses it."""
-        for child in ast.iter_child_nodes(node):
-            if isinstance(child, _SCOPES):
-                continue
-            if isinstance(child, (ast.Return, ast.Yield, ast.YieldFrom, ast.Await)):
-                problems.append(f"{type(child).__name__} at line {child.lineno}")
-            if isinstance(child, (ast.Break, ast.Continue)) and not in_loop:
-                problems.append(f"{type(child).__name__} at line {child.lineno} leaves the block")
-            if isinstance(child, (ast.Global, ast.Nonlocal)):
-                problems.append(f"{type(child).__name__} at line {child.lineno}")
-            walk(child, in_loop or isinstance(child, _LOOPS))
+    place: _Place
+    stmts: List[ast.stmt]
+    in_loop: bool  # a loop of the function repeats them
+
+
+def _bodies(node: ast.AST) -> List[List[ast.stmt]]:
+    """Every statement list nested directly in ``node``: its body, ``else`` and ``finally``, the handlers and the cases."""
+    lists = [getattr(node, fld, None) for fld in ("body", "orelse", "finalbody")]
+    lists += [part.body for part in [*getattr(node, "handlers", []), *getattr(node, "cases", [])]]
+    return [stmts for stmts in lists if isinstance(stmts, list) and stmts]
+
+
+def _functions(nodes: Iterable[ast.AST], around: Tuple[Any, ...] = ()) -> Iterator[_Place]:
+    """Every function among the statements ``nodes`` and below them, in the order of the text."""
+    for node in nodes:
+        within = around
+        if isinstance(node, (*FUNCTIONS, ast.ClassDef)):
+            within = (*around, node)
+            if isinstance(node, FUNCTIONS):
+                yield _Place(node, ".".join(scope.name for scope in within), around)
+        for stmts in _bodies(node):
+            yield from _functions(stmts, within)
+
+
+def _named(tree: ast.Module, func: str) -> List[_Place]:
+    """The functions that ``func`` can mean: a plain name fits a method as well, ``Class.method`` only that one."""
+    found = [place for place in _functions(tree.body) if place.name == func or place.name.endswith("." + func)]
+    if not found:
+        raise ValueError(f"no function {func!r}")
+    return found
+
+
+def _listed(places: Iterable[_Place]) -> str:
+    """The functions with their lines, for a message."""
+    return ", ".join(f"{place.name} (line {place.node.lineno})" for place in places)
+
+
+def _statements_between(fn: Any, start: int, end: int) -> Optional[Tuple[List[ast.stmt], bool]]:
+    """The statements that the lines cover, all from one body and none of them cut, and whether a loop repeats them; None when there are no such ones."""
+    stmts, in_loop = fn.body, False
+    while True:
+        touched = [s for s in stmts if first_line(s) <= end and int(s.end_lineno or 0) >= start]
+        if touched and all(start <= first_line(s) and int(s.end_lineno or 0) <= end for s in touched):
+            return touched, in_loop
+        if len(touched) != 1 or isinstance(touched[0], (*FUNCTIONS, ast.ClassDef)):
+            return None
+        parent = touched[0]
+        inner = [body for body in _bodies(parent) if first_line(body[0]) <= end and int(body[-1].end_lineno or 0) >= start]
+        if len(inner) != 1:
+            return None
+        stmts = inner[0]
+        in_loop = in_loop or (isinstance(parent, _LOOPS) and stmts is parent.body)  # audit-exempt: default_via_or -- a boolean or a fallback for an empty value, both intended
+
+
+def _stands_alone(lines: Sequence[str], stmts: Sequence[ast.stmt], start: int, end: int) -> bool:
+    """Whether nothing but blank lines and comments stands in the range besides the statements: no ``else:``, no code before or behind them on their lines."""
+    covered = {n for s in stmts for n in range(first_line(s), int(s.end_lineno or 0) + 1)}
+    others = [lines[n - 1].strip() for n in range(start, min(end, len(lines)) + 1) if n not in covered]
+    head: Any = ([*getattr(stmts[0], "decorator_list", []), stmts[0]])[0]
+    last = stmts[-1]
+    before = lines[head.lineno - 1][: char_col(lines[head.lineno - 1], head.col_offset)]
+    last_line = lines[int(last.end_lineno or 0) - 1]
+    behind = last_line[char_col(last_line, int(last.end_col_offset or 0)) :]
+    alone = before.strip() in ("", "@") and re.fullmatch(r"\s*;?\s*(#.*)?", behind) is not None
+    return alone and not any(text and not text.startswith("#") for text in others)
+
+
+def _find_block(tree: ast.Module, text: str, func: str, start: int, end: int) -> Union[_Block, str]:
+    """The statements of the lines ``[start, end]`` in the function ``func``, or the reason why they are none that can be moved."""
+    places = _named(tree, func)
+    holding = [place for place in places if place.node.lineno <= start <= int(place.node.end_lineno or 0)]
+    if not holding and len(places) > 1:
+        return f"lines {start}-{end} are in none of the functions named {func}: {_listed(places)}"
+    place = (holding or places)[-1]
+    fn, lines = place.node, text.split("\n")
+    found = _statements_between(fn, start, end)
+    if found is None or not _stands_alone(lines, found[0], start, end):
+        return f"lines {start}-{end} are not whole statements of one body of {func}"
+    stmts, in_loop = found
+    first = stmts[0]
+    line = lines[first.lineno - 1]
+    if isinstance(first, ast.If) and line[char_col(line, first.col_offset) :].startswith("elif"):
+        return (
+            f"lines {start}-{end} are an elif clause (line {first.lineno}); an elif cannot be lifted alone, so extract the whole "
+            f"if statement or statements inside one of its branches"
+        )
+    if first is fn.body[0] and ast.get_docstring(fn, clean=False) is not None:
+        return f"line {first.lineno} is the docstring of {func}"
+    return _Block(place, stmts, in_loop)
+
+
+# ---- what cannot live in a helper
+
+
+def _control_problems(block: Sequence[ast.stmt]) -> List[str]:
+    """Statements that work only in the function itself: an early return, yield or await, a break or continue leaving the block, global and nonlocal."""
+    problems: List[str] = []
+    leaving = (ast.Return, ast.Yield, ast.YieldFrom, ast.Await, ast.AsyncFor, ast.AsyncWith, ast.Global, ast.Nonlocal)
+
+    def walk(node: ast.AST, in_loop: bool) -> None:
+        """Look at ``node`` and what is below it in the same scope; ``in_loop``: a loop of the block is around it."""
+        line = getattr(node, "lineno", 0)
+        if isinstance(node, leaving):
+            problems.append(f"{type(node).__name__} at line {line}")
+        elif isinstance(node, (ast.Break, ast.Continue)) and not in_loop:
+            problems.append(f"{type(node).__name__} at line {line} leaves the block")
+        elif any(gen.is_async for gen in getattr(node, "generators", [])):
+            problems.append(f"async comprehension at line {line}")
+        repeated = {id(st) for st in node.body} if isinstance(node, _LOOPS) else set()  # what is in ``else`` belongs to the loop around
+        for child in own_parts(node):
+            walk(child, in_loop or id(child) in repeated)  # audit-exempt: default_via_or -- a boolean or a fallback for an empty value, both intended
 
     for st in block:
-        if isinstance(st, _SCOPES):  # a nested def/class moves whole; its own returns are its business
-            continue
-        if isinstance(st, ast.Return):
-            problems.append(f"Return at line {st.lineno}")
-        walk(st, isinstance(st, _LOOPS))
+        walk(st, False)
     return problems
 
 
-def _definitely_bound(stmts: list) -> set:
-    """Names every path through ``stmts`` binds: plain statements, both arms of an if/else, a with-body."""
-    out: set = set()
-    for st in stmts:
-        if isinstance(st, ast.If):
-            out |= _definitely_bound(st.body) & _definitely_bound(st.orelse) if st.orelse else set()
-        elif isinstance(st, (ast.With, ast.AsyncWith)):
-            out |= _definitely_bound(st.body)
-        elif isinstance(st, (ast.For, ast.AsyncFor, ast.While, ast.Try, *_MATCH)):
-            continue
+def _outside_classes(nodes: Iterable[ast.AST]) -> Iterator[ast.AST]:
+    """``nodes`` and everything below them except the bodies of classes."""
+    for node in nodes:
+        yield node
+        yield from _outside_classes(own_parts(node) if isinstance(node, ast.ClassDef) else ast.iter_child_nodes(node))
+
+
+def _is_private(node: ast.AST) -> bool:
+    """Whether the node carries a name like ``__x``, which the compiler rewrites to ``_Class__x`` inside a class."""
+    names = [getattr(node, fld, None) for fld in ("id", "attr", "name", "arg", "asname")]
+    return any(isinstance(name, str) and name.startswith("__") and not name.endswith("__") for name in names)
+
+
+def _place_problems(block: _Block, binds: bool) -> List[str]:
+    """Code whose meaning depends on the function, the class or the module where it stands; ``binds``: the block binds some name."""
+    own = {id(n) for n in own_level(block.stmts)}
+    calls = [call_problem(n, id(n) in own, deeper=True) for st in block.stmts for n in ast.walk(st) if isinstance(n, ast.Call)]
+    problems = [text for text in calls if text]
+    if binds:
+        rest = [n for n in own_level(block.place.node.body) if isinstance(n, ast.Call) and id(n) not in own and called_name(n.func) in SEES_VARIABLES]
+        problems += [f"{text}, and the block binds some of them" for text in (call_problem(n, True) for n in rest) if text]
+    if any(isinstance(scope, ast.ClassDef) for scope in block.place.around):
+        for node in _outside_classes(block.stmts):
+            if isinstance(node, ast.Call) and called_name(node.func) == "super" and isinstance(node.func, ast.Name) and not node.args:
+                problems.append(f"super() without arguments at line {node.lineno} works only inside the class")
+            elif _is_private(node):
+                line = getattr(node, "lineno", block.stmts[0].lineno)
+                problems.append(f"a private name (two leading underscores) at line {line} works only inside the class")
+    return problems
+
+
+# ---- names
+
+
+class _Seen(NamedTuple):
+    """What may have been done so far to each name, on one way or another: sets of names as in :class:`Reach`."""
+
+    untouched: int
+    bound: int
+    unbound: int
+
+    def __or__(self, other: Any) -> "_Seen":
+        """What may have been done on either of two ways."""
+        return _Seen(self.untouched | other.untouched, self.bound | other.bound, self.unbound | other.unbound)
+
+
+def _behind(flow: Flow, starts: Iterable[int]) -> Set[int]:
+    """The nodes that control can come to after ``starts``."""
+    out: Set[int] = set()
+    waiting = list(starts)
+    while waiting:
+        n = waiting.pop()
+        caught = flow.caught[n]
+        for target in [*flow.next[n], *([caught] if caught is not None and caught != OUT else [])]:
+            if target not in out:
+                out.add(target)
+                waiting.append(target)
+    return out
+
+
+def _bound_in(flow: Flow, nodes: Iterable[int]) -> Set[str]:
+    """The names that get another value, or none, at one of the nodes."""
+    return {flow.names[n] for n in nodes if flow.kinds[n] in (STORE, UNBIND, REBIND)}
+
+
+class _Around:
+    """The variables of the functions around a nested function.
+
+    ``names`` are all of them. ``certain`` have a value whenever the nested function runs, and nobody but the function around it gives them another one;
+    ``steady`` are those among them that keep it for good.
+    """
+
+    def __init__(self, module: ModuleNames, place: _Place) -> None:
+        self.names: Set[str] = set()
+        self.certain: Set[str] = set()
+        self.steady: Set[str] = set()
+        chain = [*place.around, place.node]
+        for outer, inner in zip(chain, chain[1:]):
+            if isinstance(outer, ast.ClassDef):
+                continue  # its names are attributes, which the functions in it do not see
+            flow = Flow("function", outer.body, params=params_of(outer.args), lazy_annotations=module.lazy_annotations, swallows=module.swallows)
+            reach = Reach(flow)
+            made = [(n, reach.before[n]) for n, ref in enumerate(flow.refs) if ref is inner and flow.kinds[n] == STORE]
+            bound = [set(reach.names(state.always)) for _, state in made if state is not None]
+            certain = (set.intersection(*bound) if bound else set()) | {inner.name}
+            certain -= {name for name, kind in zip(flow.names, flow.kinds) if kind in (UNBIND, REBIND)}
+            own = flow.own_names()
+            self.names |= own
+            self.certain = (self.certain - own) | certain
+            self.steady = (self.steady - own) | (certain - _bound_in(flow, _behind(flow, [n for n, _ in made])))
+
+
+def _said(text: str, names: Iterable[str]) -> List[str]:
+    """One problem about some names, none when there are no names."""
+    listed = sorted(names)
+    return [f"{text}: {listed}"] if listed else []
+
+
+class _Names:
+    """What the block does to names, seen from the function around it.
+
+    Args:
+        module: the names of the module.
+        block: the statements.
+    """
+
+    def __init__(self, module: ModuleNames, block: _Block) -> None:
+        fn = block.place.node
+        self.func = block.place.name
+        self.module = module
+        self.around = _Around(module, block.place)
+        self.params = params_of(fn.args) | {p.name for p in getattr(fn, "type_params", [])}
+        ends = (block.stmts[0], block.stmts[-1])
+        flow = Flow("function", fn.body, params=self.params, lazy_annotations=module.lazy_annotations, block=ends, swallows=module.swallows)
+        self.flow = flow
+        self.reach = Reach(flow)
+        self.own = flow.own_names()
+        self.imports = {id(alias): node for node in own_level(fn.body) if isinstance(node, (ast.Import, ast.ImportFrom)) for alias in node.names}
+        self.guarded = {id(n) for t in own_level(fn.body) if isinstance(t, ast.Try) for n in own_level(t.body)}
+        # A block in a ``finally`` is there twice: once for the ordinary way and once for exceptions.
+        starts = [(n, state) for n, state in enumerate(self.reach.before) if state is not None and flow.kinds[n] == ENTER]
+        self.reached = bool(starts)
+        self.always, self.ever, self.captured, self.rebound = (-1 if starts else 0), 0, 0, 0
+        for _, state in starts:
+            self.always &= state.always
+            self.ever |= state.ever
+            self.captured |= state.captured
+            self.rebound |= state.rebound
+        self.seen: Dict[int, _Seen] = {}
+        self.exits: List[Tuple[int, _Seen]] = []  # where control goes that leaves the block before its end, and what was done until then
+        self._run([n for n, _ in starts])
+        self.inside = [n for n in sorted(self.seen) if flow.inside[n]]
+        self.leaves = [n for n in self.seen if flow.kinds[n] == LEAVE]
+        self.end = _Seen(0, 0, 0)
+        self.read_later = 0
+        for n in self.leaves:
+            self.end |= self.seen[n]
+            self.read_later |= self.reach.live[n]
+
+    def _run(self, starts: List[int]) -> None:
+        """Follow every way through the block and note what may have been done on the way to each node."""
+        flow = self.flow
+        everything = self.reach.bits([*flow.names, *self.params])
+        self.seen = {n: _Seen(everything, 0, 0) for n in starts}
+        waiting = list(starts)
+        while waiting:
+            n = waiting.pop()
+            state = after = self.seen[n]
+            own = self.reach.bits([flow.names[n]])
+            if flow.kinds[n] == STORE:
+                after = _Seen(state.untouched & ~own, state.bound | own, state.unbound & ~own)
+            elif flow.kinds[n] == UNBIND:
+                after = _Seen(state.untouched & ~own, state.bound & ~own, state.unbound | own)
+            caught = flow.caught[n]
+            targets = [(t, after) for t in flow.next[n]] + ([(caught, state)] if caught is not None and caught != OUT else [])
+            for target, new in targets:
+                if not flow.inside[target] and flow.kinds[target] != LEAVE:
+                    self.exits.append((target, new))
+                    continue
+                old = self.seen.get(target)
+                merged = new if old is None else old | new
+                if merged != old:
+                    self.seen[target] = merged
+                    if flow.kinds[target] != LEAVE:
+                        waiting.append(target)
+
+    def of_kind(self, *kinds: str) -> List[str]:
+        """The names to which something of ``kinds`` happens in the block, in the order of evaluation."""
+        return list(dict.fromkeys(self.flow.names[n] for n in self.inside if self.flow.kinds[n] in kinds))
+
+    # ---- inputs and outputs
+
+    def _take(self, plan: ExtractionPlan, name: str, half: Set[str], otherwise: Set[str]) -> None:
+        """The block needs the value that the name has before it."""
+        own = self.reach.bits([name])
+        if self.always & own:
+            plan.inputs += [name] if name not in plan.inputs else []
         else:
-            out |= {n for _, k, n in name_events([st]) if k == "store"}
-    return out
+            (half if self.ever & own else otherwise).add(name)
 
+    def fill(self, plan: ExtractionPlan) -> None:
+        """Write what goes in and out, and what speaks against it, into the plan."""
+        half: Set[str] = set()  # bound before the block on only some paths
+        never: Set[str] = set()  # not bound before it at all
+        risky: Set[str] = set()
+        unsure: Set[str] = set()
+        for n in self.inside:
+            kind, name = self.flow.kinds[n], self.flow.names[n]
+            if kind not in (LOAD, CAPTURE):
+                continue
+            if name in self.own:
+                if self.seen[n].untouched & self.reach.bits([name]):
+                    self._take(plan, name, half, never)
+            elif name in self.around.names:
+                if name in (self.around.certain if kind == LOAD else self.around.steady):
+                    plan.inputs += [name] if name not in plan.inputs else []
+                else:
+                    unsure.add(name)
+        wanted = self.read_later | self.captured
+        plan.outputs = [name for name in self.reach.names(self.end.bound & wanted) if name in self.own]
+        for name in plan.outputs:
+            if self.end.untouched & self.reach.bits([name]):
+                self._take(plan, name, half, risky)
+        plan.problems += _said("new names bound only on some paths and read later", risky)
+        if half:
+            plan.problems.append(
+                f"names bound before the block on only some paths (a loop target, or a name bound only in a loop body or one arm of an if): "
+                f"{sorted(half)}; bind them before the enclosing loop or if (e.g. a None sentinel) so the block receives them"
+            )
+        # what the block binds by itself, on whichever way, it can also read by itself
+        plan.problems += _said(f"reads names of {self.func} not available at the block", never - set(self.of_kind(STORE)))
+        plan.problems += _said(f"variables of the functions around {self.func} that may have no value yet, or get another one", unsure)
+        plan.problems += self._seen_from_outside(wanted) + self._shared_with_functions() + self._module_level(plan)
+        self._repeat_imports(plan)
 
-def _must_bind(stmts: list) -> set:
-    """Names EVERY path through ``stmts`` binds: plain statements, both arms of an if/else, a with-body, a try whose body
-    (or else) and every handler bind them. A loop body may run zero times, so a loop binds nothing for certain."""
-    out: set = set()
-    for st in stmts:
-        if isinstance(st, ast.If):
-            if st.orelse:
-                out |= _must_bind(st.body) & _must_bind(st.orelse)
-        elif isinstance(st, (ast.With, ast.AsyncWith)):
-            out |= _must_bind(st.body)
-        elif isinstance(st, ast.Try):
-            normal = _must_bind(st.body) | _must_bind(st.orelse)
-            if st.handlers:
-                normal &= set.intersection(*[_must_bind(h.body) for h in st.handlers])
-            out |= normal | _must_bind(st.finalbody)
-        elif isinstance(st, (ast.For, ast.AsyncFor, ast.While, *_MATCH)):
-            continue
-        else:
-            out |= {n for _, k, n in name_events([st]) if k == "store"}
-    return out
+    def _seen_from_outside(self, wanted: int) -> List[str]:
+        """What others would see of the block before it is finished, and what it takes away from them."""
+        names, live = self.reach.names, self.reach.live
+        at_exit = at_work = 0
+        for target, state in self.exits:
+            at_exit |= (state.bound | state.unbound) & live[target]
+        for n in self.inside:
+            if self.flow.kinds[n] == STEP:
+                at_work |= (self.seen[n].bound | self.seen[n].unbound) & self.captured
+        declared = [name for name in self.of_kind(STORE, UNBIND) if name in self.flow.declared_nonlocal] + self.of_kind(GLOBAL_STORE)
+        return [
+            *_said("names that the block deletes and that are read later", names(self.end.unbound & wanted)),
+            *_said("names that the block binds and that code outside it reads when the block is left by an exception", names(at_exit)),
+            *_said("names that the block binds while a function made before it can still read them", names(at_work)),
+            *_said(f"names that {self.func} declares global or nonlocal and that the block binds", declared),
+        ]
 
+    def _shared_with_functions(self) -> List[str]:
+        """Variables that a nested function and the code around it both use, one of them inside the block and the other one outside."""
+        flow = self.flow
+        used = self.of_kind(LOAD, STORE, UNBIND, CAPTURE)
+        outside = {name for name, inside in zip(flow.names, flow.inside) if not inside} | self.params
+        taken = [name for name in self.of_kind(REBIND) if name not in self.own or name in outside]
+        again = _bound_in(flow, _behind(flow, self.leaves))
+        return [
+            *_said("names that a function made before the block binds (nonlocal) and that the block uses", set(used) & set(self.reach.names(self.rebound))),
+            *_said("names that a function made in the block binds (nonlocal) and that are used outside it", taken),
+            *_said("names that a function made in the block reads and that are bound again after it", set(self.of_kind(CAPTURE)) & self.own & again),
+        ]
 
-def _holds(stmts: list, probe: ast.AST) -> bool:
-    """True when ``probe`` is one of the statements in ``stmts`` or nested anywhere below them."""
-    return any(n is probe for s in stmts for n in ast.walk(s))
+    def _module_level(self, plan: ExtractionPlan) -> List[str]:
+        """Find out where the names come from that are not variables of any function: they have to be the same thing in the helper's module."""
+        module = self.module
+        elsewhere = self.own | self.around.names
+        read = {name for name in self.of_kind(LOAD, CAPTURE) if name not in elsewhere} | set(self.of_kind(GLOBAL_LOAD))
+        personal = read & OWN_NAMES
+        shared = read & module.rebound
+        partial = {name for name in read - personal - shared if module.binds(name) and name not in module.always}
+        plain = {name for name in read if not module.binds(name) and name in BUILTINS and not module.stars}
+        unknown = {name for name in read - personal - plain if not module.binds(name)}
+        plan.module_names = sorted(read - personal - shared - partial - plain - unknown)
+        plan.typing_names = sorted({name for name in self.of_kind(MENTION) if name not in elsewhere and module.binds(name)} - read - module.rebound)
+        return [
+            *_said("names that every module has for itself", personal),
+            *_said("module-level names that a function binds (global), which a copy in another module would not follow", shared),
+            *_said("module-level names that are not bound on every path", partial),
+            *_said("names that nothing in sight binds (a star import may, or somebody from outside)", unknown),
+        ]
 
-
-def _target_names(target: ast.AST) -> set:
-    """Every plain name a ``for`` target or ``with ... as`` target binds."""
-    return {n.id for n in ast.walk(target) if isinstance(n, ast.Name)}
-
-
-def _definite_before(body: list, probe: ast.stmt) -> set:
-    """Names bound on EVERY path that reaches ``probe`` (the block's first statement) from the top of ``body``: the
-    statements before it, plus what the enclosing constructs bind on the way in (a loop target, a ``with`` target, an
-    ``except ... as`` name)."""
-    out: set = set()
-    for st in body:
-        if st is probe:
-            return out
-        if _holds([st], probe):
-            return out | _definite_inside(st, probe)
-        out |= _must_bind([st])
-    return out
-
-
-def _entry_names(st: ast.stmt, probe: ast.stmt) -> set:
-    """Names a compound statement ``st`` binds on the way into ``probe``: a for target, ``with ... as`` targets, and the
-    ``except ... as`` name of the handler that contains it."""
-    out: set = set()
-    if isinstance(st, (ast.For, ast.AsyncFor)) and _holds(st.body, probe):
-        out |= _target_names(st.target)
-    if isinstance(st, (ast.With, ast.AsyncWith)) and _holds(st.body, probe):
-        for item in st.items:
-            if item.optional_vars is not None:
-                out |= _target_names(item.optional_vars)
-    for handler in getattr(st, "handlers", []):
-        if handler.name and _holds(handler.body, probe):
-            out.add(handler.name)
-    return out
-
-
-def _sub_bodies(st: ast.stmt) -> list:
-    """Every statement list nested directly in ``st``: its bodies, else/finally clauses, handler and match-case bodies."""
-    bodies = [getattr(st, fld) for fld in ("body", "orelse", "finalbody") if isinstance(getattr(st, fld, None), list)]
-    bodies += [h.body for h in getattr(st, "handlers", [])] + [c.body for c in getattr(st, "cases", [])]
-    return [b for b in bodies if b]
-
-
-def _definite_inside(st: ast.stmt, probe: ast.stmt) -> set:
-    """What the compound statement ``st`` (which contains ``probe``) binds on every path into ``probe``."""
-    out = _entry_names(st, probe)
-    for sub in _sub_bodies(st):
-        if _holds(sub, probe):
-            return out | _definite_before(sub, probe)
-    return out
-
-
-def _elif_ids(fn: ast.AST, src_lines: list) -> set:
-    """ids of the ``if`` nodes that are ``elif`` clauses: the sole statement of a parent's ``orelse`` whose source line
-    starts with ``elif`` (an ``else:`` followed by a nested ``if`` starts with ``if`` and is not one)."""
-    out: set = set()
-    for node in ast.walk(fn):
-        if isinstance(node, ast.If) and len(node.orelse) == 1 and isinstance(node.orelse[0], ast.If):
-            child = node.orelse[0]
-            if src_lines[child.lineno - 1].lstrip().startswith("elif"):
-                out.add(id(child))
-    return out
-
-
-def _never_reads_prior_binding(later: list, name: str) -> bool:
-    """True when the statements after the block cannot read the value the block bound to ``name``: a top-level statement
-    rebinds it before any read, or every read of it sits inside a ``for`` loop whose own target rebinds it."""
-    for st in later:
-        mentions = [e for e in name_events([st]) if e[2] == name]
-        if not mentions:
-            continue
-        if not isinstance(st, (ast.If, ast.For, ast.AsyncFor, ast.While, ast.Try, ast.With, ast.AsyncWith, *_MATCH)) and mentions[0][1] == "store":
-            return True  # rebound unconditionally before this statement reads it
-        break
-    rebinding_loops = [n for st in later for n in ast.walk(st) if isinstance(n, (ast.For, ast.AsyncFor))
-                       and any(isinstance(t, ast.Name) and t.id == name for t in ast.walk(n.target))]
-    # the body only: a loop's ``else`` also runs after zero iterations, when the name still holds the block's value
-    inside = {id(x) for loop in rebinding_loops for body_st in loop.body for x in ast.walk(body_st)}
-    reads = [x for st in later for x in ast.walk(st) if isinstance(x, ast.Name) and x.id == name and isinstance(x.ctx, ast.Load)]
-    if not reads:
-        return True
-    return all(id(r) in inside for r in reads)
-
-
-def _module_names(tree: ast.Module) -> set:
-    """Every name bound at the top level of ``tree`` (assignments, imports, defs, classes)."""
-    names: set = set()
-    for node in tree.body:
-        names |= {n for _, k, n in name_events([node]) if k == "store"}
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            names.add(node.name)
-    return names
-
-
-def _route_outputs(plan: ExtractionPlan, defined_before: set, definite: set, top: set) -> set:
-    """An output that existed before the block is an input when bound on every path before it; otherwise, when the block
-    does not bind it on every path either, it is returned as needing a pre-bind. Returns those names."""
-    needs: set = set()
-    for n in plan.outputs:
-        if n in defined_before:
-            if n in definite:
-                if n not in plan.inputs:
-                    plan.inputs.append(n)
-            elif n not in top:
-                needs.add(n)
-    return needs
-
-
-def _plan_block_io(
-    plan: ExtractionPlan,
-    fn: Any,
-    block: list,
-    events: list,
-    block_ev: list,
-    params: set,
-    start: int,
-    end: int,
-    in_loop: bool,
-) -> set:
-    """Fill ``plan.inputs``, ``plan.outputs`` and ``plan.problems`` for the block's reads and bindings. Returns the names
-    that are bound before the block on only some paths and that the block needs (reads them before binding them, or
-    returns them while binding them on some paths only): these are never inputs and are reported as problems."""
-    outside = [e for e in events if not (start <= e[0] <= end)]
-    before = outside if in_loop else [e for e in outside if e[0] < start]
-    after = outside if in_loop else [e for e in outside if e[0] > end]
-    defined_before = params | {n for _, k, n in before if k == "store"}
-    definite = params | (_definite_before(fn.body, block[0]) if block else set())
-    needs_pre_bind: set = set()
-    bound: set = set()
-    for _, kind, name in block_ev:
-        if kind == "load" and name not in bound and name in defined_before and name not in plan.inputs and name not in needs_pre_bind:
-            if name in definite:
-                plan.inputs.append(name)
-            else:
-                needs_pre_bind.add(name)
-        if kind == "store":
-            bound.add(name)
-    read_after = {n for _, k, n in after if k == "load"}
-    plan.outputs = sorted(n for n in bound if n in read_after)
-    # a NEW name bound only on some paths cannot be returned safely - unless the rest of the function never reads the
-    # block's binding (it rebinds first, or only reads it inside loops that rebind it)
-    top = _definitely_bound(block)
-    needs_pre_bind |= _route_outputs(plan, defined_before, definite, top)
-    later = [s for s in fn.body if s.lineno > end] if not in_loop else []
-    unread = {n for n in plan.outputs if n not in defined_before and n not in top and later and _never_reads_prior_binding(later, n)}
-    plan.outputs = [n for n in plan.outputs if n not in unread]
-    risky = [n for n in plan.outputs if n not in defined_before and n not in top]
-    if risky:
-        plan.problems.append(f"new names bound only on some paths and read later: {risky}")
-    if needs_pre_bind:
-        plan.problems.append(
-            f"names bound before the block on only some paths (a loop target, or a name bound only in a loop body or one arm of an if): "
-            f"{sorted(needs_pre_bind)}; bind them before the enclosing loop or if (e.g. a None sentinel) so the block receives them"
-        )
-    plan.problems += _control_problems(block)
-    return needs_pre_bind
-
-
-def _guarded_import_ids(fn: ast.AST) -> set:
-    """ids of every import node nested under a ``try:`` body (optional dependencies)."""
-    guarded: set = set()
-    for node in ast.walk(fn):
-        if isinstance(node, ast.Try):
-            for sub in node.body:
-                guarded |= {id(n) for n in ast.walk(sub) if isinstance(n, (ast.Import, ast.ImportFrom))}
-    return guarded
-
-
-def _function_imports(fn: ast.AST, src_text: str, guarded: set) -> dict:
-    """Map each unguarded name bound by an import inside ``fn`` to the source text of its first such import."""
-    imports: dict = {}
-    for st in ast.walk(fn):
-        if isinstance(st, (ast.Import, ast.ImportFrom)) and id(st) not in guarded:
-            for alias in st.names:
-                imports.setdefault((alias.asname or alias.name).split(".")[0], ast.get_source_segment(src_text, st))
-    return imports
-
-
-def _move_lazy_imports_out_of_inputs(plan: ExtractionPlan, fn: ast.AST, src_text: str, params: set) -> dict:
-    """Drop function-level (lazy) imports from ``plan.inputs`` into ``plan.lazy_imports``; returns the import map."""
-    # An input the function binds ONLY through a function-level (lazy) import is re-imported inside the helper, lazily,
-    # instead of becoming a parameter: the lazy import usually exists to break a cycle, and a helper should get its own.
-    # imports inside ``try:`` (optional dependencies) stay parameters: re-importing them unguarded could raise
-    imports = _function_imports(fn, src_text, _guarded_import_ids(fn))
-    other_binding: set = set()
-    for node in ast.walk(fn):
-        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
-            other_binding.add(node.id)
-    for n in list(plan.inputs):
-        if n in imports and n not in other_binding and n not in params:
-            plan.inputs.remove(n)
-            if imports[n] not in plan.lazy_imports:
-                plan.lazy_imports.append(imports[n])
-    return imports
+    def _repeat_imports(self, plan: ExtractionPlan) -> None:
+        """An input that nothing but an import in the function binds is imported again in the helper, lazily, instead of being passed: such an import usually
+        exists to break a cycle, and a helper should get its own. One inside ``try`` (an optional dependency) stays a parameter: repeated without its guard it
+        could raise."""
+        sources: Dict[str, List[Optional[ast.AST]]] = {}
+        for kind, name, ref in zip(self.flow.kinds, self.flow.names, self.flow.refs):
+            if kind in (STORE, UNBIND, REBIND):
+                sources.setdefault(name, []).append(ref)
+        kept = self.params | set(self.of_kind(STORE, UNBIND))
+        for name in [n for n in plan.inputs if n in sources and n not in kept]:
+            found = [(self.imports.get(id(ref)), ref) for ref in sources[name]]
+            texts = {import_text(node, alias) if node is not None and id(node) not in self.guarded else "" for node, alias in found}  # type: ignore[arg-type]
+            line = texts.pop()
+            if line and not texts:
+                plan.inputs.remove(name)
+                plan.lazy_imports += [line] if line not in plan.lazy_imports else []
 
 
 def plan_extraction(path: Union[str, Path], func: str, start: int, end: int) -> ExtractionPlan:
     """Plan lifting the statements of ``func`` spanning lines ``[start, end]`` (one body, whole statements) into a helper.
+
+    ``func`` may be written ``Class.method``; of several functions with one name the one is meant that contains the lines.
 
     An ``elif`` clause is refused: its range is a clause of its parent ``if``, and a helper cannot start with ``elif``.
     Lift the whole ``if`` statement, or a range inside one of its branches, instead. A name bound before the range on
     only some paths is never an input (see the module docstring); it is reported in ``problems`` so the caller can
     pre-bind it. ``problems`` non-empty means the range cannot be lifted as planned.
     """
-    path = Path(path)
-    src_text = path.read_text(encoding="utf-8")
-    tree = ast.parse(src_text, filename=str(path))
-    fn = _find_function(tree, func)
-    stmts, in_loop = _container(fn, start, end)
-    plan = ExtractionPlan(path=path, func=func, start=start, end=end, in_loop=in_loop)
-    if stmts is None:
-        plan.problems.append(f"lines {start}-{end} are not whole statements of one body of {func}")
+    text = SourceFile.read(path).text
+    plan = ExtractionPlan(path=Path(path), func=func, start=start, end=end, source=text)
+    tree = ast.parse(text, filename=str(path))
+    block = _find_block(tree, text, func, start, end)
+    if isinstance(block, str):
+        plan.problems.append(block)
         return plan
-    block = [s for s in stmts if s.lineno >= start and s.end_lineno <= end]
-    elifs = _elif_ids(fn, src_text.splitlines())
-    clauses = [s.lineno for s in block if id(s) in elifs]
-    if clauses:
-        plan.problems.append(
-            f"lines {start}-{end} are an elif clause (line {clauses[0]}); an elif cannot be lifted alone, so extract the whole "
-            f"if statement or statements inside one of its branches"
-        )
+    plan.in_loop = block.in_loop
+    names = _Names(ModuleNames(tree), block)
+    if not names.reached:
+        plan.problems.append(f"control never comes to lines {start}-{end}")
         return plan
-    params = _Events._params(fn.args)
-    events = name_events(fn.body)
-    block_ev = name_events(block)
-    needs_pre_bind = _plan_block_io(plan, fn, block, events, block_ev, params, start, end, in_loop)
-    module = _module_names(tree)
-    bound = {n for _, k, n in block_ev if k == "store"}
-    loads = {n for _, k, n in block_ev if k == "load"}
-    plan.module_names = sorted(n for n in loads - bound - set(plan.inputs) if n in module and not hasattr(builtins, n))
-    imports = _move_lazy_imports_out_of_inputs(plan, fn, src_text, params)
-    fn_bound = {n for _, k, n in events if k == "store"} | params
-    unknown = sorted(n for n in loads - bound - set(plan.inputs) if n in fn_bound and n not in module and n not in imports and n not in needs_pre_bind)
-    if unknown:
-        plan.problems.append(f"reads names of {func} not available at the block: {unknown}")
+    names.fill(plan)
+    plan.problems += _control_problems(block.stmts) + _place_problems(block, bool(names.of_kind(STORE, UNBIND)))
     return plan
 
 
-def absolutise_relative_imports(text: str, module: str) -> str:
-    """Rewrite ``from .x import y`` in code taken from ``module`` to the absolute module it meant there."""
-    pkg = module.split(".")[:-1]
-
-    def fix(m: "re.Match") -> str:
-        """The absolute form of one relative ``from ... import``."""
-        dots, mod = m.group(2), m.group(3) or ""
-        parts = pkg[: len(pkg) - (len(dots) - 1)]
-        return str(m.group(1)) + "from " + ".".join(parts + ([mod] if mod else [])) + " import"
-
-    return re.sub(r"^(\s*)from (\.+)([\w.]*)? import", fix, text, flags=re.M)
+# ---- imports
 
 
-def import_lines(path: Union[str, Path], module: str, names: Iterable[str]) -> list:
-    """One import line per name, from where ``module`` (the file at ``path``) gets it: the same import statement made
-    absolute for an imported name, ``from module import name`` for a name the module defines itself."""
-    tree = ast.parse(Path(path).read_text(encoding="utf-8"))
-    pkg = module.split(".")[:-1]
-    origin: dict = {}
-    for node in tree.body:
-        if isinstance(node, ast.Import):
-            for a in node.names:
-                bound = a.asname or a.name.split(".")[0]
-                origin[bound] = f"import {a.name} as {a.asname}" if a.asname else f"import {a.name.split('.')[0]}"
-        elif isinstance(node, ast.ImportFrom):
-            base = node.module or ""
-            if node.level:
-                base = ".".join(pkg[: len(pkg) - (node.level - 1)] + ([node.module] if node.module else []))
-            for a in node.names:
-                origin[a.asname or a.name] = f"from {base} import {a.name}" + (f" as {a.asname}" if a.asname else "")
-    return [origin.get(n, f"from {module} import {n}") for n in names]
+def absolutise_relative_imports(text: str, module: str, *, is_package: bool = False) -> str:
+    """Rewrite ``from .x import y`` in code taken from ``module`` to the absolute module it meant there.
 
-
-def rename_in_function(path: Union[str, Path], func: str, mapping: dict) -> int:
-    """Rewrite every use of the local names in ``mapping`` inside ``func`` to the mapped expression (e.g.
-    ``{"_hybrid_orth_pre_recipes": "recipes.hybrid_orth"}``), at token level so comments and layout survive.
-
-    Refuses (``ValueError``) when a name is a parameter of ``func``, is read by a nested scope (a closure would still
-    see the old name), appears inside an f-string, or ``func`` calls ``locals``/``vars``/``eval``/``exec``. After the
-    rewrite the function is re-parsed and must contain no ``Name`` node for any mapped name. Returns the number of
-    occurrences rewritten.
+    ``is_package``: the code comes from the ``__init__.py`` of the package ``module``, so one dot means ``module`` itself. An import that goes beyond the
+    top-level package raises ValueError.
     """
-    path = Path(path)
-    raw = path.read_bytes().decode("utf-8")
-    nl = "\r\n" if "\r\n" in raw else "\n"
-    src = raw.replace("\r\n", "\n")
-    fn = _find_function(ast.parse(src), func)
-    names = set(mapping)
-    if names & _Events._params(fn.args):
-        raise ValueError(f"parameters cannot be renamed: {sorted(names & _Events._params(fn.args))}")
+    package = package_of(module, is_package=is_package)
+    toks = [tok for tok in tokens_of(text) if tok.type not in (tokenize.NL, tokenize.COMMENT)]
+    edits: List[Tuple[Position, Position, str]] = []
+    depth = 0
+    fresh = True  # a statement can begin with the next token
+    for i, tok in enumerate(toks):
+        if fresh and tok.string == "from" and toks[i + 1].string in (".", "..."):
+            name = list(takewhile(lambda t: t.string != "import", toks[i + 1 :]))
+            dots = len("".join(t.string for t in name)) - len("".join(t.string for t in name).lstrip("."))
+            target = absolute_module(dots, "".join(t.string for t in name).lstrip("."), package)
+            continued = " \\\n" * (name[-1].end[0] - name[0].start[0])  # keep the number of lines
+            before = " " if tok.end == name[0].start else ""
+            behind = " " if toks[i + 1 + len(name)].start == name[-1].end else ""
+            edits.append((name[0].start, name[-1].end, before + target + continued + behind))
+        if tok.type == tokenize.OP:
+            depth += (tok.string in "([{") - (tok.string in ")]}")
+        fresh = tok.type in (tokenize.NEWLINE, tokenize.INDENT, tokenize.DEDENT) or (tok.string in (":", ";") and not depth)
+    return edited(text, edits)
+
+
+def _import_line(names: ModuleNames, name: str, module: str, *, is_package: bool) -> str:
+    """How another module gets the ``name`` of ``module``: from where that one has it, or from ``module`` itself."""
+    found = names.origin(name, package_of(module, is_package=is_package))
+    return found if found is not None else f"from {module_name(module)} import {name}"
+
+
+def import_lines(path: Union[str, Path], module: str, names: Iterable[str]) -> List[str]:
+    """One import line per name, from where ``module`` (the file at ``path``) gets it: the same import statement made
+    absolute for an imported name, ``from module import name`` for a name the module defines itself or binds in more than one way."""
+    known = ModuleNames(ast.parse(SourceFile.read(path).text))
+    return [_import_line(known, name, module, is_package=Path(path).name == "__init__.py") for name in names]
+
+
+def _chunks(lines: List[str], tree: ast.Module, first: int) -> Tuple[List[Tuple[int, str, str]], str]:
+    """The statements among ``lines``, of which the first one has the number ``first`` in the module: ``(rank, code, text with the comments above it)``. Second
+    result: what is left after the last statement."""
+    out: List[Tuple[int, str, str]] = []
+    done = 0
+    for node in tree.body:
+        begin, end = first_line(node) - first, int(node.end_lineno or 0) - first + 1
+        if begin < 0 or end > len(lines):
+            continue
+        if begin < done:  # two statements on one line
+            continue
+        out.append(_chunk("\n".join(lines[done:end]).strip("\n"), lines[begin]))
+        done = end
+    return out, "\n".join(lines[done:]).strip("\n")
+
+
+def _chunk(text: str, code: str) -> Tuple[int, str, str]:
+    """A piece of the import block with its place in the order: ``import x``, then ``from x import y``, then the rest."""
+    return (0 if code.startswith("import ") else 1 if code.startswith("from ") else 2, code, text)
+
+
+def _merged_imports(target: SourceFile, module: str, wanted: Dict[str, str], for_typing: Dict[str, str]) -> str:
+    """The text of the target with the import lines ``{name: line}`` added between its markers. Raises when a name means something else there."""
+    lines = target.text.split("\n")
+    marks = [line.strip() for line in lines]
+    if marks.count(_BEGIN) != 1 or marks.count(_FINISH) != 1 or marks.index(_BEGIN) > marks.index(_FINISH):
+        raise ValueError(f"{target.path} needs the lines {_BEGIN!r} and {_FINISH!r}, in this order and once each, where the imports of moved code can go")
+    tree = ast.parse(target.text)
+    known = ModuleNames(tree)
+    package = package_of(module, is_package=target.path.name == "__init__.py")
+    i, j = marks.index(_BEGIN) + 1, marks.index(_FINISH)
+    chunks, rest = _chunks(lines[i:j], tree, i + 1)
+    for name, line in {**for_typing, **wanted}.items():
+        have = known.origin(name, package)
+        if have == line or (known.binds(name) and line == f"from {module_name(module)} import {name}"):
+            continue  # it is there already
+        same_package = have is not None and " as " not in have + line and have.startswith("import ") and line.startswith("import ")
+        if (known.binds(name) and not same_package) or (not known.binds(name) and name in known.reads and name in BUILTINS):
+            other = have or "its own or the built-in one"
+            raise ValueError(f"{target.path} already uses the name {name!r} for something else ({other}); the moved code needs: {line}")
+        chunks.append(_chunk(line, line) if name in wanted else _chunk(f"if TYPE_CHECKING:\n    {line}", "if TYPE_CHECKING:"))
+    chunks.sort(key=lambda chunk: (chunk[0], chunk[1], chunk[2]))
+    middle = "\n".join([*(text for _, _, text in chunks), *([rest] if rest else [])])
+    return "\n".join([*lines[:i], *([middle] if middle else []), *lines[j:]])
+
+
+# ---- rewriting names
+
+
+def _replacements(flow: Flow, tree: ast.AST, text: str, mapping: Dict[str, str]) -> Dict[int, Tuple[Position, Position, str]]:
+    """The edits that put ``mapping[name]`` in the place of every use of the variable, by the id of the name node. Raises ValueError for a use that cannot be
+    replaced: only a plain name can stand after ``import ... as``, ``def``, ``except ... as``, in a pattern and before ``:=``."""
+    lines = text.split("\n")
+    walrus = {id(n.target) for n in ast.walk(tree) if isinstance(n, ast.NamedExpr)}
+    edits: Dict[int, Tuple[Position, Position, str]] = {}
+    for kind, name, line, ref in zip(flow.kinds, flow.names, flow.lines, flow.refs):
+        if name not in mapping or kind in _NOT_THE_VARIABLE:
+            continue
+        if not isinstance(ref, ast.Name) or id(ref) in walrus or kind == REBIND:
+            raise ValueError(f"{name!r} is bound at line {line} in a way that only a plain variable can be")
+        if id(ref) in flow.in_fstring and sys.version_info < (3, 12):
+            raise ValueError(f"{name!r} is used inside an f-string at line {line}, and before Python 3.12 the parser does not tell where")
+        row = lines[ref.lineno - 1]
+        ends = (char_col(row, ref.col_offset), char_col(row, int(ref.end_col_offset or 0)))
+        edits[id(ref)] = ((ref.lineno, ends[0]), (ref.lineno, ends[1]), mapping[name])
+    return edits
+
+
+class _Replaced(ast.NodeTransformer):
+    """The tree that the rewritten text has to give: the chosen name nodes as other expressions, relative imports as absolute ones."""
+
+    def __init__(self, chosen: Dict[int, str], package: Optional[Sequence[str]] = None) -> None:
+        self.chosen = chosen
+        self.package = package
+
+    def visit_Name(self, node: ast.Name) -> ast.AST:
+        """The expression for a chosen name."""
+        if id(node) not in self.chosen:
+            return node
+        new: Any = ast.parse(self.chosen[id(node)], mode="eval").body
+        if hasattr(new, "ctx"):
+            new.ctx = node.ctx
+        return new  # type: ignore[no-any-return]
+
+    def visit_ImportFrom(self, node: ast.ImportFrom) -> ast.AST:
+        """The absolute form of a relative import."""
+        if node.level and self.package is not None:
+            node.module, node.level = absolute_module(node.level, node.module if node.module is not None else "", self.package), 0
+        return node
+
+
+def _dumped(nodes: Iterable[ast.AST], chosen: Dict[int, str], package: Optional[Sequence[str]] = None) -> List[str]:
+    """The dump of each statement after :class:`_Replaced`; ``nodes`` themselves stay as they are."""
+    memo: Dict[int, Any] = {}
+    copies = copy.deepcopy(list(nodes), memo)
+    rewrite = _Replaced({id(memo[ref]): text for ref, text in chosen.items()}, package)
+    return [ast.dump(rewrite.visit(node)) for node in copies]
+
+
+def rename_in_function(path: Union[str, Path], func: str, mapping: Dict[str, str]) -> int:
+    """Rewrite every use of the local names in ``mapping`` inside ``func`` to the mapped expression (e.g.
+    ``{"_hybrid_orth_pre_recipes": "recipes.hybrid_orth"}``), at the positions of the names, so comments and layout survive.
+
+    ``func`` may be written ``Class.method``; a plain name that fits more than one function is refused, because which one is meant cannot be told.
+
+    A name that ``func`` reads and that nothing binds any more, because :func:`apply_extraction` has moved its assignment onto a state object, is rewritten too.
+
+    Refuses (``ValueError``) when a name is a parameter of ``func`` or no variable of it, is used by a nested function (a closure would still see the old name),
+    appears inside an f-string before Python 3.12, is bound by an import, a definition, a handler, a pattern or a walrus, when the new name is taken, or when
+    ``func`` calls ``locals``/``vars``/``eval``/``exec``. Afterwards the module must differ from before in these names only. Returns the number of occurrences
+    rewritten.
+    """
+    source = SourceFile.read(path)
+    tree = ast.parse(source.text, filename=str(path))
+    places = _named(tree, func)
+    exact = [place for place in places if place.name == func]
+    if len(exact or places) > 1:
+        raise ValueError(f"{func!r} names more than one function of {path}: {_listed(exact or places)}")
+    fn = (exact or places)[0].node
+    params = params_of(fn.args)
+    if params & set(mapping):
+        raise ValueError(f"parameters cannot be renamed: {sorted(params & set(mapping))}")
     for node in ast.walk(fn):
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in ("locals", "vars", "eval", "exec"):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in SEES_VARIABLES:
             raise ValueError(f"{func} calls {node.func.id}() at line {node.lineno}; renaming locals would change what it sees")
-        if isinstance(node, ast.JoinedStr) and any(isinstance(s, ast.Name) and s.id in names for s in ast.walk(node)):
-            raise ValueError(f"a renamed name is used inside an f-string at line {node.lineno}")
-        if isinstance(node, _SCOPES) and node is not fn and any(isinstance(s, ast.Name) and s.id in names for s in ast.walk(node)):
-            raise ValueError(f"a renamed name is used by a nested scope at line {node.lineno}")
-    lines = src.splitlines(keepends=True)
-    start, end = fn.body[0].lineno, fn.end_lineno
-    body = "".join(lines[start - 1 : end])
-    edits = _name_token_positions(body, names)
-    for row, col, name in sorted(edits, reverse=True):
-        ln = lines[start - 1 + row - 1]
-        lines[start - 1 + row - 1] = ln[:col] + mapping[name] + ln[col + len(name) :]
-    new_src = "".join(lines)
-    fn2 = _find_function(ast.parse(new_src), func)
-    left = sorted({s.id for s in ast.walk(fn2) if isinstance(s, ast.Name) and s.id in names})
-    if left:
-        raise ValueError(f"rename left uses of {left}")
-    _write(path, new_src.replace("\n", nl), newline="")
+    module = ModuleNames(tree)
+    flow = Flow("function", fn.body, params=params, lazy_annotations=module.lazy_annotations)
+    around = _Around(module, (exact or places)[0])
+    of_others = set(mapping) - flow.own_names()
+    unknown = sorted(name for name in of_others if name not in flow.names or name in around.names | BUILTINS or module.binds(name) or module.stars)
+    if unknown:
+        raise ValueError(f"{func} has no variables {unknown}")
+    taken = sorted(new for new in mapping.values() if new in params or new in flow.names)
+    if taken:
+        raise ValueError(f"{func} already uses the names {taken}")
+    shared = sorted({name for name, kind in zip(flow.names, flow.kinds) if name in mapping and kind in (CAPTURE, REBIND)})
+    if shared:
+        raise ValueError(f"nested functions of {func} use {shared}, and they would still see the old name")
+    edits = _replacements(flow, fn, source.text, mapping)
+    new_text = edited(source.text, edits.values())
+    must_compile(new_text, path)
+    if [ast.dump(node) for node in ast.parse(new_text).body] != _dumped(tree.body, {ref: new for ref, (_, _, new) in edits.items()}):
+        raise ValueError(f"nothing was written: putting {mapping} into {func} would change more than the names")
+    source.write(new_text)
     return len(edits)
 
 
-def _name_token_positions(text: str, names: set) -> list:
-    """``(row, col, name)`` of every NAME token in ``text`` that is one of ``names`` used as a variable (not an attribute
-    ``obj.name`` and not a keyword argument ``f(name=...)``)."""
-    toks = list(tokenize.generate_tokens(io.StringIO(text).readline))
-    out = []
-    depth = 0
-    skip = (tokenize.NL, tokenize.NEWLINE, tokenize.COMMENT, tokenize.INDENT, tokenize.DEDENT)
-    for i, tok in enumerate(toks):
-        if tok.type == tokenize.OP and tok.string in "([{":
-            depth += 1
-        elif tok.type == tokenize.OP and tok.string in ")]}":
-            depth -= 1
-        if tok.type != tokenize.NAME or tok.string not in names:
-            continue
-        prev = next((t for t in reversed(toks[:i]) if t.type not in skip), None)
-        nxt = next((t for t in toks[i + 1 :] if t.type not in skip), None)
-        if prev is not None and prev.string == ".":
-            continue
-        if depth > 0 and nxt is not None and nxt.string == "=" and prev is not None and prev.string in ("(", ","):
-            continue
-        out.append((tok.start[0], tok.start[1], tok.string))
-    return out
+def _to_state(text: str, names: Iterable[str], state: str) -> str:
+    """``name`` -> ``state.name`` for the given names wherever they are variables of the code itself (comments and layout untouched). Attribute names
+    (``obj.name``), keyword-argument names (``f(name=...)``) and what a comprehension or a nested function calls by the same name are left alone."""
+    tree = ast.parse(text)
+    return edited(text, _replacements(Flow("function", tree.body), tree, text, {name: f"{state}.{name}" for name in names}).values())
 
 
-def _to_state(text: str, names: set, state: str) -> str:
-    """``name`` -> ``state.name`` for the given names, token by token (comments and layout untouched). Attribute names
-    (``obj.name``) and keyword-argument names (``f(name=...)``) are left alone."""
-    lines = text.splitlines(keepends=True)
-    for row, col, _name in sorted(_name_token_positions(text, names), reverse=True):
-        lines[row - 1] = lines[row - 1][:col] + f"{state}." + lines[row - 1][col:]
-    return "".join(lines)
+# ---- applying a plan
+
+
+def _docstring(doc: str) -> str:
+    """``doc`` as the literal of a docstring."""
+    safe = doc.replace("\\", "\\\\").replace('"""', '\\"\\"\\"')
+    return f'"""{safe[:-1]}\\""""' if safe.endswith('"') and not safe.endswith('\\"') else f'"""{safe}"""'
+
+
+class _Helper(NamedTuple):
+    """The new function and its call."""
+
+    source: str
+    call: str
+
+
+def _write_helper(plan: ExtractionPlan, block: _Block, names: _Names, name: str, module: str, state_names: Set[str], state: str, doc: str) -> _Helper:
+    """The text of the helper, whose statements are proved to be those of the block, and the call that takes their place."""
+    is_package = plan.path.name == "__init__.py"
+    package = package_of(module, is_package=is_package)
+    flow = names.flow
+    on_state = state_names & names.own
+    events = zip(flow.refs, flow.names, flow.kinds, flow.inside)
+    refs = {id(ref): name for ref, name, kind, inside in events if inside and name in on_state and kind not in _NOT_THE_VARIABLE}
+    used = set(refs.values())
+    both = sorted(n for n in used if names.module.binds(n) or n in BUILTINS)
+    if both:
+        raise ValueError(f"{both} cannot live on {state!r}: the module has such names too, and that is what the rest of {plan.func} would read then")
+    if used and state not in names.reach.names(names.always) and state not in names.around.certain | names.module.always:
+        raise ValueError(f"{plan.func} has no {state!r} at the block that could hold {sorted(used)}")
+    if used and state in names.of_kind(STORE, UNBIND):
+        raise ValueError(f"the block binds {state!r} itself, so it cannot be the state object")
+    lines = plan.source.split("\n")
+    top = lines[first_line(block.stmts[0]) - 1]
+    indent = top[: len(top) - len(top.lstrip())]
+    inside = {n - plan.start + 1 for n in string_lines(plan.source)}
+    body = shifted("\n".join(lines[plan.start - 1 : plan.end]), indent, "", inside) + "\n"
+    body = absolutise_relative_imports(body, module, is_package=is_package)
+    if used:
+        body = _to_state(body, used, state)
+    lazy = "".join(absolutise_relative_imports(line + "\n", module, is_package=is_package) for line in plan.lazy_imports)
+    if lazy:
+        body = lazy + "\n" + body
+    # a state local that carries the parameter's own name is the state object itself: it stays a plain parameter (rewriting it would give st.st)
+    ins = [n for n in plan.inputs if n not in used and not (used and n == state)]
+    ins = [n for n in ("self", "cls") if n in ins] + [n for n in ins if n not in ("self", "cls")]  # the receiver reads first
+    outs = [n for n in plan.outputs if n not in used]
+    params = ", ".join(([state] if used else []) + ins)
+    source = f"def {name}({params}):\n    {_docstring(doc)}\n" + shifted(body, "", "    ", string_lines(body))
+    source = source.rstrip("\n") + "\n" + (f"    return {', '.join(outs)}\n" if outs else "")
+    must_compile(source, f"the helper {name}")
+    made: Any = ast.parse(source).body[0]
+    moved = made.body[1 + len(plan.lazy_imports) : len(made.body) - bool(outs)]
+    if [ast.dump(node) for node in moved] != _dumped(block.stmts, {ref: f"{state}.{n}" for ref, n in refs.items()}, package):
+        raise ValueError(f"nothing was written: lines {plan.start}-{plan.end} would mean something else in {name}")
+    call = f"{name}({params})"
+    return _Helper(source, indent + (", ".join(outs) + " = " + call if outs else call))
+
+
+def _evaluates_annotations(stmts: Iterable[ast.AST]) -> bool:
+    """Whether the statements hold a function or class with annotations, which are evaluated or not depending on the module that they stand in."""
+    for node in (n for st in stmts for n in ast.walk(st)):
+        if isinstance(node, FUNCTIONS):
+            every = [*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs, *filter(None, (node.args.vararg, node.args.kwarg))]
+            if node.returns is not None or any(arg.annotation is not None for arg in every):
+                return True
+        if isinstance(node, ast.ClassDef) and any(isinstance(n, ast.AnnAssign) for n in own_level(node.body)):
+            return True
+    return False
+
+
+def _receiving(plan: ExtractionPlan, tree: ast.Module, path: Path) -> SourceFile:
+    """The module that gets the helper: the one that is there, or a new one with the line ends and ``__future__`` imports of the source."""
+    if path.exists():
+        if os.path.samefile(path, plan.path):
+            raise ValueError(f"the helper needs a module of its own, and {path} is the one that it comes from")
+        return SourceFile.read(path)
+    special = [n for n in tree.body if isinstance(n, ast.ImportFrom) and n.module == "__future__"]
+    future = [f"from __future__ import {', '.join(a.name for a in n.names)}\n\n" for n in special]
+    text = f'"""Stages of ``{plan.func}``."""\n\n{"".join(future)}{_BEGIN}\n{_FINISH}\n'
+    return SourceFile(path, text, ends=(SourceFile.read(plan.path).newline,))
 
 
 def apply_extraction(
@@ -703,49 +874,48 @@ def apply_extraction(
 ) -> "ExtractionResult":
     """Move the planned statements into ``helper`` at the end of ``target_path`` and call it in their place.
 
+    ``core_module`` is the name of the module at ``plan.path``, ``target_module`` that of the one at ``target_path``, which is made if it does not exist yet. An
+    existing one needs the two marker lines between which the imports of the moved code go.
+
     ``state_names``: plan inputs/outputs that live on a state object passed as ``state_param`` (read and written as
     ``st.name`` in the helper, neither passed nor returned); the call site passes the state object under the same name.
-    Returns the call inserted and the helper's source. Raises ``ValueError`` on a plan with problems.
+
+    Returns the call inserted and the helper's source. Raises ``ValueError``, with both files as they were, on a plan with problems, when the file has changed
+    since the plan was made, when a name is taken where it is needed, and when the result would not compile or not hold the statements of the block.
     """
     if plan.problems:
         raise ValueError("; ".join(plan.problems))
-    src = plan.path.read_text(encoding="utf-8")
-    raw = plan.path.read_bytes().decode("utf-8")
-    nl = "\r\n" if "\r\n" in raw else "\n"
-    lines = src.splitlines(keepends=True)
-    text = absolutise_relative_imports("".join(lines[plan.start - 1 : plan.end]), core_module)
-    body = textwrap.dedent(text)
-    if plan.lazy_imports:
-        lazy = "".join(absolutise_relative_imports(imp, core_module) + chr(10) for imp in plan.lazy_imports)
-        body = lazy + chr(10) + body
-    # a state local that carries the parameter's own name is the state object itself: it stays a plain parameter (rewriting it would give st.st)
-    state = set(state_names or ()) - {state_param}
-    ins = [n for n in plan.inputs if n not in state]
-    ins = [n for n in ("self", "cls") if n in ins] + [n for n in ins if n not in ("self", "cls")]  # the receiver reads first
-    outs = [n for n in plan.outputs if n not in state]
-    uses_state = bool(state & (set(plan.inputs) | set(plan.outputs) | {n for _, k, n in name_events(ast.parse(body).body) if k == "store"}))
-    if uses_state:
-        body = _to_state(body, state, state_param)
-    params = ([state_param] if uses_state else []) + ins
+    source = SourceFile.read(plan.path)
+    if source.text != plan.source:
+        raise ValueError(f"{plan.path} has changed since the extraction of lines {plan.start}-{plan.end} was planned; plan it again")
+    tree = ast.parse(source.text)
+    block = _find_block(tree, source.text, plan.func, plan.start, plan.end)
+    if isinstance(block, str):
+        raise ValueError(block)
+    module = ModuleNames(tree)
+    names = _Names(module, block)
+    if not helper.isidentifier() or keyword.iskeyword(helper) or helper in names.flow.names or helper in names.params:
+        raise ValueError(f"{plan.func} cannot call the helper {helper!r}: it is no name, or the function uses it already")
     doc = doc if doc is not None else f"Stage of ``{plan.func}``."
-    ret = ("    return " + ", ".join(outs) + "\n") if outs else ""
-    helper_src = f"\n\ndef {helper}({', '.join(params)}):\n    \"\"\"{doc}\"\"\"\n" + textwrap.indent(body, "    ") + ret
-    target_path = Path(target_path)
-    begin, finish = "# --- imports (managed) ---\n", "# --- end imports ---\n"
-    if target_path.exists():
-        tgt = target_path.read_text(encoding="utf-8")
-    else:
-        tgt = f'"""Stages of ``{plan.func}``."""\n\nfrom __future__ import annotations\n\n{begin}{finish}'
-    i, j = tgt.index(begin) + len(begin), tgt.index(finish)
-    have = {ln for ln in tgt[i:j].split("\n") if ln.strip()} | set(import_lines(plan.path, core_module, plan.module_names))
-    ordered = sorted(have, key=lambda s: (not s.startswith("import "), s))
-    tgt = tgt[:i] + "".join(ln + "\n" for ln in ordered) + tgt[j:]
-    _write(target_path, tgt.rstrip("\n") + "\n" + helper_src, newline="\n")
-    first = lines[plan.start - 1]
-    indent = first[: len(first) - len(first.lstrip())]
-    call = f"{helper}({', '.join(params)})"
-    if outs:
-        call = ", ".join(outs) + " = " + call
-    new = [*lines[: plan.start - 1], f"{indent}from {target_module} import {helper}\n", indent + call + "\n", *lines[plan.end :]]
-    _write(plan.path, "".join(new).replace("\r\n", "\n").replace("\n", nl), newline="")
-    return ExtractionResult(call=indent + call, helper_source=helper_src.lstrip())
+    made = _write_helper(plan, block, names, helper, core_module, set(state_names or ()) - {state_param}, state_param, doc)
+
+    target = _receiving(plan, tree, Path(target_path))
+    there = ModuleNames(ast.parse(target.text))
+    if there.binds(helper):
+        raise ValueError(f"{target_path} already has a {helper!r}")
+    if there.lazy_annotations != module.lazy_annotations and _evaluates_annotations(block.stmts):
+        raise ValueError(f"{target_path} and {plan.path} do not both have (or lack) `from __future__ import annotations`, and the block holds annotations")
+    is_package = plan.path.name == "__init__.py"
+    wanted = {n: _import_line(module, n, core_module, is_package=is_package) for n in plan.module_names}
+    for_typing = {n: _import_line(module, n, core_module, is_package=is_package) for n in plan.typing_names}
+    if for_typing:
+        wanted.setdefault("TYPE_CHECKING", "from typing import TYPE_CHECKING")
+    target_text = _merged_imports(target, target_module, wanted, for_typing).rstrip("\n") + "\n\n\n" + made.source
+
+    lines = source.text.split("\n")
+    indent = made.call[: len(made.call) - len(made.call.lstrip())]
+    source_text = "\n".join([*lines[: plan.start - 1], f"{indent}from {target_module} import {helper}", made.call, *lines[plan.end :]])
+    must_compile(target_text, target_path)
+    must_compile(source_text, plan.path)
+    write_two(target.path, target.encoded(target_text), plan.path, source.encoded(source_text))
+    return ExtractionResult(call=made.call, helper_source=made.source)

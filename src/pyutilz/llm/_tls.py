@@ -1,4 +1,4 @@
-"""One TLS context for all HTTP clients of this package, and the client of a single lookup."""
+"""What all HTTP clients of this package need: httpx itself, one TLS context, and the client of a single lookup."""
 
 from __future__ import annotations
 
@@ -7,6 +7,15 @@ import functools
 import os
 import ssl
 from typing import Any, Iterator
+
+
+def need_httpx(module: Any, user: str) -> None:
+    """Raise an ImportError that names the extra when ``module``, what ``user`` has imported as httpx, is None.
+
+    A core install has no httpx, and there the class would end with "'NoneType' object has no attribute 'Client'".
+    """
+    if module is None:
+        raise ImportError(f'{user} needs httpx: pip install "pyutilz[llm]"', name="httpx")
 
 
 def tls_context() -> ssl.SSLContext:

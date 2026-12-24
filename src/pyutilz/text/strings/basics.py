@@ -156,7 +156,8 @@ def strip_characters(text: str, char_list: Sequence) -> str:
 def strip_doubled_characters(text: str, char_list: Sequence) -> str:
     """Collapses consecutive repeats of each character in `char_list` down to a single occurrence (e.g. "aa" -> "a")."""
     for char in char_list:
-        while char * 2 in text:
+        # "" * 2 is in every text and replacing it changes nothing, so an empty entry would loop forever.
+        while char and char * 2 in text:
             text = text.replace(char * 2, char)
     return text
 
@@ -171,7 +172,7 @@ def rpad(txt: str, n: int = 0, symbol: str = ".") -> str:
 
 def shorten_path(path: str, prefix: str = "", prefix_replacement: str = "", default: str = "", default_replacement: Optional[str] = None) -> Optional[str]:
     """
-    Shortens out default values/parts prefixing string
+    Shortens out default values/parts prefixing string: the prefix is replaced once, and only where the path begins with it.
 
     >>> shorten_path('https://i.ebayimg.com/thumbs/images/g/AgQAAOSwIZ5fC-Dp/s-l225.jpg',prefix='https://i.ebayimg.com/thumbs/images/g/',default='https://ir.ebaystatic.com/pictures/aw/pics/stockimage1.jpg')
     'AgQAAOSwIZ5fC-Dp/s-l225.jpg'
@@ -182,8 +183,9 @@ def shorten_path(path: str, prefix: str = "", prefix_replacement: str = "", defa
     if pd.notnull(path):
         if path == default:
             return default_replacement
-        else:
-            return path.replace(prefix, prefix_replacement)
+        if prefix and path.startswith(prefix):
+            return prefix_replacement + path[len(prefix) :]
+        return path
     return None
 
 

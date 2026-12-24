@@ -9,7 +9,7 @@ import re
 from collections.abc import Mapping
 from typing import Any
 
-from pyutilz.dev.logginglib import ONCE, log_throttle
+from pyutilz.core._log_throttle import ONCE, log_throttle
 from pyutilz.llm import _model_names
 from pyutilz.llm.config import get_llm_settings, resolve_api_key
 from pyutilz.llm.exceptions import LLMSafetyBlockError, LLMTruncationError, LLMUnparseableResponseError
@@ -418,12 +418,21 @@ class GeminiProvider(LLMProvider):
         if any(marker in fr for marker in _BLOCKING_FINISH_REASONS):
             raise LLMSafetyBlockError(
                 f"Gemini blocked response by safety filter (finish_reason={self._last_finish_reason})",
-                raw_text=None,
+                raw_text=self._text_before_block(response),
                 details={
                     "finish_reason": self._last_finish_reason,
                     "safety_ratings": self.last_safety_ratings,
                 },
             )
+
+    @staticmethod
+    def _text_before_block(response: Any) -> str | None:
+        """What had been written when a filter cut the answer: it is paid for. None when there is none."""
+        try:
+            return response.text or None
+        except (ValueError, AttributeError) as exc:  # the SDK refuses .text on a candidate without parts
+            logger.warning("The text of a blocked Gemini answer cannot be read: %s: %s", type(exc).__name__, exc)
+            return None
 
     async def _response_to(self, contents: Any, config: Any) -> Any:
         """What the API answers to one request, as an object of the SDK.

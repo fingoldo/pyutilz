@@ -58,17 +58,17 @@ class TestModuleConstants:
         assert od.DEFAULT_MAX_ATTEMPTS == 5
         assert od.MAX_CHOICE_OPTIONS == 255
         assert od.MAX_SCORE_LEVELS == 10
-        assert od.BASE_URL == "https://openrouter.ai/api/alpha"
+        assert od.BASE_URL == "https://openrouter.ai/api/v1"
         assert od.DEFAULT_MODEL == "typesafe/jev-1.13"
 
-    def test_the_retryable_statuses_are_exactly_the_transient_set(self):
-        assert od.RETRYABLE_STATUSES == frozenset({408, 429, 500, 502, 503, 504, 524, 529})
+    def test_the_retryable_statuses_below_500_are_three(self):
+        assert sorted(status for status in od.RETRYABLE_STATUSES if status < 500) == [408, 425, 429]
 
-    @pytest.mark.parametrize("status", [408, 429, 500, 502, 503, 504, 524, 529])
+    @pytest.mark.parametrize("status", [408, 425, 429, 500, 502, 503, 504, 520, 522, 524, 529])
     def test_each_transient_status_is_retryable(self, status):
         assert OpenRouterDecisionsError("x", status_code=status).retryable is True
 
-    @pytest.mark.parametrize("status", [400, 404, 409, 505])
+    @pytest.mark.parametrize("status", [None, 302, 400, 402, 404, 409, 501, 505])
     def test_other_statuses_are_not_retryable(self, status):
         assert OpenRouterDecisionsError("x", status_code=status).retryable is False
 
@@ -381,10 +381,11 @@ class TestCheckResponse:
             od._check_response(httpx.Response(200, json=[1, 2]))
         assert str(info.value) == "decisions: non-object response: [1, 2]"
 
-    def test_status_four_hundred_raises_and_three_ninety_nine_does_not(self):
-        with pytest.raises(OpenRouterDecisionsError):
-            od._check_response(httpx.Response(400, json={"error": {"message": "x"}}))
-        assert od._check_response(httpx.Response(399, json={"answers": {}})) == {"answers": {}}
+    def test_everything_but_a_success_raises(self):
+        assert od._check_response(httpx.Response(200, json={"answers": {}})) == {"answers": {}}
+        for status in (304, 399, 400, 500):
+            with pytest.raises(OpenRouterDecisionsError):
+                od._check_response(httpx.Response(status, json={"answers": {}}))
 
     def test_a_text_error_body_is_kept_cut_at_five_hundred_characters(self):
         with pytest.raises(OpenRouterDecisionsError) as info:

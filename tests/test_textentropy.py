@@ -133,7 +133,7 @@ class TestTextEntropySweepSurvivors:
         from pyutilz.text.strings.textentropy import compute_entropy_stats
 
         raw, rate = compute_entropy_stats("aab")
-        assert raw == 0.0
+        assert raw == rate
         assert rate == pytest.approx(0.9182958340544896)
 
     def test_a_stream_too_short_for_its_order_has_no_stats(self):
@@ -148,3 +148,11 @@ class TestTextEntropySweepSurvivors:
         raw, rate = compute_entropy_stats("aaa")
         assert raw == 0.0
         assert rate == 0.0
+
+
+class TestWordsOfEveryAlphabet:
+    def test_cyrillic_and_accented_words_are_whole(self):
+        assert list(tokenize_to_words("Привет мир, naïve café it's")) == ["привет", "мир", "naïve", "café", "it's"]
+
+    def test_digits_and_underscores_still_separate_words(self):
+        assert list(tokenize_to_words("a1b snake_case")) == ["a", "b", "snake", "case"]

@@ -371,7 +371,7 @@ dev = [
     # dev/benchmarking.py unconditionally imports numpy -- found 2026-07-21 audit: no extras
     # group covering the dev domain declared it. numpy is a core dependency now (numba needs it
     # at import time), so `pip install .[dev]` alone gets it without a redundant redeclaration.
-    # dev/signature_models.py builds pydantic models from signatures and imports pydantic at module level.
+    # dev/signature_models.py builds pydantic models from signatures and imports pydantic when it does so.
     "pydantic>=2.0",
     # tests/test_benchmarks_survivors.py imports pandas.io.formats.style, which needs jinja2 on the pandas the 3.8 leg installs.
     "jinja2>=3.0",
@@ -462,7 +462,7 @@ markers = [
     "slow: marks tests as slow (deselect with '-m \"not slow\"')",
     "xdist_group: keeps the marked tests on one xdist worker, so the code-audit scan memo they share is hit",
     "gpu: marks tests requiring GPU (deselected in default CI; no GPU runner)",
-    "live: marks tests requiring live provider API keys (skipped by default; pass --run-live to execute)"
+    "live: marks tests that ask a real server, most of them the API of a provider with your key (skipped by default; pass --run-live to execute)"
 ]
 
 # Coverage configuration

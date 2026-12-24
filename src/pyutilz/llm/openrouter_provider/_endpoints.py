@@ -11,7 +11,8 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING, Any
 
-from pyutilz.llm.openrouter_provider._health import _summarize_endpoints
+from pyutilz.llm.openrouter_provider._health import _summarize_endpoints, reaches_uptime
+from pyutilz.llm.openrouter_provider._request import catalogue_id
 
 # The logger name the methods used before the split, so existing log filters and handlers keep matching.
 logger = logging.getLogger("pyutilz.llm.openrouter_provider._provider")
@@ -48,7 +49,7 @@ class OpenRouterEndpointsMixin:
             The ``data`` dict from the response, or an empty dict if the payload has no dict under ``data``.
         """
         target = model or self.model_name
-        resp = await self._client.get(f"/parameters/{target}")
+        resp = await self._client.get(f"/parameters/{catalogue_id(target)}")
         resp.raise_for_status()
         payload = resp.json()
         data = payload.get("data") if isinstance(payload, dict) else None
@@ -78,7 +79,7 @@ class OpenRouterEndpointsMixin:
             see ``_summarize_endpoints`` for the per-endpoint shape.
         """
         target = model or self.model_name
-        resp = await self._client.get(f"/models/{target}/endpoints")
+        resp = await self._client.get(f"/models/{catalogue_id(target)}/endpoints")
         resp.raise_for_status()
         payload = resp.json()
         data = payload.get("data") or {}
@@ -93,7 +94,9 @@ class OpenRouterEndpointsMixin:
         model: str | None = None,
         min_uptime: float = 0.99,
     ) -> bool:
-        """One-shot bool guard: any upstream meeting ``min_uptime`` over 30m?
+        """One-shot bool guard: does any upstream reach ``min_uptime``? That is over the last 30 minutes,
+        and for a model with too little traffic for that over the last day, else over the last 5 minutes.
+        Without any measured uptime the answer is no, except for ``min_uptime=0``.
 
         Defaults to a strict 0.99 threshold — production batches.
         Lower (0.95 / 0.90) for tolerant pre-flights. Network errors
@@ -105,8 +108,7 @@ class OpenRouterEndpointsMixin:
         except Exception as exc:
             logger.warning("is_model_healthy: health check failed (%s)", exc)
             return False
-        uptime = h.get("best_uptime_30m")
-        return uptime is not None and uptime >= min_uptime
+        return bool(reaches_uptime(h, min_uptime))
 
     async def fetch_generation_stats(
         self,

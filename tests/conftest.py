@@ -279,19 +279,83 @@ def _reset_process_lifetime_module_state():
     for module_name, attr in (
         ("pyutilz.database.psycopg2_pool", "_conn_last_used"),
         ("py_ci_shared.code_audit.console_unicode", "_UNREADABLE_INIT_WARNED"),
-        ("pyutilz.dev.logginglib", "_log_throttle_last"),
+        ("pyutilz.core._log_throttle", "_log_throttle_last"),
         ("pyutilz.llm._claude_models", "_warned_unknown"),
         ("pyutilz.llm._anthropic_request", "_LEARNED_THINKING_MODE"),
         ("pyutilz.llm._anthropic_request", "_MODELS_REJECTING_TEMPERATURE"),
         ("py_ci_shared.code_audit._base", "_SRC_LINES_CACHE"),
         ("py_ci_shared.code_audit.comment_names_missing_symbol", "_COMMENT_TEXTS_CACHE"),
-        ("pyutilz.dev.logginglib", "_log_throttle_counts"),
+        ("pyutilz.core._log_throttle", "_log_throttle_counts"),
         ("pyutilz.llm.factory", "_pending_close_tasks"),
+        ("pyutilz.llm._claude_models", "_openrouter_specs"),
+        ("pyutilz.llm._fetch_turns", "_failures"),
+        ("pyutilz.llm.openrouter_provider", "_HEALTH_CACHE"),
+        ("pyutilz.llm.openrouter_provider._catalogue", "_UNPRICED_MODELS_WARNED"),
+        ("pyutilz.llm.openrouter_provider._endpoint_prices", "_CACHE"),
     ):
         module = sys.modules.get(module_name)
         container = getattr(module, attr, None) if module is not None else None
         if container is not None:
             container.clear()
+    # The address of the node is asked for once in a process. The next test that needs it asks again, so that the guard below sees every one of them.
+    logginglib = sys.modules.get("pyutilz.dev.logginglib")
+    if logginglib is not None:
+        logginglib.EXTERNAL_IP, logginglib._EXTERNAL_IP_RESOLVED = None, False
+    # The time of a fetch goes with the catalogue: a test that puts one there, and says nothing about its age, would otherwise have an old one.
+    openrouter = sys.modules.get("pyutilz.llm.openrouter_provider")
+    if openrouter is not None:
+        openrouter._MODELS_CATALOGUE, openrouter._MODELS_CATALOGUE_FETCHED_AT = None, float("inf")
+    # What a probe finds out once in a process: a test with a made-up computer must not leave its answers to the tests that ask the real one.
+    for module_name, cached in (("pyutilz.system.system.probing", "_sockets_by_lscpu"), ("pyutilz.system.system.sysinfo", "_nvcc_version")):
+        probe = getattr(sys.modules.get(module_name), cached, None)
+        if hasattr(probe, "cache_clear"):
+            probe.cache_clear()
+    memory = sys.modules.get("pyutilz.system.system.memory")
+    if memory is not None:
+        memory._LAST_OWN_MEMORY_USAGE_GB, memory._DROP_NOT_CONFIRMED = 0.0, False
+
+
+@pytest.fixture(autouse=True)
+def _stay_on_this_machine(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch):
+    """Fail a test that looks up or connects to a server outside this machine, unless it is marked ``live``. See ``tests/network_guard_support.py``."""
+    if request.node.get_closest_marker("live") is not None:
+        yield
+        return
+    from tests.network_guard_support import NetworkGuard
+
+    guard = NetworkGuard()
+    guard.install(monkeypatch)
+    yield
+    if guard.refused:
+        pytest.fail(guard.report())
+
+
+@pytest.fixture
+def openrouter_lists_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
+    """For a test that sends a call through a provider and is about something else: nobody asks OpenRouter for its listings, and they count as empty."""
+    from tests.openrouter_listing_support import lists_nothing
+
+    lists_nothing(monkeypatch)
+
+
+@pytest.fixture
+def known_address(monkeypatch: pytest.MonkeyPatch) -> str:
+    """For a test of ``@logged()``, which writes the outside address of the node into its record: as if a server had been asked for it already."""
+    from pyutilz.dev import logginglib
+
+    monkeypatch.setattr(logginglib, "EXTERNAL_IP", "203.0.113.9")
+    monkeypatch.setattr(logginglib, "_EXTERNAL_IP_RESOLVED", True)
+    return "203.0.113.9"
+
+
+@pytest.fixture
+def every_byte_is_a_token(monkeypatch: pytest.MonkeyPatch) -> None:
+    """For a test in which any count of tokens will do: tiktoken downloads its published encodings on their first use. Without tiktoken nothing changes."""
+    from pyutilz.llm import token_counter
+    from tests.token_encoding_support import count_bytes
+
+    if token_counter.tiktoken is not None:
+        count_bytes(monkeypatch)
 
 
 @pytest.fixture(autouse=True)
@@ -406,11 +470,12 @@ def pytest_terminal_summary(terminalreporter):
 @pytest.fixture
 def clock(monkeypatch):
     """A fake monotonic clock for the logginglib throttle tests; the throttle windows are reset before and after."""
+    from pyutilz.core import _log_throttle
     from pyutilz.dev import logginglib as ll
     from tests.logginglib_survivors_support import _Clock
 
     ll.reset_log_throttles()
     fake = _Clock(now=1000.0)
-    monkeypatch.setattr(ll, "time", fake)
+    monkeypatch.setattr(_log_throttle, "time", fake)
     yield fake
     ll.reset_log_throttles()

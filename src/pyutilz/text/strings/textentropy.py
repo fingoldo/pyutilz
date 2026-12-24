@@ -17,7 +17,8 @@ from collections import defaultdict, deque, Counter
 # Pre-compiled at module level: this pattern is applied per-source in tokenize_to_words (hot path).
 # timeit micro-benchmark (1M iters, "The quick brown fox's tale."): re.findall(r"[a-zA-Z']+", s) ~1.74us/call
 # vs _WORD_TOKEN_RE.findall(s) ~1.22us/call -> ~1.42x faster by avoiding the per-call pattern-cache lookup.
-_WORD_TOKEN_RE = re.compile(r"[a-zA-Z']+")
+# Letters of every alphabet: with [a-zA-Z] a Russian word vanished and an accented one broke into pieces.
+_WORD_TOKEN_RE = re.compile(r"(?:[^\W\d_]+|')+")
 
 
 def tokenize_text(source: str, tokenizer: Callable, lowercase: bool = True, strip: bool = True) -> Iterator[str]:
@@ -111,7 +112,8 @@ def compute_entropy_stats(text: str, order: int = 0) -> tuple:
 
     Args:
         text: Input text to analyse.
-        order: Markov model order (length of the conditioning prefix).
+        order: Markov model order (length of the conditioning prefix). With order 0 there is no prefix, and the raw entropy
+            is that of the characters themselves, the same number as the rate.
 
     Returns:
         (sample_raw_entropy, sample_entropy_rate), or (None, None) if no stats could be gathered.
@@ -120,6 +122,9 @@ def compute_entropy_stats(text: str, order: int = 0) -> tuple:
     if len(stats) == 0:
         return None, None
     sample_entropy_rate = entropy_rate(conditional_stats, stats)
+    if order == 0:
+        # The entropy of the prefixes is 0.0 for every text when the only prefix is the empty one.
+        return sample_entropy_rate, sample_entropy_rate
     # Normalize by the TOTAL observation count, not the number of distinct prefixes: len(stats)
     # makes each "probability" larger than 1, so the log2 term flips sign and the function
     # returned a large negative value for what is by definition a non-negative quantity.

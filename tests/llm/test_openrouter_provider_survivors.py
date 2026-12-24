@@ -426,6 +426,7 @@ def test_resolve_pricing_maps_each_catalogue_rate_to_its_own_field(monkeypatch):
     assert (pricing.input, pricing.output, pricing.cache_hit, pricing.cache_write) == (1.0, 2.0, 0.5, 0.7)
 
 
+@pytest.mark.usefixtures("openrouter_lists_nothing")
 def test_an_unavailable_estimate_reports_every_cost_field_as_none():
     p = OpenRouterProvider(api_key="k")
     p._estimate_by_served_model = lambda: None
@@ -436,6 +437,7 @@ def test_an_unavailable_estimate_reports_every_cost_field_as_none():
     assert out["pricing_available"] is False
 
 
+@pytest.mark.usefixtures("openrouter_lists_nothing")
 def test_a_known_estimate_reports_its_input_output_and_summed_total_as_available():
     p = OpenRouterProvider(api_key="k")
     p._estimate_by_served_model = lambda: (1.0, 2.0)
@@ -476,6 +478,7 @@ def test_a_pinned_call_asks_for_its_quantization_with_the_pinned_tag_and_serving
     assert seen == {"tag": "deepinfra", "provider_name": "DeepInfra"}
 
 
+@pytest.mark.usefixtures("openrouter_lists_nothing")
 def test_the_call_summary_reports_the_served_identity_under_its_own_keys():
     p = OpenRouterProvider(api_key="k", model="openai/gpt-4o-mini")
     p._track_provider_specific_response({"id": "gen-1", "provider": "Anthropic", "model": "x/y"})
@@ -505,6 +508,7 @@ def test_the_call_summary_reports_the_served_identity_under_its_own_keys():
     assert summary["reasoning_tokens"] == 2
 
 
+@pytest.mark.usefixtures("openrouter_lists_nothing")
 def test_the_session_cost_reports_upstream_and_audio_totals_under_their_keys():
     p = OpenRouterProvider(api_key="k")
     p._track_provider_specific_usage({"cost_details": {"upstream_inference_cost": 0.4}, "prompt_tokens_details": {"audio_tokens": 2}})

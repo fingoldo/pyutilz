@@ -10,6 +10,7 @@ import pytest
 from pyutilz.llm import _claude_models as cm
 from pyutilz.llm import openrouter_provider
 from pyutilz.llm.openrouter_provider import _catalogue
+from tests.llm_server_support import VirtualTime
 
 _HAIKU_LISTING = {
     "anthropic/claude-haiku-5.6": {
@@ -33,6 +34,7 @@ _HAIKU_LISTING = {
 @pytest.fixture(autouse=True)
 def _fresh_lookup_state(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(cm, "_openrouter_specs", {})
+    monkeypatch.setattr(cm, "_openrouter_specs_source", None)
     monkeypatch.setattr(cm, "_warned_unknown", set())
 
 
@@ -72,7 +74,7 @@ class _Listing:
 
 
 def test_a_catalogue_that_was_not_there_is_no_answer_about_the_model(monkeypatch: pytest.MonkeyPatch) -> None:
-    """On the event loop none is fetched, and a fetch can fail. Neither says that OpenRouter does not list the model, so the next lookup asks again."""
+    """On the event loop none is fetched, and a fetch can fail. Neither says that OpenRouter does not list the model, so it is asked again after the pause."""
     fetches = []
 
     def fetch(_url: str, **_options: Any) -> _Listing:
@@ -81,6 +83,7 @@ def test_a_catalogue_that_was_not_there_is_no_answer_about_the_model(monkeypatch
             raise OSError("no route to host")
         return _Listing()
 
+    clock = VirtualTime(monkeypatch)
     monkeypatch.setattr(openrouter_provider, "_MODELS_CATALOGUE", None)
     monkeypatch.setattr(openrouter_provider.httpx, "get", fetch)
 
@@ -88,7 +91,9 @@ def test_a_catalogue_that_was_not_there_is_no_answer_about_the_model(monkeypatch
         return cm.claude_model_listed_price("claude-haiku-5-6")
 
     assert (asyncio.run(on_the_loop()), len(fetches)) == (None, 0)
-    assert (cm.claude_model_listed_price("claude-haiku-5-6"), len(fetches)) == (None, 1)
+    assert [cm.claude_model_listed_price("claude-haiku-5-6") for _ in range(3)] == [None] * 3
+    assert len(fetches) == 1, "a listing that is away is left alone for a while"
+    clock.now += 5
     assert cm.claude_model_listed_price("claude-haiku-5-6") == pytest.approx((0.10, 0.50))
     assert asyncio.run(on_the_loop()) == pytest.approx((0.10, 0.50))
     assert len(fetches) == 2
@@ -164,17 +169,24 @@ def test_a_model_the_table_lists_is_never_looked_up(monkeypatch: pytest.MonkeyPa
     assert cm.claude_model_spec("claude-sonnet-5").input_per_1m == cm.resolve_claude_model("claude-sonnet-5")[1].input_per_1m
 
 
-def test_the_lookup_happens_once_per_model_name(monkeypatch: pytest.MonkeyPatch) -> None:
-    calls = {"n": 0}
+def test_a_listing_is_searched_once_per_model_name(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The search reads every id of the listing, hundreds of them. A new listing is searched again: its prices may be others."""
+    searched = []
+    place_and_name = cm._place_and_name
 
-    def counting(*a, **k):
-        calls["n"] += 1
-        return dict(_HAIKU_LISTING)
+    def counting(model: str) -> tuple[str, str]:
+        searched.append(model)
+        return place_and_name(model)
 
-    monkeypatch.setattr(_catalogue, "_fetch_models_catalogue", counting)
-    cm.claude_model_spec("claude-haiku-5-6")
-    cm.claude_model_spec("claude-haiku-5-6")
-    assert calls["n"] == 1
+    monkeypatch.setattr(cm, "_place_and_name", counting)
+    _listing(monkeypatch, _HAIKU_LISTING)
+    for _ in range(3):
+        cm.claude_model_spec("claude-haiku-5-6")
+    assert searched.count("anthropic/claude-haiku-5.6") == 1
+    dearer = {**_HAIKU_LISTING["anthropic/claude-haiku-5.6"], "pricing": {"prompt": "0.0000002", "completion": "0.000001"}}
+    _listing(monkeypatch, {**_HAIKU_LISTING, "anthropic/claude-haiku-5.6": dearer})
+    assert cm.claude_model_spec("claude-haiku-5-6").input_per_1m == pytest.approx(0.20)
+    assert searched.count("anthropic/claude-haiku-5.6") == 2
 
 
 def test_the_listed_price_has_no_default_so_an_unlisted_model_is_none(monkeypatch: pytest.MonkeyPatch) -> None:

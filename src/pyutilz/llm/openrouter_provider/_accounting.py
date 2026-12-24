@@ -5,13 +5,17 @@ Split out of ``_provider.py`` for the module line budget; mixed into ``OpenRoute
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
+from datetime import datetime, timezone
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
+from pyutilz.llm._pricing import Pricing, price_call
 from pyutilz.llm.openrouter_provider._catalogue import (
     _cache_read_cost_per_1m_or_none,
     _cache_write_cost_per_1m_or_none,
     _fetch_models_catalogue,
     _per_token_cost_pair_or_none,
+    request_pricing,
+    usual_pricing,
 )
 from pyutilz.llm.openrouter_provider._request import catalogue_id
 
@@ -20,6 +24,9 @@ class OpenRouterAccountingMixin:
     """Per-served-model token tallies priced at each model's own catalogue rates."""
 
     model_name: str
+    last_upstream_model: Any
+    _long_context_surcharge_usd: float
+    _long_context_calls: int
     _usage_by_model: Dict[str, List[int]]
     total_prompt_tokens: int
     total_cache_hit_tokens: int
@@ -37,6 +44,10 @@ class OpenRouterAccountingMixin:
             """Output tokens as billed, reasoning included or not (typing stub)."""
             ...
 
+        def _resolve_pricing(self, model: str) -> Pricing:
+            """The usual prices of ``model``, zeros with a warning when they are not known (typing stub)."""
+            ...
+
     def _pricing_model(self, served: str) -> str:
         """The catalogue id to price a served model at: itself when listed, else the requested model.
 
@@ -47,6 +58,29 @@ class OpenRouterAccountingMixin:
         if served in self._served_models() or _fetch_models_catalogue().get(served):
             return served
         return catalogue_id(self.model_name)
+
+    def estimate_cost(self, input_tokens: int, output_tokens: int) -> float:
+        """The cost in USD of one request sent now, with nothing read from the cache. 0 with a warning when the catalogue has no price for the model.
+
+        Many models cost more once the prompt is longer than a certain size, and a few at certain hours. The estimate knows both.
+        """
+        pricing = request_pricing(catalogue_id(self.model_name), input_tokens)
+        return sum(price_call(self._resolve_pricing(self.model_name) if pricing is None else pricing, input_tokens, output_tokens))
+
+    def _add_long_context_surcharge(self, prompt_tokens: int, billed_output: int, cache_hit: int, cache_write: int) -> None:
+        """Add what one response costs on top of the usual prices, because of the length of its prompt or of the hour.
+
+        The estimate of the session multiplies sums of tokens with the usual prices. Which other prices hold is a matter of the single request.
+        """
+        model = self._pricing_model(catalogue_id(self.last_upstream_model or self.model_name))
+        now = datetime.now(timezone.utc)
+        usual, billed = usual_pricing(model), request_pricing(model, prompt_tokens, now)
+        if usual is None or billed is None or billed == usual:
+            return
+        usual_usd, billed_usd = (sum(price_call(prices, prompt_tokens, billed_output, cache_hit, cache_write)) for prices in (usual, billed))
+        self._long_context_surcharge_usd = getattr(self, "_long_context_surcharge_usd", 0.0) + billed_usd - usual_usd
+        if billed != request_pricing(model, 0, now):
+            self._long_context_calls = getattr(self, "_long_context_calls", 0) + 1
 
     def _estimate_by_served_model(self) -> Optional[Tuple[float, float]]:
         """(input, output) USD estimate, each served model at its own rates and cache writes at the write rate; None when

@@ -21,8 +21,9 @@ check misses it entirely; ``find_names_needing_incoming_value`` catches it.
 
 A range made of whole statements is analysed with :func:`pyutilz.dev.block_extract.name_events` (scope-aware,
 evaluation-ordered), which has none of the false positives below; to go further and actually lift the range into a
-helper, see :mod:`pyutilz.dev.block_extract`. The rest of this paragraph applies only to a range that starts or ends in
-the middle of a statement, where the line-range walk is the only option.
+helper, see :mod:`pyutilz.dev.block_extract`, which also follows every way through the function. The rest of this
+paragraph applies only to a range that starts or ends in the middle of a statement, where the line-range walk is the
+only option.
 
 Known limitation (mid-statement ranges): comprehension/generator-expression loop variables (``[x for x in xs]``) get a
 ``Store`` context for ``x`` in the AST just like a real assignment, and a comprehension's own scope
@@ -31,15 +32,12 @@ loop variables as false positives ("needs incoming value") when their first appe
 happens to be inside the comprehension's ``for`` clause rather than its own binding. Skim the report:
 single/double-letter names (``x``, ``_i``, ``nm``) reused across multiple comprehensions are almost
 always this false-positive class, not a real dependency -- cross-check against the source before
-adding one to a new function's signature. Also does not track ``import ... as X`` bindings as
-"defines X locally" in every code path (rare in practice for this use case, since a re-import inside
-the extracted range is exactly the kind of self-contained code this tool is meant to flag as needing
-no external binding).
+adding one to a new function's signature.
 
 For the OTHER half of a monolith split -- moving whole top-level definitions out to a sibling module rather
-than carving a block out of one function -- see :func:`split_out_module`. It reuses the analysis above as its
-safety gate: a moved range that still reads a module-level name staying behind is exactly the ``NameError``
-on-an-untaken-branch this module exists to prevent, so such a move is refused rather than written.
+than carving a block out of one function -- see :func:`split_out_module`. A moved range that still reads a
+module-level name staying behind is exactly the ``NameError`` on-an-untaken-branch this module exists to
+prevent, so such a move is refused rather than written.
 
 Typical workflow when splitting a large function:
     1. Read the block of code you want to extract; note its start/end line numbers.
@@ -75,11 +73,14 @@ logger = logging.getLogger(__name__)
 # ----------------------------------------------------------------------------------------------------------------------------
 
 import ast
-import builtins
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Tuple, Union
+
+from pyutilz.dev._module_move import ModuleMove
+from pyutilz.dev._name_flow import bound_by_import, name_events
+from pyutilz.dev._source_file import SourceFile
 
 # ----------------------------------------------------------------------------------------------------------------------------
 # Core
@@ -155,15 +156,40 @@ class _OccurrenceVisitor(ast.NodeVisitor):
         """Append one occurrence tuple for ``name``."""
         self.occurrences.setdefault(name, []).append((self.stmt_lineno or lineno, int(is_store and self.in_assign_target), col, lineno, is_store))
 
+    def _add(self, name: str, node: Any, *, is_store: bool) -> None:
+        """Record what happens to ``name`` at ``node`` if that falls inside the analysed line range."""
+        if self.start_line <= node.lineno <= self.end_line:
+            self._record(name, node.lineno, node.col_offset, is_store)
+
     def visit_Name(self, node: ast.Name) -> None:
         """Record one ``ast.Name`` node's position and Store/Load-ness if it falls inside the analysed line range."""
-        if self.start_line <= node.lineno <= self.end_line:
-            self._record(node.id, node.lineno, node.col_offset, isinstance(node.ctx, (ast.Store, ast.Del)))
+        self._add(node.id, node, is_store=isinstance(node.ctx, (ast.Store, ast.Del)))
         self.generic_visit(node)
 
+    def _visit_import(self, node: ast.stmt) -> None:
+        """An import binds the first part of each name, or the name after ``as``."""
+        for name, _ in bound_by_import(node):
+            self._add(name, node, is_store=True)
+
+    visit_Import = _visit_import  # noqa: N815 -- ast.NodeVisitor's own dispatch-method naming convention
+    visit_ImportFrom = _visit_import  # noqa: N815
+
+    def _visit_named(self, node: Any) -> None:
+        """A handler and a ``match`` pattern carry the names that they bind as texts, not as ``ast.Name`` nodes."""
+        for name in (getattr(node, "name", None), getattr(node, "rest", None)):
+            if isinstance(name, str):
+                self._add(name, node, is_store=True)
+        self.generic_visit(node)
+
+    visit_ExceptHandler = _visit_named  # noqa: N815
+    visit_MatchAs = visit_MatchStar = visit_MatchMapping = _visit_named  # noqa: N815 -- from Python 3.10 on; on older versions nothing calls them
+
     def _visit_assignment(self, node) -> None:
-        """Visit an assignment's VALUE before its targets, so a same-statement read is seen first."""
+        """Visit an assignment's VALUE before its targets, so a same-statement read is seen first. ``x += v`` reads ``x`` too, although its node says only that
+        ``x`` is bound."""
         self.stmt_lineno = node.lineno
+        if isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Name):
+            self._add(node.target.id, node.target, is_store=False)
         value = getattr(node, "value", None)
         if value is not None:
             self.visit(value)
@@ -234,8 +260,7 @@ def analyze_range(path: Union[str, Path], start_line: int, end_line: int) -> Fre
     start/end on a clean statement boundary with no external syntactic context (e.g. a range starting
     mid-``if``-block).
     """
-    src = Path(path).read_text(encoding="utf-8")
-    tree = ast.parse(src, filename=str(path))
+    tree = ast.parse(SourceFile.read(path).text, filename=str(path))
 
     # Whole statements in the range: use block_extract's scope-aware, evaluation-ordered events, which know that a
     # comprehension's loop variable, a lambda's parameter or an ``except ... as e`` name is not a dependency (the
@@ -292,8 +317,6 @@ def _maximal_statements(tree: ast.Module, start_line: int, end_line: int):
 
 def _report_from_events(statements: list) -> "FreeVarReport":
     """Free names and names needing an incoming value, from evaluation-ordered events of whole statements."""
-    from pyutilz.dev.block_extract import name_events
-
     first: dict = {}
     stored: set = set()
     for line, kind, name in name_events(statements):
@@ -340,100 +363,10 @@ def _end_line(node: ast.AST) -> int:
     return int(getattr(node, "lineno", 0) or 0)
 
 
-def _top_level_span(tree: ast.Module, name: str) -> "tuple[int, int]":
-    """The 1-indexed inclusive line range of the top-level statement defining ``name``, decorators included."""
-    for node in tree.body:
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and node.name == name:
-            return min([node.lineno, *(d.lineno for d in node.decorator_list)]), _end_line(node)
-        if isinstance(node, ast.Assign):
-            for target in node.targets:
-                if isinstance(target, ast.Name) and target.id == name:
-                    return node.lineno, _end_line(node)
-        if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id == name:
-            return node.lineno, _end_line(node)
-    raise ValueError(f"{name!r} is not a top-level definition in this module")
-
-
-def _top_level_bodies(src: str) -> "dict[str, str]":
-    """Each top-level definition's own source text, keyed by the name it binds.
-
-    This is the object :func:`split_out_module`'s identity check compares before and after a move. Comparing
-    TEXT rather than a re-dumped AST is deliberate: an ``ast.unparse`` round trip normalises formatting and
-    would hide exactly the accidental edit the check exists to catch.
-    """
-    lines = src.splitlines()
-    out: "dict[str, str]" = {}
-    for node in ast.parse(src).body:
-        name = getattr(node, "name", None)
-        if name is None and isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
-            name = node.targets[0].id
-        if name is None and isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
-            name = node.target.id
-        if name is not None:
-            # Start at the first DECORATOR line, matching _top_level_span's moved range: slicing from
-            # node.lineno excluded decorators from the comparison, so a move that dropped an
-            # @lru_cache still passed the "every body verified byte-identical" claim.
-            start = min([node.lineno, *(d.lineno for d in getattr(node, "decorator_list", []))])
-            out[name] = "\n".join(lines[start - 1 : _end_line(node)])
-    return out
-
-
-def _module_level_def_line(tree: ast.Module, name: str) -> int:
-    """The line at which a module-level statement BINDS ``name``, or a large number when nothing does.
-
-    Used to decide whether a name can safely be imported back from a module that is mid-import: only a
-    binding above the split point has already run by then.
-    """
-    for node in tree.body:
-        if getattr(node, "name", None) == name:
-            return int(node.lineno)
-        if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == name for t in node.targets):
-            return int(node.lineno)
-        if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id == name:
-            return int(node.lineno)
-    return 1 << 30
-
-
-def _module_level_bindings(tree: ast.Module, imported: set) -> set:
-    """Return every name bound at module level: imports plus top-level defs, assignments and annotated targets."""
-    module_level = set(imported)
-    for node in tree.body:
-        name = getattr(node, "name", None)
-        if name is not None:
-            module_level.add(name)
-        elif isinstance(node, ast.Assign):
-            module_level.update(t.id for t in node.targets if isinstance(t, ast.Name))
-        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
-            module_level.add(node.target.id)
-    return module_level
-
-
-def _back_import_for(source: Path, tree: ast.Module, left_behind: list, start: int) -> "tuple[str, list]":
-    """Build the back-import block for the names defined above the split point; refuse when any is defined below it."""
-    # A back-import is only sound when the name is already BOUND by the time the new module is loaded.
-    # `source` imports `target` at the split point, so `source` has executed everything above it; a name
-    # defined above the split point is therefore available, and one defined below is not - that would be
-    # a genuine circular-import failure, not a style question, so it still refuses.
-    defined_above = [n for n in left_behind if _module_level_def_line(tree, n) < start]
-    still_missing = [n for n in left_behind if n not in defined_above]
-    if still_missing:
-        raise ValueError(
-            f"refusing to split {source}: {len(still_missing)} name(s) the moved range reads are defined BELOW the split "
-            f"point ({', '.join(still_missing[:8])}), so importing them back would be a real circular import. Move the "
-            f"split point above them, or move them too."
-        )
-    back_import = (
-        f"# Imported back from `{source.stem}`, which is mid-import when this module loads: every name below is\n"
-        f"# defined above the split point, so it is already bound by then. Verified by the splitter, not assumed.\n"
-        f"from .{source.stem} import (\n" + "".join(f"    {n},\n" for n in sorted(defined_above)) + ")\n"
-    )
-    return back_import, []
-
-
 def split_out_module(
     source: Union[str, Path], target: Union[str, Path], first: str, last: str, *, apply: bool = True, back_import_ok: bool = False
 ) -> "list[str]":
-    """Move the contiguous run of top-level definitions from ``first`` to ``last`` into a sibling ``target``.
+    """Move the contiguous run of top-level statements from the definition of ``first`` to that of ``last`` into a sibling ``target``.
 
     The common remedy for a module past a project's size limit is "sibling module + named re-export", and the
     risk in doing it by hand is silent drift: a body edited mid-move, a comment carrying the measurement that
@@ -441,20 +374,24 @@ def split_out_module(
     addressed structurally here rather than by review.
 
     * CONTIGUOUS, by line range, so every comment and blank line BETWEEN the moved definitions travels with
-      them. A scattered set of names cannot express that, and in a well-commented module the prose between
-      two functions is often the part worth keeping most.
-    * The moved range's external reads are checked with :func:`analyze_range`, then intersected with the
-      module's OWN top-level bindings. Anything left is a module-level name the moved code reads that would
-      stay behind, and the move is REFUSED rather than written -- that is the ``NameError`` on an untaken
-      branch this module exists to prevent. Imports travel with the move, so they never count; parameters and
-      locals of the moved definitions are not module-level names, so they never count either.
-    * Every moved body is compared byte-for-byte, before and after; any difference refuses the write.
+      them. A scattered set of names cannot express that (see :func:`pyutilz.dev.carve_by_name.carve_by_name` for
+      one), and in a well-commented module the prose between two functions is often the part worth keeping most.
+    * Everything the moved range reads is looked up among the module's OWN top-level names. The new module imports
+      what the old one imports, import guards and the module's logger included. Anything else is a module-level name
+      that would stay behind, and the move is REFUSED rather than written -- that is the ``NameError`` on an untaken
+      branch this module exists to prevent.
+    * State that a function binds through ``global`` can live in one module only, so it moves with everybody who uses
+      it or not at all, and it is not given back: a copy of its value would not follow. The same goes for a name that is
+      bound on both sides of the cut, and for what means the module itself (``__all__``, ``__name__``, ``globals()``).
+    * Every statement, moved or not, is compared before and after; any difference refuses the write. An existing
+      ``target`` raises FileExistsError.
 
     ``source`` keeps a ``from .<target> import name as name`` block in place of the moved range, so existing
     imports keep resolving; the explicit ``as`` form is what makes those names re-exported rather than merely
-    imported. Returns the moved names. With ``apply=False`` nothing is written and every check still runs.
+    imported. An import that stands inside the range stays in ``source`` as well. Returns the moved names. With
+    ``apply=False`` nothing is written and every check still runs.
 
-    ``back_import_ok=True`` relaxes only the third check, and only where relaxing it is safe GIVEN AN
+    ``back_import_ok=True`` relaxes only the second check, and only where relaxing it is safe GIVEN AN
     IMPORT ORDER: a left-behind name DEFINED ABOVE the split point is already bound by the time ``source``
     reaches its own import of ``target``, so the new module can import it back. A name defined BELOW is
     still refused - that one really is a circular import.
@@ -472,110 +409,45 @@ def split_out_module(
     imports the target directly before believing the split.
     """
     source, target = Path(source), Path(target)
-    # `open` rather than `Path.read_text(newline=...)`: that keyword is 3.13+, and newline="" is what keeps
-    # the file's own line endings visible instead of being translated on the way in.
-    with open(source, encoding="utf-8", newline="") as fh:
-        raw = fh.read()
-    newline = "\r\n" if "\r\n" in raw else "\n"
-    flat = raw.replace("\r\n", "\n")
-    lines = flat.split("\n")
-    tree = ast.parse(flat)
-
-    start = _top_level_span(tree, first)[0]
-    while start - 1 >= 1 and lines[start - 2].lstrip().startswith("#"):
-        start -= 1
-    end = _top_level_span(tree, last)[1]
-    if start > end:
+    move = ModuleMove(source, target)
+    begin, end = move.binding(first), move.binding(last)
+    for name, found in ((first, begin), (last, end)):
+        if not found:
+            raise ValueError(f"{name!r} is not a top-level definition in this module")
+    if begin[0] > end[-1]:
         raise ValueError(f"{first!r} must appear before {last!r} in {source}")
-
-    moved_src = "\n".join(lines[start - 1 : end])
-    moved_names = list(_top_level_bodies(moved_src))
-    if not moved_names:
-        raise ValueError("the selected range defines no top-level name")
-
-    # `__future__` imports are excluded: the generated header already emits one, and a duplicate is a
-    # SyntaxError in any position but the first statement.
-    import_spans = [
-        (n.lineno, _end_line(n))
-        for n in tree.body
-        if isinstance(n, (ast.Import, ast.ImportFrom)) and not (isinstance(n, ast.ImportFrom) and n.module == "__future__")
-    ]
-    import_block = "\n".join("\n".join(lines[a - 1 : b]) for a, b in import_spans)
-    # `asname if asname else name`, not `asname or name`: an empty alias is not a thing the parser produces,
-    # but spelling the None case is what this repo's own default-via-or rule asks for.
-    imported = {a.asname if a.asname else a.name.split(".")[0] for n in tree.body if isinstance(n, ast.Import) for a in n.names}
-    imported |= {a.asname if a.asname else a.name for n in tree.body if isinstance(n, ast.ImportFrom) for a in n.names}
-
-    # `analyze_range` answers "what does this range read from outside itself", which for a range of whole
-    # top-level definitions includes their own PARAMETERS - external to the block, but bound by the `def`.
-    # The question that actually decides this move is narrower: does the range read a name bound at MODULE
-    # level that is staying behind? Intersecting with the module's own top-level bindings answers exactly
-    # that, and parameters/locals fall out on their own because they are not module-level names.
-    module_level = _module_level_bindings(tree, imported)
-
-    report = analyze_range(source, start, end)
-    left_behind = sorted(
-        n for n in report.all_dependency_names() if n in module_level and n not in imported and n not in moved_names and not hasattr(builtins, n)
+    docstring = (
+        f'"""Split out of `{source.name}` to keep both modules under the size limit.\n\n'
+        "Every statement was moved as it is, and everything that it reads was looked up: see `pyutilz.dev.freevar_analysis.split_out_module`.\n"
+        '"""'
     )
-    back_import = ""
-    if left_behind and back_import_ok:
-        back_import, left_behind = _back_import_for(source, tree, left_behind, start)
-    if left_behind:
-        raise ValueError(
-            f"refusing to split {source}: the moved range reads {len(left_behind)} module-level name(s) that would stay behind "
-            f"({', '.join(left_behind[:8])}). Widen the range to include them, import them back explicitly, or pass "
-            f"back_import_ok=True to have this function write the back-import for you."
-        )
-
-    header = (
-        f'"""Split out of `{source.as_posix()}` to keep both modules under the size limit.\n\n'
-        "Moved verbatim: every body was compared byte-for-byte against the pre-split file, and the moved range\n"
-        "was checked to read no module-level name left behind - see\n"
-        "`pyutilz.dev.freevar_analysis.split_out_module`.\n\n"
-        f'See `{source.as_posix()}` for the surrounding context these definitions were written in.\n"""\n\n'
-        "from __future__ import annotations\n\n"
-    )
-    new_src = header + import_block + (("\n" + back_import) if back_import else "") + "\n\n\n" + moved_src + "\n"
-    reexport = (
-        f"# Split out to `{target.stem}.py` for module size; re-exported by name so existing imports keep working.\n"
-        f"from .{target.stem} import (\n" + "".join(f"    {n} as {n},\n" for n in sorted(moved_names)) + ")\n"
-    )
-    rest_src = "\n".join([*lines[: start - 1], reexport.rstrip("\n"), *lines[end:]])
-
-    before = _top_level_bodies(flat)
-    after = {**_top_level_bodies(rest_src), **_top_level_bodies(new_src)}
-    drifted = [n for n in moved_names if before[n] != after.get(n)]
-    if drifted:
-        raise ValueError(f"refusing to split {source}: {len(drifted)} body/bodies changed during the move ({', '.join(drifted[:5])})")
-
+    above = f"# Split out to `{target.stem}.py` for module size; re-exported by name so existing imports keep working."
+    moved = move.make(set(range(begin[0], end[-1] + 1)), docstring, (above, "    {0} as {0},", ""), back_import_ok=back_import_ok)
     if apply:
-        with open(target, "w", encoding="utf-8", newline="") as fh:
-            fh.write(new_src.replace("\n", newline))
-        with open(source, "w", encoding="utf-8", newline="") as fh:
-            fh.write(rest_src.replace("\n", newline))
-    return moved_names
+        move.write(moved)
+    return moved.names
 
 
 def _main(argv: "list[str] | None" = None) -> int:
     """CLI entry point.
 
     ``python -m pyutilz.dev.freevar_analysis <file.py> <start_line> <end_line>`` reports free variables;
-    ``python -m pyutilz.dev.freevar_analysis --split <source.py> <target.py> <first> <last> [--dry-run]``
-    moves a contiguous run of top-level definitions out to a sibling module.
+    ``python -m pyutilz.dev.freevar_analysis --split <source.py> <target.py> <first> <last> [--back-import] [--dry-run]``
+    moves a contiguous run of top-level definitions out to a sibling module; ``--back-import`` is ``back_import_ok=True``.
     """
     args = sys.argv[1:] if argv is None else argv
     if args and args[0] == "--split":
         dry = "--dry-run" in args
-        rest = [a for a in args[1:] if a != "--dry-run"]
+        rest = [a for a in args[1:] if a not in ("--dry-run", "--back-import")]
         if len(rest) != 4:
-            print("usage: python -m pyutilz.dev.freevar_analysis --split <source.py> <target.py> <first> <last> [--dry-run]", file=sys.stderr)  # noqa: T201 -- CLI usage message
+            print("usage: python -m pyutilz.dev.freevar_analysis --split <source.py> <target.py> <first> <last> [--back-import] [--dry-run]", file=sys.stderr)  # noqa: T201 -- CLI usage message
             return 2
         try:
-            moved = split_out_module(rest[0], rest[1], rest[2], rest[3], apply=not dry)
-        except ValueError as exc:
+            moved = split_out_module(rest[0], rest[1], rest[2], rest[3], apply=not dry, back_import_ok="--back-import" in args)
+        except (ValueError, OSError) as exc:
             print(str(exc), file=sys.stderr)  # noqa: T201 -- CLI's actual output
             return 1
-        print(f"{'would move' if dry else 'moved'} {len(moved)} top-level name(s) to {rest[1]}; every body verified byte-identical")  # noqa: T201 -- CLI's actual output
+        print(f"{'would move' if dry else 'moved'} {len(moved)} top-level name(s) to {rest[1]}; every statement verified identical")  # noqa: T201 -- CLI's actual output
         for name in moved:
             print(f"    {name}")  # noqa: T201 -- CLI's actual output
         return 0

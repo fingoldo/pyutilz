@@ -158,9 +158,12 @@ def _parameter_names(body: Mapping[str, Any]) -> set:
 
 
 def _asks_for_reasoning(body: Mapping[str, Any]) -> bool:
-    """True when the body asks the model to REASON (an effort or a budget), not when it switches reasoning off."""
+    """True when the body asks the model to REASON (an effort or a budget), not when it switches reasoning off.
+
+    ``exclude`` says nothing about it: it only keeps the text of the reasoning out of the response.
+    """
     reasoning = body.get("reasoning")
-    if not isinstance(reasoning, Mapping) or reasoning.get("enabled") is False or reasoning.get("exclude"):
+    if not isinstance(reasoning, Mapping) or reasoning.get("enabled") is False:
         return False
     asks_effort = reasoning.get("effort") not in (None, "none", "minimal")
     asks_budget = bool(reasoning.get("max_tokens"))

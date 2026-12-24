@@ -12,7 +12,7 @@ import time
 from typing import Callable, Optional
 
 from pyutilz.core.env_flag import env_flag
-from pyutilz.dev.logginglib import ONCE, log_throttle
+from pyutilz.core._log_throttle import ONCE, log_throttle
 
 from ._common import _CacheState, _facade, logger
 from .cache_base import (

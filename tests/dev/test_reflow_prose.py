@@ -392,3 +392,49 @@ def test_a_labelled_note_starts_its_own_paragraph_and_keeps_its_row_above_the_co
     assert "    # The terms are built from seven temporaries of the accumulator's size.\n    # Intentional float64: kernel dtype contract (signatures are float64 by design).\n    x = 1\n" in out
     assert "    # A sentence that continues.\n    # bench-attempt-rejected (2026-12-11, 1000 cols): a mask form was slower. the gate: a lowercase continuation joins.\n" in out
     assert reflow_source(out) == out
+
+
+WRAPPED = "# one\n# two three\n# four\nX = 1\n"
+
+
+class TestTheFileAsItIs:
+    """The bytes that the tool leaves behind: encoding, byte order mark and line ends are those of the file."""
+
+    @pytest.mark.parametrize(
+        ("head", "encoding"),
+        [(b"\xef\xbb\xbf", "utf-8"), (b"# -*- coding: cp1251 -*-\n\n", "cp1251"), (b"#!/usr/bin/env python\n# coding: koi8-r\n\n", "koi8-r")],
+        ids=["byte_order_mark", "cookie", "cookie_in_the_second_line"],
+    )
+    def test_another_encoding_is_read_and_written_again(self, head: bytes, encoding: str, tmp_path, capsys) -> None:
+        path = tmp_path / "m.py"
+        path.write_bytes(head + "# \u043e\u0434\u0438\u043d\n# \u0434\u0432\u0430\n# \u0442\u0440\u0438\nX = 1\n".encode(encoding))
+
+        assert main([str(path)]) == 0
+
+        assert path.read_bytes() == head + "# \u043e\u0434\u0438\u043d \u0434\u0432\u0430 \u0442\u0440\u0438\nX = 1\n".encode(encoding)
+        assert "1 file(s) changed\n" in capsys.readouterr().err
+
+    def test_the_line_with_the_encoding_is_no_prose(self) -> None:
+        """Joined to the comment below it, it would still be found; joined to one above it in the second line it would not."""
+        source = "# A module of the old kind.\n# -*- coding: utf-8 -*-\n# one\n# two\nX = 1\n"
+        assert reflow_source(source) == "# A module of the old kind.\n# -*- coding: utf-8 -*-\n# one two\nX = 1\n"
+
+    def test_a_file_that_cannot_be_decoded_is_named_and_counted(self, tmp_path, capsys) -> None:
+        bad, good = tmp_path / "a.py", tmp_path / "b.py"
+        bad.write_bytes("# \u043e\u0434\u0438\u043d\nX = 1\n".encode("cp1251"))
+        good.write_text(WRAPPED, encoding="utf-8")
+
+        assert main([str(tmp_path)]) == 0
+
+        err = capsys.readouterr().err
+        assert f"left alone {bad}: it cannot be decoded" in err
+        assert "1 file(s) changed, 1 left alone\n" in err
+        assert bad.read_bytes() == "# \u043e\u0434\u0438\u043d\nX = 1\n".encode("cp1251")
+
+    def test_one_line_with_another_end_keeps_it(self, tmp_path) -> None:
+        path = tmp_path / "m.py"
+        path.write_bytes(b"A = 1\r\n" + WRAPPED.encode() + b"B = 2\n")
+
+        main([str(path)])
+
+        assert path.read_bytes() == b"A = 1\r\n# one two three four\nX = 1\nB = 2\n"  # audit-exempt: source_text_assertion -- the file is the output of the tool under test

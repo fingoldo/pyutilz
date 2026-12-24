@@ -71,7 +71,7 @@ def test_live_shape_parses_all_three_types() -> None:
     c = _client([httpx.Response(200, json=LIVE_BODY)], seen)
     r = c.decide("I was charged twice", QUESTIONS)
     sent = jsonlib.loads(seen[0].content)
-    assert seen[0].url.path == "/api/alpha/decisions"
+    assert seen[0].url.path == "/api/v1/decisions"
     assert sent["model"] == DEFAULT_MODEL
     assert sent["questions"]["anger"] == {"type": "score", "instructions": "How upset?", "criteria": ["calm", "annoyed", "furious"]}
     assert sent["questions"]["urgent"]["criteria"] == {"true": "today", "false": "can wait"}

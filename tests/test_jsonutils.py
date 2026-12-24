@@ -5,9 +5,18 @@ their indices. The psycopg2 adapter is checked only through its parsed ``adapted
 
 from __future__ import annotations
 
+import enum
 import json
-from datetime import date, datetime
+import logging
+import types
+import uuid
+from collections import ChainMap, Counter, OrderedDict, UserDict, defaultdict, deque, namedtuple
+from datetime import date, datetime, time, timedelta, timezone
+from decimal import Decimal
+from pathlib import PurePosixPath
 from xml.etree.ElementTree import Element
+
+import pytest
 
 from pyutilz.text.strings import jsonutils
 
@@ -75,6 +84,182 @@ class TestJsonizeAttributes:
         assert jsonutils.jsonize_atrtributes(nested, recursion_level=1, max_recursion_level=0) is nested
 
 
+class _Colour(enum.Enum):
+    RED = 1
+
+
+class _Holder:
+    """An object with the attributes that the test gives it."""
+
+    def __init__(self, **attributes):
+        self.__dict__.update(attributes)
+
+
+_SINGLE_VALUES = [
+    date(2020, 1, 1),
+    datetime(2020, 1, 1, 12, 30),
+    datetime(2020, 1, 1, tzinfo=timezone.utc),
+    time(12, 30),
+    timedelta(days=1),
+    timezone.utc,
+    uuid.UUID(int=5),
+    Decimal("1.50"),
+    True,
+    b"raw",
+    bytearray(b"raw"),
+    _Colour.RED,
+    PurePosixPath("folder/file.txt"),
+    None,
+]
+
+
+class TestValuesWithoutParts:
+    @pytest.mark.parametrize("value", _SINGLE_VALUES, ids=lambda value: type(value).__name__)
+    def test_they_stay_as_they_are_wherever_they_stand(self, value):
+        found = jsonutils.jsonize_atrtributes({"in_dict": value, "in_list": [value, 1], "in_object": _Holder(attribute=value, name="n")})
+        assert found == {"in_dict": value, "in_list": [value, 1], "in_object": {"attribute": value, "name": "n"}}
+        assert type(found["in_object"]["attribute"]) is type(value)
+
+    def test_a_date_deep_inside_can_be_written_as_json(self):
+        order = _Holder(created=date(2020, 1, 1), lines=[_Holder(sent=datetime(2020, 1, 2, 3, 4), qty=2)])
+        text = json.dumps(jsonutils.jsonize_atrtributes(order), default=jsonutils.json_serial)
+        assert json.loads(text) == {"created": "2020-01-01", "lines": [{"sent": "2020-01-02T03:04:00", "qty": 2}]}
+
+    def test_an_array_is_one_value(self):
+        np = pytest.importorskip("numpy")
+        array, flag = np.arange(3), np.bool_(True)
+        found = jsonutils.jsonize_atrtributes(_Holder(array=array, flag=flag, count=np.int64(3)))
+        assert found["array"] is array and found["flag"] is flag and found["count"] == 3
+
+    def test_at_the_top_none_gives_an_empty_dict(self):
+        assert jsonutils.jsonize_atrtributes(None) == {}
+        assert jsonutils.jsonize_atrtributes(date(2020, 1, 1)) == date(2020, 1, 1)
+
+
+class TestOtherKindsOfContainers:
+    @pytest.mark.parametrize(
+        "mapping",
+        [
+            OrderedDict(a=" 1 ", b=2),
+            defaultdict(int, a=" 1 ", b=2),
+            UserDict(a=" 1 ", b=2),
+            ChainMap({"a": " 1 "}, {"b": 2}),
+            types.MappingProxyType({"a": " 1 ", "b": 2}),
+        ],
+        ids=lambda mapping: type(mapping).__name__,
+    )
+    def test_every_mapping_is_a_dict(self, mapping):
+        found = jsonutils.jsonize_atrtributes({"top": mapping})
+        assert found == {"top": {"a": "1", "b": 2}}
+        assert type(found["top"]) is dict
+        assert jsonutils.jsonize_atrtributes(mapping) == {"a": "1", "b": 2}
+
+    def test_counts_are_kept(self):
+        assert jsonutils.jsonize_atrtributes(_Holder(words=Counter("aab"))) == {"words": {"a": 2, "b": 1}}
+
+    @pytest.mark.parametrize("sequence", [deque([" x "]), frozenset([" x "]), type("Rows", (list,), {})([" x "])], ids=lambda sequence: type(sequence).__name__)
+    def test_every_sequence_is_a_list(self, sequence):
+        found = jsonutils.jsonize_atrtributes({"top": sequence})
+        assert found == {"top": ["x"]}
+        assert type(found["top"]) is list
+
+    def test_a_named_tuple_is_a_dict_of_its_fields(self):
+        point = namedtuple("point", "x y")(1, " 2 ")
+        assert jsonutils.jsonize_atrtributes([point]) == [{"x": 1, "y": "2"}]
+        assert jsonutils.jsonize_atrtributes(point, exclude=["x"], skip_functions=False) == {"y": "2"}
+
+    def test_a_row_that_lists_its_fields_is_a_dict_of_them(self):
+        class Row:
+            """Like a row of SQLAlchemy: `dir()` does not know the columns."""
+
+            _fields = ("id", "name")
+
+            def __getattr__(self, name):
+                try:
+                    return {"id": 7, "name": " n "}[name]
+                except KeyError:
+                    raise AttributeError(name) from None
+
+        assert jsonutils.jsonize_atrtributes(Row()) == {"id": 7, "name": "n"}
+
+
+class TestReferencesBack:
+    def test_one_to_an_enclosing_object_is_left_out(self):
+        parent = _Holder(name="parent")
+        parent.children = [_Holder(name="child", parent=parent)]
+        parent.by_name = {"self": parent, "other": 1}
+        assert jsonutils.jsonize_atrtributes(parent) == {"name": "parent", "children": [{"name": "child"}], "by_name": {"other": 1}}
+
+    def test_containers_that_hold_themselves(self):
+        entries: dict = {"a": 1}
+        entries["self"] = entries
+        elements: list = [1, entries]
+        elements.append(elements)
+        assert jsonutils.jsonize_atrtributes(elements) == [1, {"a": 1}]
+
+    def test_an_object_at_two_places_is_in_both_of_them(self):
+        euro = _Holder(code="EUR", since=date(1999, 1, 1))
+        found = jsonutils.jsonize_atrtributes([_Holder(price=1, currency=euro), _Holder(price=2, currency=euro)])
+        described = {"code": "EUR", "since": date(1999, 1, 1)}
+        assert found == [{"price": 1, "currency": described}, {"price": 2, "currency": described}]
+
+    def test_many_objects_that_know_each_other_take_no_time(self):
+        people = [_Holder(name=str(i)) for i in range(40)]
+        for person in people:
+            person.friends = people
+        visits = []
+
+        class Watched(_Holder):
+            @property
+            def visited(self):
+                visits.append(self.name)
+                return True
+
+        for person in people:
+            person.__class__ = Watched
+        found = jsonutils.jsonize_atrtributes(people[0])
+        assert found["name"] == "0" and found["friends"][0]["name"] == "1"
+        assert sorted(visits, key=int) == [person.name for person in people]  # each of them once, not once for every way to them
+
+    def test_an_object_near_the_limit_and_far_from_it_is_described_for_each_depth(self):
+        shared = _Holder(inner=_Holder(text=" x "))
+        found = jsonutils.jsonize_atrtributes({"deep": {"shared": shared}, "near": shared}, max_recursion_level=2)
+        assert found["near"] == {"inner": {"text": "x"}}
+        assert found["deep"]["shared"] == {"inner": shared.inner}
+
+
+class _Endless:
+    """Each of its neighbours is an object that was not there before, like the transposed form of a table."""
+
+    label = "endless"
+
+    @property
+    def neighbour(self):
+        return _Endless()
+
+    @property
+    def other_neighbour(self):
+        return _Endless()
+
+
+class TestAttributesWithoutAnEnd:
+    def test_the_limit_holds_for_objects_too(self):
+        found = jsonutils.jsonize_atrtributes(_Endless(), max_recursion_level=1)
+        assert found["label"] == "endless"
+        assert found["neighbour"]["label"] == "endless"
+        assert isinstance(found["neighbour"]["neighbour"], _Endless)
+
+    def test_without_a_limit_the_attribute_is_left_out_with_a_warning(self, caplog):
+        with caplog.at_level(logging.WARNING):
+            found = jsonutils.jsonize_atrtributes(_Holder(name="n", table=_Endless()))
+        assert found == {"name": "n"}
+        assert [record.getMessage() for record in caplog.records] == ["Attribute 'table' of _Holder leads from object to object without an end and is left out"]
+
+    def test_an_element_is_never_left_out_in_silence(self):
+        with pytest.raises(RecursionError):
+            jsonutils.jsonize_atrtributes([1, _Endless()])
+
+
 class TestRemoveAndLeaveAttributes:
     def test_remove_drops_only_the_named_keys(self):
         obj = {"a": 1, "b": 2, "c": 3}
@@ -107,6 +292,23 @@ class TestExtractJsonAttribute:
 
     def test_a_non_container_gives_an_empty_dict(self):
         assert jsonutils.extract_json_attribute("nope", "label") == {}
+
+    def test_every_other_value_inside_a_dict_is_kept_too(self):
+        obj = {"count": 5, "price": 1.5, "active": False, "nothing": None, "text": "x", "owner": {"name": "n"}, "tags": [{"name": "t"}, 7, None]}
+        assert jsonutils.extract_json_attribute(obj, "name") == {
+            "count": 5,
+            "price": 1.5,
+            "active": False,
+            "nothing": None,
+            "text": "x",
+            "owner": "n",
+            "tags": ["t", 7, None],
+        }
+
+    def test_elements_without_attributes_are_kept_even_when_they_contain_the_name(self):
+        elements = ["hidden", "ok", 5, None, ["id"], {"id": 1}]
+        assert jsonutils.extract_json_attribute(elements, "id") == ["hidden", "ok", 5, None, ["id"], 1]
+        assert jsonutils.extract_json_attribute(elements, ["uid", "id"]) == ["hidden", "ok", 5, None, ["id"], 1]
 
 
 class TestRemoveEmptyAndDefaults:
@@ -195,6 +397,11 @@ class TestJsonListProperty:
     def test_elements_with_none_of_the_properties_are_dropped(self):
         assert jsonutils.get_jsonlist_properties([{"other": 1}], ["id"], return_indices=False) == []
 
+    def test_an_element_that_only_contains_the_name_has_no_such_property(self):
+        elements = ["hidden", 5, None, ["id"], {"id": 1}]
+        assert jsonutils.get_jsonlist_property(elements, "id", return_indices=True) == ([1], [4])
+        assert jsonutils.get_jsonlist_properties(elements, ["id", "name"]) == ([{"id": 1}], [4])
+
 
 class TestRecursionBoundaries:
     def test_a_container_exactly_at_the_limit_is_still_jsonized(self):
@@ -220,6 +427,21 @@ class TestSkipFunctions:
             helper = len
 
         assert "helper" in jsonutils.jsonize_atrtributes(_Holder(), skip_functions=False)
+
+    def test_functions_and_methods_written_in_python_are_functions_too(self):
+        class _Job:
+            state = "done"
+            on_end = staticmethod(json.dumps)
+
+            def run(self):
+                raise AssertionError("must not be called")
+
+            @classmethod
+            def make(cls):
+                raise AssertionError("must not be called")
+
+        assert jsonutils.jsonize_atrtributes(_Job()) == {"state": "done"}
+        assert set(jsonutils.jsonize_atrtributes(_Job(), skip_functions=False)) == {"state", "on_end", "run", "make"}
 
 
 class TestFastSerializationPath:

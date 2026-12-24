@@ -433,6 +433,25 @@ class TestRegisterScraperFlow:
         assert fake.calls == []
         assert beats == []
 
+    def test_after_a_failed_insert_a_retry_registers_the_node_completely(self, monkeypatch):
+        """The id was set before the row in ``nodes_info`` was written, so a retry took the node for registered: no row, and no starting heartbeat."""
+        dist, fake, beats = self._patch(monkeypatch)
+        real, failures = fake.db_command, [ConnectionError("the server went away")]
+
+        def db_command(action, table, *args, **kwargs):
+            if table == "nodes_info" and failures:
+                raise failures.pop()
+            return real(action, table, *args, **kwargs)
+
+        monkeypatch.setattr(fake, "db_command", db_command)
+        who = {"scraper_name": "s1", "version": "v1", "app_name": "app", "ip": "1.2.3.4"}
+        with pytest.raises(ConnectionError, match="went away"):
+            dist.register_scraper(**who)
+        assert beats == []
+        assert dist.register_scraper(**who) == 7
+        assert [call[1] for call in fake.calls if call[1] == "nodes_info"] == ["nodes_info"]
+        assert beats == [{"status": "starting", "ip": None}]
+
     def test_a_failed_system_query_is_logged_and_re_raised(self, monkeypatch):
         from pyutilz.system import distributed as dist_mod
 
@@ -513,7 +532,7 @@ class TestRegisterScraperFallbacks:
         monkeypatch.setattr(dist.pythonlib, "lookup_in_stack", lookup)
         external: list = []
         monkeypatch.setattr(dist.web, "get_external_ip", lambda: external.append(1) or "8.8.8.8")
-        monkeypatch.setattr(dist, "_resolve_node_id", lambda info, scraper_name: setattr(dist._container, "node_id", 7))
+        monkeypatch.setattr(dist, "_resolve_node_id", lambda info, scraper_name: 7)
         monkeypatch.setattr(dist.system, "get_system_info", lambda **kw: {"host_name": "h"})
         monkeypatch.setattr(dist, "db", _RecordingDB())
         monkeypatch.setattr(dist, "heartbeat_scraper", lambda **kw: None)
@@ -548,7 +567,7 @@ def test_the_node_resolution_receives_the_system_info_then_the_scraper_name(monk
     from pyutilz.system import distributed as dist
 
     seen: list = []
-    monkeypatch.setattr(dist, "_resolve_node_id", lambda info, scraper_name: seen.append((info, scraper_name)) or setattr(dist._container, "node_id", 7))
+    monkeypatch.setattr(dist, "_resolve_node_id", lambda info, scraper_name: seen.append((info, scraper_name)) or 7)
     monkeypatch.setattr(dist.system, "get_system_info", lambda **kw: {"host_name": "h"})
     monkeypatch.setattr(dist, "db", _RecordingDB())
     monkeypatch.setattr(dist, "heartbeat_scraper", lambda **kw: None)
@@ -616,7 +635,7 @@ class TestContentVersionDigestAndHeartbeatDefaults:
             kwargs_seen.append(kwargs)
             return {"host_name": "h"}
 
-        monkeypatch.setattr(dist, "_resolve_node_id", lambda info, scraper_name: setattr(dist._container, "node_id", 7))
+        monkeypatch.setattr(dist, "_resolve_node_id", lambda info, scraper_name: 7)
         monkeypatch.setattr(dist.system, "get_system_info", _info)
         monkeypatch.setattr(dist, "db", _RecordingDB())
         monkeypatch.setattr(dist, "heartbeat_scraper", lambda **kw: None)

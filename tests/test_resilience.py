@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import logging
 import pickle
+import time
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from pyutilz.system import resilience
@@ -597,13 +599,13 @@ class TestSecondRoundBehaviour:
     def test_the_remaining_wait_shrinks_as_time_passes(self):
         cb = CircuitBreaker("svc", failure_threshold=1, recovery_timeout_sec=60)
         cb._state.is_open = True
-        cb._state.last_failure_time = datetime.now(timezone.utc) - timedelta(seconds=5)
+        cb._last_failure_at = time.monotonic() - 5
         assert cb.get_stats()["time_until_reset"] == pytest.approx(55, abs=0.5)
 
     def test_an_elapsed_window_reports_no_wait(self):
         cb = CircuitBreaker("svc", failure_threshold=1, recovery_timeout_sec=0)
         cb._state.is_open = True
-        cb._state.last_failure_time = datetime.now(timezone.utc) - timedelta(seconds=5)
+        cb._last_failure_at = time.monotonic() - 5
         assert cb.get_stats()["time_until_reset"] == 0.0
 
     def test_a_fresh_state_is_closed_with_no_counts(self):
@@ -732,18 +734,58 @@ class TestThirdRoundBehaviour:
         assert cb.state.is_open is True
         assert cb.state.is_half_open is False
 
+    @pytest.mark.parametrize("step", [timedelta(hours=-3), timedelta(hours=3)], ids=["back", "forward"])
+    def test_the_wait_does_not_follow_the_wall_clock(self, monkeypatch, step):
+        """A clock that is set back by three hours kept the circuit open for three hours, and one that is set forward closed it at once."""
+        wall = [datetime(2026, 1, 1, 12, tzinfo=timezone.utc)]
+        monotonic = [1000.0]
+        monkeypatch.setattr(resilience, "datetime", SimpleNamespace(now=lambda tz=None: wall[0]))
+        monkeypatch.setattr(resilience, "time", SimpleNamespace(monotonic=lambda: monotonic[0]))
+        cb = CircuitBreaker("svc", failure_threshold=1, recovery_timeout_sec=60)
+        answers = [ValueError("boom"), "ok"]
+
+        @cb.protect
+        def ask():
+            answer = answers.pop(0)
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+
+        with pytest.raises(ValueError, match="boom"):
+            ask()
+        wall[0] += step
+        monotonic[0] += 59
+        assert cb.get_stats()["time_until_reset"] == 1.0
+        with pytest.raises(CircuitOpenError, match="Will retry in 1s"):
+            ask()
+        monotonic[0] += 1
+        assert ask() == "ok"
+
+    def test_the_wait_survives_a_copy_into_another_process(self, monkeypatch):
+        """The monotonic clock of another process means nothing here, so the wait is taken from the date of the failure."""
+        failed_at = datetime(2026, 1, 1, 12, tzinfo=timezone.utc)
+        wall = [failed_at]
+        monkeypatch.setattr(resilience, "datetime", SimpleNamespace(now=lambda tz=None: wall[0]))
+        monkeypatch.setattr(resilience, "time", SimpleNamespace(monotonic=lambda: 1000.0))
+        cb = CircuitBreaker("svc", failure_threshold=1, recovery_timeout_sec=60)
+
+        @cb.protect
+        def bad():
+            raise ValueError("boom")
+
+        with pytest.raises(ValueError, match="boom"):
+            bad()
+        packed = pickle.dumps(cb)
+        monkeypatch.setattr(resilience, "time", SimpleNamespace(monotonic=lambda: 7.0))
+        wall[0] += timedelta(seconds=20)
+        copy = pickle.loads(packed)  # deserialize-ok: round-trips a pickle that this test has just made; the bytes never leave the test
+        assert copy.get_stats()["time_until_reset"] == pytest.approx(40)
+
     def test_the_half_open_trial_is_allowed_at_exactly_the_timeout(self, monkeypatch):
-        fixed = datetime(2026, 1, 1, tzinfo=timezone.utc)
-
-        class FixedClock(datetime):
-            @classmethod
-            def now(cls, tz=None):
-                return fixed
-
-        monkeypatch.setattr(resilience, "datetime", FixedClock)
+        monkeypatch.setattr(resilience, "time", SimpleNamespace(monotonic=lambda: 1000.0))
         cb = CircuitBreaker("svc", failure_threshold=1, recovery_timeout_sec=60)
         cb._state.is_open = True
-        cb._state.last_failure_time = fixed - timedelta(seconds=60)
+        cb._last_failure_at = 940.0
         assert cb._should_attempt_reset() is True
-        cb._state.last_failure_time = fixed - timedelta(seconds=59)
+        cb._last_failure_at = 941.0
         assert cb._should_attempt_reset() is False

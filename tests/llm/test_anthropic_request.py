@@ -10,7 +10,7 @@ from typing import Any
 import numpy as np
 import pytest
 
-from pyutilz.llm import _anthropic_request, _claude_models
+from pyutilz.llm import _anthropic_request
 from pyutilz.llm._claude_models import claude_model_spec
 from pyutilz.llm.exceptions import LLMProviderError
 from tests.anthropic_server_support import MessagesServer, Reply, fails, says, told
@@ -38,9 +38,8 @@ def three_attempts(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture
-def unlisted(monkeypatch: pytest.MonkeyPatch) -> str:
+def unlisted(openrouter_lists_nothing: None) -> str:
     """The name of a model that neither the table nor OpenRouter has."""
-    monkeypatch.setattr(_claude_models, "_openrouter_claude_spec", lambda _name: None)
     return "claude-nova-9"
 
 

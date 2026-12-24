@@ -4,6 +4,8 @@ import pytest
 import platform
 import threading
 
+from tests.probe_support import FakePrograms
+
 
 class TestUtilityFunctions:
     """Test utility helper functions."""
@@ -113,14 +115,7 @@ class TestCPUDetection:
         """get_nix_cpu_sockets_number() must parse a well-formed `lscpu` `Socket(s):` line."""
         from pyutilz.system.system.probing import get_nix_cpu_sockets_number
 
-        # lscpu is now resolved to an absolute path via resolve_binary() before being spawned
-        # (binary-planting fix), which is a separate concern from the output parsing under test
-        # here -- and lscpu does not exist on the Windows box this suite also runs on.
-        monkeypatch.setattr("pyutilz.system.system.probing._resolve_binary", lambda name: "/usr/bin/" + name)
-        monkeypatch.setattr(
-            "pyutilz.system.system.probing.subprocess.check_output",
-            lambda *a, **kw: b"Architecture:  x86_64\nSocket(s):     2\n",
-        )
+        FakePrograms(monkeypatch).install("lscpu", "Architecture:  x86_64\nSocket(s):     2\n")
         assert get_nix_cpu_sockets_number() == 2
 
     def test_get_nix_cpu_sockets_number_falls_back_to_1_on_unparseable_match(self, monkeypatch):
@@ -132,14 +127,7 @@ class TestCPUDetection:
         """
         from pyutilz.system.system.probing import get_nix_cpu_sockets_number
 
-        # lscpu is now resolved to an absolute path via resolve_binary() before being spawned
-        # (binary-planting fix), which is a separate concern from the output parsing under test
-        # here -- and lscpu does not exist on the Windows box this suite also runs on.
-        monkeypatch.setattr("pyutilz.system.system.probing._resolve_binary", lambda name: "/usr/bin/" + name)
-        monkeypatch.setattr(
-            "pyutilz.system.system.probing.subprocess.check_output",
-            lambda *a, **kw: b"Architecture:  x86_64\nSocket(s):     N/A\n",
-        )
+        FakePrograms(monkeypatch).install("lscpu", "Architecture:  x86_64\nSocket(s):     N/A\n")
         result = get_nix_cpu_sockets_number()
         assert result == 1
         assert isinstance(result, int)
@@ -269,7 +257,7 @@ class TestPowerAndLargePages:
         [("Windows", "get_windows_power_plan"), ("Darwin", "get_macos_power_plan"), ("Linux", "get_linux_power_plan")],
     )
     def test_get_power_plan_dispatches_per_platform(self, monkeypatch, system_name, expected_delegate):
-        """Each platform is routed to its own probe, and the delegate's value is returned as-is."""
+        """Each platform is routed to its own probe. The list of governors on Linux becomes a dict like the answers of the others, which are returned as they are."""
         from pyutilz.system.system import probing as probing_mod
 
         sentinel = {"plan": f"from-{expected_delegate}"}
@@ -278,7 +266,7 @@ class TestPowerAndLargePages:
             monkeypatch.setattr(probing_mod, name, lambda n=name: called.append(n) or (sentinel if n == expected_delegate else {"plan": "WRONG"}))
         monkeypatch.setattr(probing_mod.platform, "system", lambda: system_name)
 
-        assert probing_mod.get_power_plan() == sentinel
+        assert probing_mod.get_power_plan() == ({"governors": sentinel} if system_name == "Linux" else sentinel)
         assert called == [expected_delegate]
 
     def test_get_battery_info_agrees_with_psutil_on_this_machine(self):

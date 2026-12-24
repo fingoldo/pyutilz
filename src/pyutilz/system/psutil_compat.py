@@ -32,7 +32,7 @@ logger = logging.getLogger(__name__)
 
 import psutil
 
-from pyutilz.dev.logginglib import ONCE, log_throttle
+from pyutilz.core._log_throttle import ONCE, log_throttle
 
 from types import ModuleType
 from typing import Any, Optional, Tuple
@@ -64,13 +64,15 @@ def missing_psutil_functions(psutil_module: Optional[ModuleType] = None) -> Tupl
     return tuple(name for name in OPTIONAL_PSUTIL_FUNCTIONS if not has_psutil_function(name, psutil_module))
 
 
-def _log_absence_once(name: str) -> None:
+def _log_absence_once(name: str, reason: str = "") -> None:
     """Reports a platform-absent psutil function the first time it is asked for, and stays silent after.
 
     The absence is a fixed property of the platform, so repeating it once per sample would bury every other line in the log.
     """
     if log_throttle(f"psutil_absent:{name}", ONCE):
-        logger.info("psutil.%s() is not available on this platform; the metrics derived from it will be reported as unavailable", name)
+        logger.info(
+            "psutil.%s() is not available on this platform; the metrics derived from it will be reported as unavailable%s", name, reason and f" ({reason})"
+        )
 
 
 def get_cpu_freq(percpu: bool = False, psutil_module: Optional[ModuleType] = None) -> Optional[Any]:
@@ -84,13 +86,19 @@ def get_cpu_freq(percpu: bool = False, psutil_module: Optional[ModuleType] = Non
 
     Returns:
         The ``scpufreq`` namedtuple (or list of them for ``percpu=True``), or ``None`` when the
-        platform has no ``cpu_freq`` at all or psutil itself reports no frequency information.
+        platform has no ``cpu_freq`` at all or psutil itself reports no frequency information: by
+        returning ``None``, or by a ``NotImplementedError`` on a Linux that lists a CPU's frequency
+        but no current one. Any other error of psutil reaches the caller.
     """
     module = psutil_module if psutil_module is not None else psutil
     if not has_psutil_function("cpu_freq", module):
         _log_absence_once("cpu_freq")
         return None
-    return module.cpu_freq(percpu=percpu)
+    try:
+        return module.cpu_freq(percpu=percpu)
+    except NotImplementedError as e:
+        _log_absence_once("cpu_freq", str(e))
+        return None
 
 
 def get_cpu_freq_current_mhz(psutil_module: Optional[ModuleType] = None) -> Optional[float]:

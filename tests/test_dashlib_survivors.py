@@ -283,6 +283,20 @@ class TestCreateTabsFlow:
         assert dl.create_tabs("g", [("A", "a", ["admin"])], self._draw) is None
         assert log.debug_calls == [("create_tabs(%s): no tab passed the role filter for the current user, nothing to render", "g")]
 
+    @pytest.mark.parametrize("remembered", [None, "tabsecret", "tabgone"], ids=["nothing", "a hidden tab", "a tab of an older version"])
+    def test_only_a_tab_that_the_user_may_see_is_drawn(self, monkeypatch, remembered):
+        """The headers were filtered by role, and the body was that of the first tab or of the one that the session remembers, whoever may see it."""
+        key = dl.get_active_tab_var_name("g")
+        store = {} if remembered is None else {key: remembered}
+        monkeypatch.setattr(dl, "session", store)
+        monkeypatch.setattr(dl, "_resolve_current_user", lambda name: (True, _User("guest")))
+        drawn = []
+        container = dl.create_tabs("g", [("Secret", "secret", ["admin"]), ("Open", "open", "admin, guest"), ("Other", "other", None)], drawn.append)
+        assert drawn == ["tabopen"]
+        assert store[key] == "tabopen"
+        assert [tab.tab_id for tab in container.children[0].children] == ["tabopen", "tabother"]
+        assert container.children[0].active_tab == "tabopen"
+
     def test_a_visible_tab_renders_the_container(self, monkeypatch):
         pytest.importorskip("dash_bootstrap_components")
         import dash_bootstrap_components as dbc

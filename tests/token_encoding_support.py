@@ -8,7 +8,7 @@ from typing import Any
 
 import pytest
 
-from pyutilz.llm import token_counter
+from pyutilz.llm import openai_tokens, token_counter
 
 #: The text pattern of cl100k_base, whose alternatives make a long run of one kind of character expensive.
 _CL100K_PATTERN = r"""'(?i:[sdmt]|ll|ve|re)|[^\r\n\p{L}\p{N}]?+\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]++[\r\n]*|\s*[\r\n]|\s+(?!\S)|\s+"""
@@ -27,7 +27,9 @@ def byte_encoding() -> Any:
 
 
 def count_bytes(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Let ``count_tokens`` use :func:`byte_encoding` for every model, for the rest of the test."""
+    """Let ``count_tokens`` and the helpers of ``openai_tokens`` use :func:`byte_encoding` for every model, for the rest of the test."""
     encoding = byte_encoding()
-    monkeypatch.setattr(token_counter, "tiktoken", SimpleNamespace(get_encoding=lambda _name: encoding, encoding_for_model=lambda _model: encoding))
+    stand_in = SimpleNamespace(get_encoding=lambda _name: encoding, encoding_for_model=lambda _model: encoding)
+    monkeypatch.setattr(token_counter, "tiktoken", stand_in)
+    monkeypatch.setattr(openai_tokens, "tiktoken", stand_in)
     monkeypatch.setattr(token_counter, "_encoding_cache", OrderedDict())

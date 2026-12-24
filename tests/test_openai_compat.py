@@ -331,13 +331,14 @@ class TestCosts:
         assert cost["calls"] == 5
 
     @pytest.mark.asyncio
+    @pytest.mark.usefixtures("every_byte_is_a_token")
     async def test_count_tokens_uses_tiktoken(self):
         p = _make_provider()
         result = await p.count_tokens("a" * 100)
         from pyutilz.llm import token_counter
 
-        # 13 = the real BPE count for "a"*100; 25 = the len//4 heuristic used without tiktoken.
-        assert result == (25 if token_counter.tiktoken is None else 13)
+        # 100 = one token for every byte; 25 = the len//4 heuristic used without tiktoken.
+        assert result == (25 if token_counter.tiktoken is None else 100)
 
 
 class TestGenerateJson:
@@ -557,6 +558,7 @@ class TestStrictJsonSchema:
         assert out == {"relation": "CAUSES"}
 
 
+@pytest.mark.usefixtures("every_byte_is_a_token")
 class TestContextClamp:
     """An explicit output budget must fit the context window, or the upstream rejects the whole request with
     HTTP 400 before generating anything (llama-3.3-70b: 128k output cap, 131k window). An unset budget is not

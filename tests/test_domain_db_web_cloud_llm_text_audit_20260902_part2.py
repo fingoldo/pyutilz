@@ -300,14 +300,15 @@ def test_f55_one_point_zero_in_a_percentage_payload_is_one_percent():
     assert dying["uptime_30m"] == pytest.approx(0.01)
 
 
-def test_f55_fraction_payload_keeps_one_point_zero_as_perfect():
+def test_f55_one_point_zero_is_one_percent_without_a_larger_value_beside_it():
+    """The scale was taken from the largest value of the answer, so a model whose every route was nearly dead read as perfect."""
     from pyutilz.llm.openrouter_provider._health import _summarize_endpoints
 
     out = _summarize_endpoints([
         {"provider_name": "a", "uptime_last_30m": 1.0},
         {"provider_name": "b", "uptime_last_30m": 0.98},
     ])
-    assert out["endpoints"][0]["uptime_30m"] == pytest.approx(1.0)
+    assert out["best_uptime_30m"] == pytest.approx(0.01)
 
 
 # ---------------------------------------------------------------------------
@@ -315,6 +316,7 @@ def test_f55_fraction_payload_keeps_one_point_zero_as_perfect():
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.usefixtures("every_byte_is_a_token")
 def test_f58_encoding_cache_survives_concurrent_mutation():
     """popitem() at the cap could raise KeyError between the len() check and the pop, surfacing
     as a spurious failure inside a token-budget computation."""

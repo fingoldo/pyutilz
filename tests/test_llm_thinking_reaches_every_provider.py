@@ -91,6 +91,7 @@ class TestClaudeCode:
         assert seen["extra_args"]["effort"] == "low"
         assert "MAX_THINKING_TOKENS" not in seen["env"]
 
+    @pytest.mark.usefixtures("every_byte_is_a_token")
     def test_no_thinking_request_leaves_the_cli_default(self, monkeypatch: pytest.MonkeyPatch) -> None:
         seen: list = []
         provider = ClaudeCodeProvider(model="sonnet")

@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import asyncio
 from pyutilz.core import jsonlib
-import math
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -52,11 +51,8 @@ CATALOGUE: dict[str, dict[str, Any]] = {
 
 
 @pytest.fixture(autouse=True)
-def _catalogue():
-    openrouter_module._MODELS_CATALOGUE = dict(CATALOGUE)
-    openrouter_module._MODELS_CATALOGUE_FETCHED_AT = math.inf
-    yield
-    openrouter_module._MODELS_CATALOGUE = None
+def _catalogue(openrouter_lists_nothing, monkeypatch):
+    monkeypatch.setattr(openrouter_module, "_MODELS_CATALOGUE", dict(CATALOGUE))
 
 
 def _or(**kw: Any) -> OpenRouterProvider:
@@ -498,10 +494,8 @@ def test_or18_batch_reasoning_from_any_field_and_truncation_not_ok() -> None:
 def test_or17_listed_metadata_hash_is_not_trusted(tmp_path: Path) -> None:
     from pyutilz.llm.openrouter_batch import BatchRequest, OpenRouterBatchClient
 
-    client = OpenRouterBatchClient(api_key="k", transport=httpx.MockTransport(lambda r: httpx.Response(200, json={})))
-    client.list_batches = MagicMock(  # type: ignore[method-assign]
-        return_value=[{"id": "other", "model": "m", "created_at": 10_000.0, "metadata": {"request_hash": "h"}}]
-    )
+    listing = {"data": [{"id": "other", "model": "m", "created_at": 10_000.0, "metadata": {"request_hash": "h"}}]}
+    client = OpenRouterBatchClient(api_key="k", transport=httpx.MockTransport(lambda r: httpx.Response(200, json=listing)), sleep=lambda _s: None)
     # A listed hash equal to ours but created far outside the window is NOT adopted: submit never sends metadata.
     assert client.recover_submit("m", [BatchRequest("a", {"messages": []})], {"submitting_at": 1.0, "request_hash": "h"}) is None
     client.close()

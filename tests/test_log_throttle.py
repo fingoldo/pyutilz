@@ -7,10 +7,15 @@ not share a window, the check-and-stamp must be atomic, and the clock must be mo
 
 from __future__ import annotations
 
+import os
+import subprocess
+import sys
 import threading
+from pathlib import Path
 
 import pytest
 
+from pyutilz.core import _log_throttle
 from pyutilz.dev.logginglib import log_throttle, reset_log_throttles
 
 
@@ -81,10 +86,8 @@ def test_the_window_is_measured_on_a_monotonic_clock(monkeypatch):
     would see no effect at all and pass for the wrong reason, so it also asserts the throttle
     actually moved.
     """
-    import pyutilz.dev.logginglib as logginglib
-
     fake = {"now": 1000.0}
-    monkeypatch.setattr(logginglib.time, "monotonic", lambda: fake["now"])
+    monkeypatch.setattr(_log_throttle.time, "monotonic", lambda: fake["now"])
 
     assert log_throttle("k", 60.0) is True
     fake["now"] += 59.0
@@ -99,8 +102,32 @@ def test_the_first_call_passes_on_a_freshly_booted_machine(monkeypatch):
     interval: on a runner up for less than a minute the first log was throttled away, and only
     there - the macOS legs failed while every other leg, on a long-lived host, passed.
     """
-    import pyutilz.dev.logginglib as logginglib
-
-    monkeypatch.setattr(logginglib.time, "monotonic", lambda: 12.0)
+    monkeypatch.setattr(_log_throttle.time, "monotonic", lambda: 12.0)
     assert log_throttle("fresh-boot", min_interval=60.0) is True
     assert log_throttle("fresh-boot", min_interval=60.0) is False
+
+
+def test_both_ways_to_import_it_give_one_throttle():
+    """The library itself takes it from ``pyutilz.core``, its users from ``pyutilz.dev.logginglib``: a window opened through one is closed for the other."""
+    assert log_throttle is _log_throttle.log_throttle
+    assert reset_log_throttles is _log_throttle.reset_log_throttles
+
+
+@pytest.mark.parametrize(
+    ("module", "needs"),
+    [
+        ("pyutilz.system.system", "psutil"),
+        ("pyutilz.system.psutil_compat", "psutil"),
+        ("pyutilz.llm.openai_compat", "httpx"),
+        ("pyutilz.llm.openrouter_provider", "httpx"),
+        ("pyutilz.performance.kernel_tuning", "numpy"),
+    ],
+)
+def test_a_module_for_production_does_not_load_the_developer_tools(module, needs):
+    """The throttle lay in ``pyutilz.dev``, so asking for the free memory loaded the logging set-up of that package with its IP look-ups and handlers."""
+    pytest.importorskip(needs)
+    source = Path(_log_throttle.__file__).resolve().parents[2]
+    code = f"import sys, {module}; print(sorted(name for name in sys.modules if name.startswith('pyutilz.dev')))"
+    ran = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=110, env={**os.environ, "PYTHONPATH": str(source)})
+    assert ran.returncode == 0, ran.stderr
+    assert ran.stdout.strip().splitlines()[-1] == "[]"

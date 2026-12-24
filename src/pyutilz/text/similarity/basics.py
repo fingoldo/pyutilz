@@ -99,14 +99,22 @@ def normalize_sentence(  # unused-ok: Superseded public parameter, now documente
         # Женщины,Любители+ФК и тп
         # -----------------------------------------------------------------------------------------------------------
 
+        padded = f" {sentence} "
         for term in abbreviations:
-            if term in sentence:
-                term_len = len(term)
-                sentence = sentence.replace(" " + term + " ", " ")
-                if sentence.startswith(term + " "):
-                    sentence = sentence[term_len + 1 :]
-                elif sentence.endswith(" " + term):
-                    sentence = sentence[: -(term_len + 1)]
+            # The term is written the way the sentence is by now: "F.C." and "AL-" met neither a dot nor a hyphen here,
+            # and "fc" no lower case.
+            for symbol in replace_symbols:
+                term = term.replace(symbol, placeholder)
+            term = " ".join(term.upper().split())
+            if not term:
+                continue
+            stripped = padded
+            while f" {term} " in stripped:
+                stripped = stripped.replace(f" {term} ", " ")
+            # A name that consists of its abbreviations alone stays as it is.
+            if stripped.strip():
+                padded = stripped
+        sentence = padded.strip()
 
     # dict.fromkeys, not set(): set() ordering varies with PYTHONHASHSEED, and the greedy
     # matcher's >= tie-break is order-sensitive, so the same pair of names could score

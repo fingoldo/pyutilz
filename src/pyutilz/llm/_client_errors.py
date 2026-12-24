@@ -15,7 +15,16 @@ from typing import Any, NoReturn
 from pyutilz.llm.exceptions import LLMProviderError
 from pyutilz.text.secrets_scrub import log_excerpt
 
-__all__ = ["as_provider_error", "is_transport_error", "is_unsendable", "raise_provider_error", "raise_with_text", "section", "status_of"]
+__all__ = [
+    "as_provider_error",
+    "is_transport_error",
+    "is_unsendable",
+    "may_have_been_served",
+    "raise_provider_error",
+    "raise_with_text",
+    "section",
+    "status_of",
+]
 
 #: The HTTP clients that have a ``TransportError``. The SDK of Anthropic is built on ``httpx2`` from 1.0 on, that of Google can use either.
 _HTTPX = ("httpx", "httpx2")
@@ -65,6 +74,9 @@ def raise_with_text(exc: Exception, text: str, details: dict[str, Any]) -> NoRet
     error = as_provider_error(exc)
     if not isinstance(error, LLMProviderError):
         raise LLMProviderError(text, details=details) from exc
+    goal = _goal_of_redirect(exc, status_of(exc))
+    if goal and goal not in text:  # the new text takes the place of the one that named it
+        text = f"{text} (a redirect to {goal}, which is not followed)"
     error.args = (text,)
     error.message = text
     error.details.update(details)
@@ -116,6 +128,19 @@ def is_transport_error(exc: BaseException) -> bool:
     # A client that another thread is importing at this moment has not got its classes yet.
     kinds = [getattr(sys.modules.get(client), "TransportError", None) for client in _HTTPX]
     return isinstance(exc, tuple(kind for kind in kinds if kind is not None)) and not is_unsendable(exc)
+
+
+#: What an HTTP client raises when a request had left, or was leaving, and its answer did not come, or not in one piece.
+_LOST_ANSWERS = frozenset({"ReadTimeout", "WriteTimeout", "ReadError", "WriteError", "RemoteProtocolError", "DecodingError"})
+
+
+def may_have_been_served(exc: BaseException) -> bool:
+    """Whether the server may have done the work of the request that ``exc`` ended, and may charge for it.
+
+    A connection that was never made, or never free, brought it nothing to do. When the caller gave up (a cancelled task, Ctrl+C), nobody can say how far
+    the request had come.
+    """
+    return not isinstance(exc, Exception) or any(cls.__name__ in _LOST_ANSWERS for cls in type(exc).__mro__)
 
 
 @functools.lru_cache(maxsize=None)  # one entry per class of a client that was ever raised

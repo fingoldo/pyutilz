@@ -58,6 +58,7 @@ def _openrouter(**kwargs):
     return OpenRouterProvider(api_key="sk-test-not-real", **kwargs)  # pragma: allowlist secret
 
 
+@pytest.mark.usefixtures("openrouter_lists_nothing")
 def test_a_provider_without_a_catalogue_entry_omits_max_tokens() -> None:
     p = _openrouter()
     p.model_name = "unlisted/model-x"
@@ -65,6 +66,7 @@ def test_a_provider_without_a_catalogue_entry_omits_max_tokens() -> None:
     assert "max_tokens" not in body, body
 
 
+@pytest.mark.usefixtures("openrouter_lists_nothing")
 def test_a_zero_request_with_no_ceiling_omits_max_tokens() -> None:
     p = _openrouter()
     p.model_name = "unlisted/model-x"
@@ -72,6 +74,7 @@ def test_a_zero_request_with_no_ceiling_omits_max_tokens() -> None:
     assert "max_tokens" not in body, body
 
 
+@pytest.mark.usefixtures("openrouter_lists_nothing")
 def test_a_provider_with_a_catalogue_ceiling_sends_that_ceiling(monkeypatch: pytest.MonkeyPatch) -> None:
     from pyutilz.llm.openrouter_provider import _catalogue as _catalogue_module
 

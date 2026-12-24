@@ -325,6 +325,7 @@ class TestAnthropicProvider:
         assert inp == 5.00
         assert out == 25.00
 
+    @pytest.mark.usefixtures("openrouter_lists_nothing")
     def test_pricing_fallback(self):
         from pyutilz.llm.anthropic_provider import AnthropicProvider
         p = AnthropicProvider.__new__(AnthropicProvider)

@@ -21,6 +21,7 @@ from pyutilz.system.parallel import (
 )
 from pyutilz.system.resilience import CircuitBreaker, CircuitOpenError, DeadLetterQueue
 from pyutilz.system.single_flight_cache import SingleFlightCache
+from tests.probe_support import FakePrograms
 
 # -------------------- F07: CircuitBreaker consecutive-failure semantics ------
 
@@ -250,10 +251,7 @@ def test_a_gpuless_host_still_collects_samples(monkeypatch):
     from pyutilz.system import hardware_monitor
     from pyutilz.system.system import probing
 
-    def _absent(name: str) -> str:
-        raise probing._BinaryNotFoundError(f"{name!r} not found on PATH")
-
-    monkeypatch.setattr(probing, "_resolve_binary", _absent)
+    FakePrograms(monkeypatch)
     assert probing.get_nvidia_smi_info(include_stats=True) is None
 
     m = UtilizationMonitor(sleep_interval_seconds=0.01)

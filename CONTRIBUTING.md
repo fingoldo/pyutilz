@@ -269,10 +269,13 @@ def test_expensive_operation():
 def test_gpu_operation():
     pass
 
-@pytest.mark.live          # real provider API calls; skipped unless --run-live is passed
+@pytest.mark.live          # asks a real server; skipped unless --run-live is passed
 def test_openrouter_round_trip():
     pass
 ```
+
+A test without the mark `live` fails as soon as it looks up or connects to a host outside your machine
+(see [TESTING.md](TESTING.md#no-test-leaves-this-machine)).
 
 Run specific categories:
 

@@ -219,24 +219,21 @@ def test_no_tracked_generated_files():
     assert tracked == [], f"generated files are tracked: {tracked}"
 
 
-# Three optional numbers are tested for truth rather than for None, and all three are deliberate.
+# Two optional numbers are tested for truth rather than for None, and both are deliberate.
 # Listed verbatim with the reason rather than left out of the check: the point of a baseline is that
-# a FOURTH one has to be argued for here instead of appearing silently. Entries carry repo-relative paths.
+# a THIRD one has to be argued for here instead of appearing silently. Entries carry repo-relative paths.
 #
 #   connection.py  `itersize`  -- psycopg2 rejects a named-cursor itersize of 0, so 0 and None both
 #                                 correctly mean "leave the driver default alone".
-#   _health.py     `group_by_provider` -- the count of rows to keep per provider. 0 requests an empty
-#                                 result, which no caller can mean; "no grouping" is the documented
-#                                 behaviour.
 #   basics.py      `base`      -- the base64 variant (16/32/64). The docstring states that a falsy
 #                                 base returns the hex digest, so 0 is the documented "off" value.
 #
-# Six were reported when this first ran. The other three were redundant double-guards whose inner
+# Six were reported when this first ran. Three were redundant double-guards whose inner
 # `> 0` already excluded zero, so the outer truthiness test decided nothing and only made the intent
-# read wrong; those are simplified in the source.
+# read wrong; those are simplified in the source. The sixth, `group_by_provider` in _health.py, says
+# there itself what None and 0 mean.
 _TRUTHINESS_BASELINE = (
     "src/pyutilz/database/db/connection.py: `itersize` is an optional number tested for TRUTH; 0 is a value a caller can mean, and this reads it as absent. Use `itersize is not None`.",
-    "src/pyutilz/llm/openrouter_provider/_health.py: `group_by_provider` is an optional number tested for TRUTH; 0 is a value a caller can mean, and this reads it as absent. Use `group_by_provider is not None`.",
     "src/pyutilz/text/strings/basics.py: `base` is an optional number tested for TRUTH; 0 is a value a caller can mean, and this reads it as absent. Use `base is not None`.",
 )
 
@@ -244,8 +241,8 @@ _TRUTHINESS_BASELINE = (
 def test_optional_numbers_are_tested_for_none():
     """`if x:` on an optional number reads 0 as absent, and 0 is a value callers mean.
 
-    The three that remain are deliberate and carry their reasons above. The value of the gate is the
-    fourth: a new `if limit:` or `if seed:` on a parameter whose 0 is meaningful now has to be
+    The two that remain are deliberate and carry their reasons above. The value of the gate is the
+    third: a new `if limit:` or `if seed:` on a parameter whose 0 is meaningful now has to be
     argued for in this file rather than landing unnoticed.
     """
     from py_ci_shared.optional_truthiness import assert_optionals_test_for_none

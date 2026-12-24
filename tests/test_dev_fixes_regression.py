@@ -258,13 +258,16 @@ class TestHardwareMonitorGuards:
         assert stats["cpu_clocks_mhz"] is None
         assert "cpu_freq" in stats["unavailable_metrics"], stats["unavailable_metrics"]
 
-    def test_bad_gpu_module_id_does_not_crash(self):
+    def test_a_gpu_that_reports_nothing_does_not_crash(self, monkeypatch):
+        """Nor does it count as a failed sample: a reading that is not there is a known absence."""
         psutil = pytest.importorskip("psutil")
         from pyutilz.system.hardware_monitor import UtilizationMonitor
+        from tests.probe_support import cuda_numbers
 
-        gpu_stats = {"gpu": [{"gpu_module_id": "N/A"}]}
+        cuda_numbers(monkeypatch, {"GPU-a": 0})
+        gpu_stats = {"gpu": [{"uuid": "GPU-a", "gpu_module_id": "N/A", "fb_memory_usage": {"free": "N/A"}, "utilization": "N/A"}]}
         mon = UtilizationMonitor(gpu_ids=[0])
-        # cpu_freq is deliberately NOT patched here: this test is about gpu_module_id parsing, and
+        # cpu_freq is deliberately NOT patched here: this test is about the readings of a GPU, and
         # patching a platform-gated psutil name would make it fail on platforms lacking it (macOS)
         # for a reason unrelated to what it asserts. The real (or absent) cpu_freq is handled.
         with patch.object(psutil, "cpu_percent", return_value=1.0), patch.object(psutil, "virtual_memory", return_value=MagicMock(used=1, free=1)), patch(
@@ -273,12 +276,11 @@ class TestHardwareMonitorGuards:
             "pyutilz.system.hardware_monitor.get_nvidia_smi_info",
             side_effect=lambda **kwargs: (mon.stop_flag.set(), gpu_stats)[1],
         ):
-            # Pre-fix: int("N/A") -> ValueError crashed the thread function.
+            # Pre-fix: float("N/A") -> ValueError out of every sample.
             mon.query_utilization()
 
-        # A non-numeric gpu_module_id is a malformed READING, not a sampling failure, and it must
-        # not be charged to the error counter (pre-fix it raised ValueError out of the thread).
-        assert mon.n_sampling_errors == 0
+        assert (mon.n_samples, mon.n_sampling_errors) == (1, 0)
+        assert mon.get_average_utilization()["gpu_ram_free_gb"] is None
 
 
 # ---------------------------------------------------------------------------

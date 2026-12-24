@@ -36,7 +36,8 @@ def test_the_list_of_the_gpus(caplog):
 
 def test_the_check_of_the_free_memory(caplog):
     assert misc._gpu_initial_conditions_ok(4.0, []) is False
-    assert _warnings(caplog) == [f"GPUtil not available, so the requested GPU free RAM (4.0 GB) cannot be verified: ModuleNotFoundError: {REASON}"]
+    (message,) = _warnings(caplog)
+    assert message == f"GPUtil not available, so the requested GPUs (All) and their free RAM (4.0 GB) cannot be verified: ModuleNotFoundError: {REASON}"
 
 
 def test_the_tuning_of_all_kernels(caplog, monkeypatch):

@@ -161,7 +161,7 @@ class TestLoggingActivities:
 class TestLoggingDecorators:
     """Test logging decorators"""
 
-    def test_logged_decorator(self):
+    def test_logged_decorator(self, known_address):
         """Test @logged decorator"""
         from pyutilz.dev.logginglib import logged
 

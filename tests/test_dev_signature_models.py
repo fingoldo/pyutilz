@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+import functools
 import importlib.util
+import math
 import sys
+import textwrap
+import types
 import typing
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, TypeVar
 
 import pytest
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError
 
-from pyutilz.dev.signature_models import main, model_from_signature, render_model_source, signature_drift, signature_parameters
+from pyutilz.dev.signature_models import _default_source, main, model_from_signature, render_model_source, signature_drift, signature_parameters
 
 
 class _Selector:
@@ -195,3 +199,213 @@ def test_typing_names_used_only_in_an_override_are_imported():
     """An override that spells ``Union[...]`` needs ``Union`` imported even when no signature annotation used it."""
     source = render_model_source(_Selector, "SelectorConfig", overrides={"alpha": 'Union[float, Literal["auto"]]'})
     assert "Union" in source.split("from pydantic")[0] and "Literal" in source.split("from pydantic")[0]
+
+
+def _run(source: str, monkeypatch: pytest.MonkeyPatch, name: str = "generated_config") -> types.ModuleType:
+    """The generated source as a module."""
+    module = types.ModuleType(name)
+    monkeypatch.setitem(sys.modules, name, module)
+    exec(compile(source, name, "exec"), module.__dict__)
+    return module
+
+
+def _with_default(value: Any) -> Callable[..., None]:
+    """A function whose parameter ``x`` has this default."""
+
+    def target(x=value) -> None:
+        """Only the signature matters."""
+
+    return target
+
+
+class TestDefaultsInTheSource:
+    @pytest.mark.parametrize(
+        "value",
+        [
+            [1, "a"],
+            [],
+            {"a": {"b": [None]}},
+            {1: {2, 3}},
+            {"b", "a"},
+            set(),
+            frozenset({2, 1}),
+            frozenset(),
+            (1,),
+            (),
+            ((1, 2.5), "x"),
+            b"x",
+            -1.5,
+            float("inf"),
+            2 + 1j,
+        ],
+        ids=lambda value: type(value).__name__,  # not its text: that of a set differs from process to process
+    )
+    def test_the_generated_default_is_the_same_value(self, value: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+        target = _with_default(value)
+        model = _run(render_model_source(target, "Config"), monkeypatch).Config
+        assert (type(model().x), model().x) == (type(value), value)
+        assert signature_drift(model, target) == []
+
+    def test_nan(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        target = _with_default(float("nan"))
+        model = _run(render_model_source(target, "Config"), monkeypatch).Config
+        assert math.isnan(model().x)
+        assert signature_drift(model, target) == []
+
+    @pytest.mark.parametrize(
+        "value",
+        [{"m": _Color.RED}, [int], ({_Color.RED},), ..., object()],
+        ids=["enum_in_a_dict", "class_in_a_list", "enum_deeper", "ellipsis", "object"],
+    )
+    def test_a_value_without_a_source_form_becomes_none(self, value: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Written as its ``repr`` it would make a module that does not compile."""
+        target = _with_default(value)
+        model = _run(render_model_source(target, "Config"), monkeypatch).Config
+        assert model().x is None and model(x=3).x == 3
+        assert signature_drift(model, target) == []
+
+    def test_equal_sets_have_one_text(self) -> None:
+        """The order of a set depends on how it was filled and on the hash seed of the process; ``--check`` compares texts."""
+        one, two = {0, 8}, {8, 0}
+        assert list(one) != list(two), "the two sets do not differ in their order, so nothing is tested"
+        assert _default_source(one) == _default_source(two) == "{0, 8}"
+
+
+class _Outer:
+    class Inner:
+        """A class inside another one."""
+
+
+T = TypeVar("T")
+
+
+class TestAnnotationsInTheSource:
+    def test_a_class_inside_a_class_and_a_type_variable(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """The first one is found through its module, the second one means nothing outside a generic function."""
+
+        def target(a: _Outer.Inner, b: T, c: None = None) -> None:
+            """Only the signature matters."""
+
+        source = render_model_source(target, "Config")
+        assert f"    a: {__name__}._Outer.Inner\n    b: Any\n    c: None = None\n" in source
+        model = _run(source, monkeypatch).Config
+        inner = _Outer.Inner()
+        assert model(a=inner, b=1).a is inner
+        with pytest.raises(ValidationError):
+            model(a=1, b=1)
+
+    def test_the_array_types_of_numpy(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        npt = pytest.importorskip("numpy.typing")
+
+        def target(x: npt.ArrayLike, y: Optional[npt.NDArray] = None) -> None:
+            """Only the signature matters."""
+
+        target.__annotations__ = {"x": npt.ArrayLike, "y": Optional[npt.NDArray]}
+        assert _run(render_model_source(target, "Config"), monkeypatch).Config(x=[1, 2]).y is None
+
+    def test_a_name_for_the_type_checker_only_costs_one_annotation(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """``a`` accepts anything, and the annotations of the others hold."""
+        source = """\
+            from __future__ import annotations
+            from typing import TYPE_CHECKING, Optional
+
+            if TYPE_CHECKING:
+                from decimal import Decimal
+
+
+            def target(a: Decimal, b: int = 1, c: Optional[Decimal] = None) -> None: ...
+            """
+        target = _run(textwrap.dedent(source), monkeypatch, "typed_target").target
+        for model in (model_from_signature(target), _run(render_model_source(target, "Config"), monkeypatch).Config):
+            assert model(a="anything").a == "anything"
+            with pytest.raises(ValidationError):
+                model(a=1, b="x")
+            assert signature_drift(model, target) == []
+
+
+class TestNamesThatAreNoParameter:
+    def fit(self, alpha: float = 0.5, k: int = 1) -> None:
+        """The target."""
+
+    @pytest.mark.parametrize("build", [model_from_signature, functools.partial(render_model_source, class_name="Config")], ids=["model", "source"])
+    @pytest.mark.parametrize("option", [{"overrides": {"alhpa": "float"}}, {"exclude": ["alhpa"]}], ids=["overrides", "exclude"])  # codespell:ignore alhpa
+    def test_a_misspelled_name_is_refused_with_the_right_one(self, build: Callable[..., Any], option: Dict[str, Any]) -> None:
+        with pytest.raises(ValueError, match=f"'alhpa' in {next(iter(option))} is not a parameter of the target; the closest one is 'alpha'"):  # codespell:ignore alhpa
+            build(self.fit, **option)
+
+    def test_the_drift_check_reports_a_limit_that_a_rename_has_removed(self) -> None:
+        model = model_from_signature(self.fit, overrides={"alpha": (float, {"gt": 0})})
+
+        def renamed(alpha_min: float = 0.5, k: int = 1) -> None:
+            """The target after the rename."""
+
+        problems = signature_drift(model, renamed, exclude=["gone"])
+        assert "the override of 'alpha' limits nothing: it is no longer a parameter" in problems
+        assert "the excluded name 'gone' is no longer a parameter" in problems
+        assert not any("limits nothing" in problem for problem in signature_drift(model, self.fit))
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "same"),
+    [
+        (float("nan"), float("nan"), True),
+        (1, True, False),
+        (False, 0, False),
+        (1, 1.0, True),
+        ([1], [True], False),
+        ({"a": float("nan")}, {"a": float("nan")}, True),
+    ],
+)
+def test_what_counts_as_a_changed_default(before: Any, after: Any, same: bool) -> None:
+    problems = signature_drift(model_from_signature(_with_default(before)), _with_default(after))
+    assert [("default" in problem) for problem in problems] == ([] if same else [True])
+
+
+class _Base(BaseModel):
+    note: str = "n"
+
+    def hello(self) -> str:
+        """A method for every configuration."""
+        return "hello " + self.note
+
+
+@pytest.mark.parametrize("frozen", [True, False])
+def test_a_model_with_a_base_is_as_strict_as_one_without(frozen: bool) -> None:
+    def target(alpha: float = 0.5) -> None:
+        """Only the signature matters."""
+
+    model = model_from_signature(target, base=_Base, frozen=frozen)
+    config = model(note="x")
+    assert (config.hello(), config.alpha) == ("hello x", 0.5)  # type: ignore[attr-defined]
+    with pytest.raises(ValidationError, match="zzz"):
+        model(zzz=2)
+    if frozen:
+        with pytest.raises(ValidationError):
+            config.alpha = 3.0  # type: ignore[attr-defined]
+    else:
+        config.alpha = 3.0  # type: ignore[attr-defined]
+    assert signature_drift(model, target) == []
+
+
+class TestTheCommandLine:
+    TARGET = f"{__name__}:_Selector"
+
+    def test_a_check_without_a_file_is_an_error(self, capsys: pytest.CaptureFixture) -> None:
+        with pytest.raises(SystemExit) as stopped:
+            main([self.TARGET, "--check"])
+        assert stopped.value.code == 2
+        assert "needs -o" in capsys.readouterr().err
+
+    def test_the_file_names_the_whole_command(self, tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Whoever follows the hint gets the same model again; whoever checks may stand in another folder."""
+        monkeypatch.chdir(tmp_path)
+        args = [self.TARGET, "-o", "configs/gen.py", "--name", "Config", "--exclude", "loose", "names"]
+        assert main(args) == 0
+        out = tmp_path / "configs" / "gen.py"
+        text = out.read_text(encoding="utf-8")
+        assert f"`python -m pyutilz.dev.signature_models {' '.join(args)}`" in text  # audit-exempt: source_text_assertion -- the file is the output of the tool under test
+        assert str(tmp_path) not in text  # audit-exempt: source_text_assertion -- the file is the output of the tool under test
+        monkeypatch.chdir(tmp_path / "configs")
+        assert main([self.TARGET, "-o", "gen.py", "--name", "Config", "--exclude", "loose", "names", "--check"]) == 0
+        assert main([self.TARGET, "-o", "gen.py", "--name", "Config", "--exclude", "loose", "--check"]) == 1
+        assert out.read_text(encoding="utf-8") == text  # audit-exempt: source_text_assertion -- the file is the output of the tool under test

@@ -33,12 +33,12 @@ class TestSummarizeEndpoints:
         assert row["quantization"] == "fp8"
 
     def test_the_uptime_windows_are_read_from_their_keys(self):
-        ep = {"uptime_last_5m": 0.5, "uptime_last_30m": 0.9, "uptime_last_1d": 0.7}
+        ep = {"uptime_last_5m": 50, "uptime_last_30m": 90, "uptime_last_1d": 70}
         row = h._summarize_endpoints([ep])["endpoints"][0]
         assert (row["uptime_5m"], row["uptime_30m"], row["uptime_1d"]) == (0.5, 0.9, 0.7)
 
     def test_the_best_uptime_is_the_maximum_over_upstreams(self):
-        eps = [{"uptime_last_30m": 0.9}, {"uptime_last_30m": 0.97}]
+        eps = [{"uptime_last_30m": 90}, {"uptime_last_30m": 97}]
         assert h._summarize_endpoints(eps)["best_uptime_30m"] == pytest.approx(0.97)
 
     def test_the_latency_p95_falls_back_to_p90_only_when_p95_is_none(self):
@@ -184,53 +184,36 @@ class TestPricePer1m:
     def test_the_price_is_scaled_to_per_million(self):
         assert h._price_per_1m({"pricing": {"prompt": "0.000001"}}, "prompt") == pytest.approx(1.0)
 
-    def test_an_empty_price_string_reads_as_zero(self):
-        assert h._price_per_1m({"pricing": {"prompt": ""}}, "prompt") == 0.0
+    def test_a_price_of_zero_is_free(self):
+        assert h._price_per_1m({"pricing": {"prompt": "0"}}, "prompt") == 0.0
 
-    def test_a_missing_price_reads_as_zero(self):
-        assert h._price_per_1m({"pricing": {}}, "prompt") == 0.0
+    @pytest.mark.parametrize("row", [{"pricing": {"prompt": ""}}, {"pricing": {}}, {"pricing": None}, {}, {"pricing": {"prompt": "-1"}}], ids=repr)
+    def test_an_unknown_price_is_under_no_limit(self, row):
+        assert h._price_per_1m(row, "prompt") == float("inf")
 
     def test_a_non_numeric_price_is_infinitely_expensive_and_logged(self, caplog):
-        caplog.set_level(logging.WARNING)
+        caplog.set_level(logging.DEBUG)
         assert h._price_per_1m({"pricing": {"prompt": "abc"}}, "prompt") == float("inf")
-        assert "_price_per_1m: pricing is not numeric, endpoint ranked as infinitely expensive: ValueError: " in caplog.text
+        assert "A listing has 'abc' where a price belongs, so the price is unknown" in caplog.text
 
 
-class TestMetricRaw:
-    @staticmethod
-    def _row(**kw):
-        base = {"id": "vendor/model", "pricing": {"prompt": "0.000001", "completion": "0.000002"}, "context_length": 8000}
-        base.update(kw)
-        return base
+class TestMetrics:
+    """How the value is read by which ``sort_by`` orders a row. None is an unknown one."""
 
-    def test_the_name_field_is_the_row_id(self):
-        assert h._metric_raw(self._row(), "name") == "vendor/model"
+    ROW = {"id": "vendor/model", "pricing": {"prompt": "0.000001", "completion": "0.000002"}, "context_length": 8000}
+    HEALTH = {"best_uptime_30m": 0.99, "best_throughput_p50_tps": 42.0, "best_latency_p50_ms": 0}
 
-    def test_a_missing_context_is_zero(self):
-        assert h._metric_raw({"id": "x"}, "context") == 0
+    @pytest.mark.parametrize(
+        ("metric", "value"),
+        [("name", "vendor/model"), ("context", 8000), ("input_price", 0.000001), ("output_price", 0.000002), ("uptime", 0.99), ("throughput", 42.0), ("latency", 0)],
+    )
+    def test_each_is_read_from_its_place(self, metric, value):
+        assert h._METRICS[metric]({**self.ROW, "health": self.HEALTH}) == value
 
-    def test_the_input_and_output_prices_are_per_token_values(self):
-        assert h._metric_raw(self._row(), "input_price") == pytest.approx(0.000001)
-        assert h._metric_raw(self._row(), "output_price") == pytest.approx(0.000002)
-
-    def test_an_empty_prompt_price_reads_as_zero_not_infinite(self):
-        assert h._metric_raw(self._row(pricing={"prompt": ""}), "input_price") == 0.0
-
-    def test_a_missing_uptime_is_zero(self):
-        assert h._metric_raw(self._row(), "uptime") == 0.0
-
-    def test_the_uptime_is_read_from_the_health_block(self):
-        assert h._metric_raw(self._row(health={"best_uptime_30m": 0.99}), "uptime") == pytest.approx(0.99)
-
-    def test_a_missing_throughput_is_zero(self):
-        assert h._metric_raw(self._row(health={}), "throughput") == 0.0
-
-    def test_the_throughput_is_read_from_the_health_block(self):
-        assert h._metric_raw(self._row(health={"best_throughput_p50_tps": 42.0}), "throughput") == 42.0
-
-    def test_a_missing_latency_is_infinite_and_a_zero_latency_is_zero(self):
-        assert h._metric_raw(self._row(health={}), "latency") == float("inf")
-        assert h._metric_raw(self._row(health={"best_latency_p50_ms": 0}), "latency") == 0.0
+    @pytest.mark.parametrize("metric", ["context", "input_price", "output_price", "uptime", "throughput", "latency"])
+    @pytest.mark.parametrize("row", [{"id": "x"}, {"id": "x", "health": {}, "pricing": {"prompt": "", "completion": "abc"}, "context_length": None}], ids=["no field", "empty fields"])
+    def test_what_is_not_there_is_unknown(self, metric, row):
+        assert h._METRICS[metric](row) is None
 
 
 class TestTopRowsPerProvider:

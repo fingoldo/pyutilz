@@ -1,5 +1,5 @@
 """The ``gh`` CLI paths of ``pyutilz.dev.ci_log_analyzer``: JSON parsing, job filtering, log fetching,
-run-level collection of fetch errors, and the command-line entry point. ``subprocess.run`` is replaced,
+run-level collection of fetch errors, and the command-line entry point. ``gh`` is a made-up program,
 so these tests need no GitHub access and no ``gh`` binary."""
 
 from __future__ import annotations
@@ -10,25 +10,14 @@ import subprocess
 import pytest
 
 from pyutilz.dev import ci_log_analyzer as cla
+from tests.probe_support import FakePrograms
 
 
-class _Completed:
-    def __init__(self, stdout: str) -> None:
-        self.stdout = stdout
-
-
-def _record_run(monkeypatch, stdout: str = "", error: Exception | None = None) -> list[list[str]]:
-    """Replace ``subprocess.run`` with a recorder that returns ``stdout`` or raises ``error``; returns the argv log."""
-    calls: list[list[str]] = []
-
-    def fake_run(argv, **_kwargs):
-        calls.append(list(argv))
-        if error is not None:
-            raise error
-        return _Completed(stdout)
-
-    monkeypatch.setattr(cla.subprocess, "run", fake_run)
-    return calls
+def _record_run(monkeypatch, stdout: str = "", **trouble) -> list[list[str]]:
+    """Install a ``gh`` that prints ``stdout``, or fails as ``trouble`` says; returns the log of what is started."""
+    programs = FakePrograms(monkeypatch, cla, "find_program", "run_program")
+    programs.install("gh", stdout, **trouble)
+    return programs.started
 
 
 class TestGhJson:
@@ -38,8 +27,14 @@ class TestGhJson:
         assert calls == [["gh", "run", "view", "1"]]
 
     def test_a_non_zero_exit_propagates(self, monkeypatch):
-        _record_run(monkeypatch, error=subprocess.CalledProcessError(1, ["gh"]))
-        with pytest.raises(subprocess.CalledProcessError):
+        _record_run(monkeypatch, exit_code=1, complains="could not find any runs")
+        with pytest.raises(subprocess.CalledProcessError) as caught:
+            cla._gh_json(["run", "list"])
+        assert caught.value.stderr == b"could not find any runs"
+
+    def test_without_gh_the_error_names_it(self, monkeypatch):
+        FakePrograms(monkeypatch, cla, "find_program", "run_program")
+        with pytest.raises(FileNotFoundError, match="the GitHub CLI `gh` is not on PATH"):
             cla._gh_json(["run", "list"])
 
 
@@ -73,7 +68,7 @@ class TestFetchJobLog:
         assert calls == [["gh", "api", "repos/o/r/actions/jobs/55/logs"]]
 
     def test_an_unavailable_log_raises(self, monkeypatch):
-        _record_run(monkeypatch, error=subprocess.CalledProcessError(1, ["gh"]))
+        _record_run(monkeypatch, exit_code=1)
         with pytest.raises(subprocess.CalledProcessError):
             cla._fetch_job_log("o/r", "55")
 
@@ -91,16 +86,25 @@ class TestAnalyzeRun:
         assert report.job_names == {"1": "tests (3.8)"}
         assert report.fetch_errors == []
 
-    def test_a_job_whose_log_cannot_be_fetched_is_named_in_fetch_errors(self, monkeypatch):
+    @pytest.mark.parametrize(
+        ("error", "reason"),
+        [
+            (subprocess.CalledProcessError(1, ["gh"]), ""),
+            (subprocess.CalledProcessError(1, ["gh"], stderr=b"gh: Not Found (HTTP 404)\n"), ": gh: Not Found (HTTP 404)"),
+            (subprocess.TimeoutExpired(["gh"], 600.0), ": no answer within 600 s"),
+        ],
+        ids=["silent", "expired", "hangs"],
+    )
+    def test_a_job_whose_log_cannot_be_fetched_is_named_in_fetch_errors(self, monkeypatch, error, reason):
         jobs = {"jobs": [{"databaseId": 1, "name": "tests (3.8)", "conclusion": "failure"}]}
         _record_run(monkeypatch, stdout=json.dumps(jobs["jobs"]))
 
         def unavailable(repo, job_id):
-            raise subprocess.CalledProcessError(1, ["gh"])
+            raise error
 
         monkeypatch.setattr(cla, "_fetch_job_log", unavailable)
         report = cla.analyze_run("o/r", "9")
-        assert report.fetch_errors == ["tests (3.8) (job id 1)"]
+        assert report.fetch_errors == ["tests (3.8) (job id 1)" + reason]
         assert report.failures == {}
 
     def test_the_default_conclusion_fetches_only_failed_jobs(self, monkeypatch):
@@ -123,6 +127,30 @@ class TestAnalyzeRun:
 
 
 class TestMain:
+    @pytest.mark.parametrize(
+        ("trouble", "message"),
+        [
+            ({"exit_code": 4, "complains": "To get started with GitHub CLI, please run:\n  gh auth login\n"}, "GitHub CLI, please run: gh auth login"),
+            ({"exit_code": 1}, "returned non-zero exit status 1"),
+            ({"error": subprocess.TimeoutExpired(["gh"], 600.0)}, "no answer within 600 s"),
+            (None, "the GitHub CLI `gh` is not on PATH"),
+        ],
+        ids=["not logged in", "silent", "hangs", "not installed"],
+    )
+    def test_a_failure_of_gh_ends_with_one_line_and_an_exit_code(self, monkeypatch, capsys, trouble, message):
+        """It was a traceback which did not say what `gh` had complained about."""
+        if trouble is None:
+            FakePrograms(monkeypatch, cla, "find_program", "run_program")
+        else:
+            _record_run(monkeypatch, **trouble)
+        monkeypatch.setattr("sys.argv", ["ci_log_analyzer", "o/r", "77"])
+        with pytest.raises(SystemExit) as ended:
+            cla.main()
+        assert ended.value.code == 1
+        written = capsys.readouterr()
+        assert written.out == ""
+        assert message in written.err and written.err.count("\n") == 1
+
     def test_prints_the_rendered_report_for_the_given_run(self, monkeypatch, capsys):
         seen: dict = {}
 

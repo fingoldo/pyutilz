@@ -116,13 +116,12 @@ def test_e18_retry_after_as_http_date_is_honoured() -> None:
 
 def test_e18_http_date_parses_to_exact_seconds_against_a_fixed_clock() -> None:
     when = formatdate(1_000_030, usegmt=True)
-    assert osp._retry_after(httpx.Response(429, headers={"retry-after": when}), now=1_000_000.0) == 30.0
+    assert osp._parse_retry_after(when, now=1_000_000.0) == 30.0
 
 
 def test_retry_after_forms_parse_to_seconds() -> None:
-    assert osp._retry_after(httpx.Response(429, headers={"retry-after": "3"})) == 3.0
-    assert osp._retry_after(httpx.Response(429, headers={"retry-after": "nan"})) is None
-    assert osp._retry_after(httpx.Response(429, headers={"retry-after": "soon"})) is None
+    assert osp._parse_retry_after("3") == 3.0
+    assert [osp._parse_retry_after(raw) for raw in (None, "nan", "soon", "-5")] == [None] * 4
 
 
 # E06, E07, E19: status classification

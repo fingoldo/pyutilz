@@ -11,9 +11,11 @@ from typing import List as _List, Tuple as _Tuple
 
 from ._common import (
     Optional,
+    Union,
     SENTENCES_SIMILARITY_SAFE_TOKEN_THRESHOLD,
     _check_word_coverage,
     _nfc_words,
+    _stop_set,
     _strip_stop_words,
     _validate_coverage_side,
     levenshtein_distance,
@@ -128,12 +130,12 @@ def _coverage_gate_passes(
     min_word_similarity: float,
     required_coverage: Optional[float],
     required_matched_words: Optional[int],
-    stop_words: Optional[list],
+    stop_words: Optional[Union[list, frozenset]],
 ) -> bool:
     """Return True when the requested side(s) of the coverage requirement are met by the greedy matches."""
     N_a = len(SentenceA)
     N_b = len(SentenceB)
-    stop_set = set(stop_words) if stop_words else set()
+    stop_set = _stop_set(stop_words)
     ok = True
     if coverage_side in ("max", "both"):
         words, matched = (SentenceA, matched_sim_a) if N_a >= N_b else (SentenceB, matched_sim_b)
@@ -164,7 +166,7 @@ def sentences_similarity(
     required_coverage: Optional[float] = None,
     required_matched_words: Optional[int] = None,
     coverage_side: str = "max",
-    stop_words: Optional[list] = None,
+    stop_words: Optional[Union[list, frozenset]] = None,
 ) -> Optional[float]:
     """
     Улучшенный алгоритм распознавания одинаковых фраз, в т.ч. спортивных команд/игроков, адресов.

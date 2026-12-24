@@ -15,7 +15,8 @@ except ImportError:  # optional extra 'llm': absent in a core-only install
 
 from pyutilz.llm._thinking import EFFORT_ORDER, nearest_level, thinking_level
 from pyutilz.llm.config import get_llm_settings, resolve_api_key
-from pyutilz.dev.logginglib import ONCE, log_throttle
+from pyutilz.core._log_throttle import ONCE, log_throttle
+from pyutilz.llm._openai_compat_http import reason_excerpt
 from pyutilz.llm.exceptions import LLMProviderError
 from pyutilz.llm.openai_compat import OpenAICompatibleProvider, Pricing
 
@@ -139,7 +140,8 @@ class DeepSeekProvider(OpenAICompatibleProvider):
         if not getattr(self, "wait_on_insufficient_balance", False):
             raise LLMProviderError(
                 "DeepSeek account has insufficient balance (HTTP 402). Top up at https://platform.deepseek.com/top_up, "
-                "or construct DeepSeekProvider(wait_on_insufficient_balance=True) to wait for the top-up instead.",
+                "or construct DeepSeekProvider(wait_on_insufficient_balance=True) to wait for the top-up instead. "
+                f"The server said: {reason_excerpt(resp)}",
                 details={"status_code": 402},
             )
         resp.wait_for_top_up = True

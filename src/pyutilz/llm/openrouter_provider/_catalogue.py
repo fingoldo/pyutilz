@@ -1,14 +1,7 @@
-"""OpenRouter model catalogue + pricing/limits lookups.
+"""OpenRouter's model catalogue, and what it says about prices and limits.
 
-Carved from ``openrouter_provider`` (the parent monolith exceeded the
-1000-LOC module rule). Holds the ``/api/v1/models`` fetch and the per-token
-pricing / context-limit helpers derived from it. Re-exported unchanged from
-``pyutilz.llm.openrouter_provider``.
-
-The process-wide catalogue cache (``_MODELS_CATALOGUE``) plus its lock/URL
-and the ``httpx`` name live on the package facade so callers/tests can patch
-them through ``openrouter_provider.<name>``; this module resolves them LATE
-via ``_pkg().<name>`` at call time so those patches are always seen here.
+The process-wide copy of ``/api/v1/models`` lives on the package facade (``_MODELS_CATALOGUE`` and the names beside it), together with the ``httpx`` that is
+asked for it, so callers and tests can patch them through ``openrouter_provider.<name>``. This module resolves them LATE, via ``_pkg().<name>`` at call time.
 """
 
 from __future__ import annotations
@@ -17,12 +10,18 @@ import asyncio
 import logging
 import sys
 import time
-from typing import Any
+from datetime import datetime, timezone
+from typing import Any, Mapping
+
+from pyutilz.core.env_number import finite_float
+from pyutilz.llm._descriptors import _running_loop
+from pyutilz.llm._fetch_turns import fetch_turn, note_failure
+from pyutilz.llm._pricing import LongContextTier, Pricing, listed_price, listed_price_per_1m
 
 logger = logging.getLogger(__name__)
 
 
-def _pkg() -> Any:  # Any, not ModuleType: the facade's mutable caches (_MODELS_CATALOGUE, _MODELS_LOCK) are module globals no module type declares
+def _pkg() -> Any:  # Any, not ModuleType: the facade's mutable caches are module globals that no module type declares
     """Return the package facade (owns the mutable caches + patch targets).
 
     Resolved via ``sys.modules`` rather than a top-level import so the
@@ -34,14 +33,10 @@ def _pkg() -> Any:  # Any, not ModuleType: the facade's mutable caches (_MODELS_
 
 
 def _catalogue_is_fresh() -> bool:
-    """Return True if a cached catalogue exists and hasn't exceeded ``_MODELS_CATALOGUE_TTL_SECONDS``.
+    """Whether there is a catalogue younger than ``_MODELS_CATALOGUE_TTL_SECONDS``.
 
-    Regression fix (2026-07-21 audit round 2, MEDIUM): the catalogue used to be cached forever
-    once fetched -- pricing/context-limit data went stale for the rest of a long-running
-    process's lifetime. ``_MODELS_CATALOGUE_FETCHED_AT`` defaults to +inf, so a catalogue
-    injected directly (tests, or a caller pre-populating the cache) rather than through
-    :func:`_fetch_models_catalogue` is treated as fresh -- only a real fetch stamps a finite
-    monotonic time, after which this TTL check actually applies.
+    ``_MODELS_CATALOGUE_FETCHED_AT`` is +inf until the first fetch, so a catalogue that was put there directly (a test, or a caller with a copy of its own)
+    counts as fresh for good.
     """
     pkg = _pkg()
     if pkg._MODELS_CATALOGUE is None:
@@ -49,68 +44,75 @@ def _catalogue_is_fresh() -> bool:
     return bool((time.monotonic() - pkg._MODELS_CATALOGUE_FETCHED_AT) < pkg._MODELS_CATALOGUE_TTL_SECONDS)
 
 
-def _fetch_models_catalogue(timeout: float = 10.0) -> dict[str, dict[str, Any]]:
-    """Fetch and parse the public /api/v1/models catalogue.
+def _fetch_models_catalogue(timeout: float = 10.0, *, refresh: bool = False) -> dict[str, dict[str, Any]]:
+    """The public catalogue as a dict from model id to its entry, empty while none could be read.
 
-    Returns a dict mapping ``model_id`` to its raw entry. Returns an empty
-    dict on failure WITHOUT caching the failure — a transient outage at
-    startup would otherwise lock the process into zero pricing forever.
-    The next call retries; once a fetch succeeds the result is cached for
-    ``_MODELS_CATALOGUE_TTL_SECONDS`` (see :func:`_catalogue_is_fresh`).
+    OpenRouter is asked again when the present catalogue is older than ``_MODELS_CATALOGUE_TTL_SECONDS``, or at once with ``refresh``. Whatever comes of that,
+    the present one stays in use until there is a new one: prices and limits of an hour ago are better than none. After a request that failed there is a pause
+    that grows with every further failure, see ``_fetch_turns``. On an event loop no request is made at all, see :func:`_ensure_catalogue_warm_async`.
     """
-    # Read the global once: another thread may set it to None (the refresh path, under _MODELS_LOCK) between a
-    # freshness check and a second read, and returning that second read would hand the caller None.
-    snapshot = _pkg()._MODELS_CATALOGUE
-    if snapshot is not None and _catalogue_is_fresh():
-        return snapshot  # type: ignore[no-any-return]  # _pkg() is a runtime module lookup, so its module-global catalogue attribute is untyped
-    try:
-        asyncio.get_running_loop()
-    except RuntimeError:
-        pass
+    pkg = _pkg()
+    # Read once: another thread may drop the catalogue between the check and a second read.
+    present: dict[str, dict[str, Any]] | None = pkg._MODELS_CATALOGUE
+    if present is not None and not refresh and _catalogue_is_fresh():
+        return present
+    if _running_loop() is not None:  # a request from here would stop everything that goes on in the loop
+        return _present_catalogue_on_loop(present, refresh)
+    with fetch_turn(pkg._MODELS_URL, wait=refresh or present is None, force=refresh) as mine:
+        if mine and (refresh or not _catalogue_is_fresh()):
+            _renew_catalogue(timeout)
+    present = pkg._MODELS_CATALOGUE
+    return {} if present is None else present
+
+
+def _present_catalogue_on_loop(present: dict[str, dict[str, Any]] | None, refresh: bool) -> dict[str, dict[str, Any]]:
+    """What there is of the catalogue, with a line in the log about the request that was not made."""
+    if refresh:
+        logger.warning(
+            "The OpenRouter catalogue is not renewed: the request would stop the event loop. Do it in a thread. The present one has %d models.", len(present or {})
+        )
+    elif present is None:
+        logger.debug("OpenRouter catalogue not yet cached and cannot be fetched from the event loop; returning empty")
     else:
-        # Called from the event-loop thread on a cache miss/TTL rollover. The fetch below holds
-        # _MODELS_LOCK across a blocking httpx.get(timeout=10), which would stall EVERY in-flight
-        # coroutine -- the exact bug _ensure_catalogue_warm_async exists to close, still reachable
-        # from the sync paths (supports_json_schema, _per_token_cost_pair via estimate_cost /
-        # get_session_cost, and _resolve_model_limits when the TTL expires just after the warm).
-        # A stale-but-cached catalogue (or an empty one) is strictly better than freezing the loop;
-        # the next _ensure_catalogue_warm_async, which runs off-loop, refreshes it.
-        cached = _pkg()._MODELS_CATALOGUE
-        if cached is None:
-            logger.debug("OpenRouter catalogue not yet cached and cannot be fetched from the event loop; returning empty")
-            return {}
         logger.debug("Serving a stale OpenRouter catalogue rather than blocking the event loop on a refetch")
-        return cached  # type: ignore[no-any-return]  # same: read from the _pkg() module global a few lines up
-    with _pkg()._MODELS_LOCK:
-        if _catalogue_is_fresh():
-            return _pkg()._MODELS_CATALOGUE  # type: ignore[no-any-return]  # same _pkg() module-global read, under the lock
-        try:
-            resp = _pkg().httpx.get(_pkg()._MODELS_URL, timeout=timeout)
-            resp.raise_for_status()
-            payload = resp.json()
-            entries = payload.get("data") or payload.get("models") or []  # audit-exempt: default_via_or -- empty list means no catalogue entries; both falsy branches yield an empty catalogue
-            catalogue = {e["id"]: e for e in entries if isinstance(e, dict) and "id" in e}
-        except Exception as exc:
-            logger.warning(
-                "OpenRouter /models catalogue fetch failed (%s); " "estimate_cost() will return 0 for this call. Next call retries.",
-                exc,
-            )
-            return {}  # do NOT cache failure — retry on next call
-        _pkg()._MODELS_CATALOGUE = catalogue
-        _pkg()._MODELS_CATALOGUE_FETCHED_AT = time.monotonic()
-        return _pkg()._MODELS_CATALOGUE  # type: ignore[no-any-return]  # same _pkg() module-global read, after a successful refetch
+    return {} if present is None else present
+
+
+def _renew_catalogue(timeout: float) -> None:
+    """Fetch the catalogue and put it in place of the present one. An answer without a single model is a failure like any other."""
+    pkg = _pkg()
+    try:
+        if pkg.httpx is None:
+            raise ImportError("httpx is not installed, it comes with the optional extra 'llm'")
+        resp = pkg.httpx.get(pkg._MODELS_URL, timeout=timeout)
+        resp.raise_for_status()
+        payload = resp.json()
+        entries = payload.get("data") or payload.get("models") or []  # audit-exempt: default_via_or -- an empty list and a missing one are the same failure
+        catalogue = {e["id"]: e for e in entries if isinstance(e, dict) and "id" in e}
+        if not catalogue:
+            raise ValueError("the answer lists no model")
+    except Exception as exc:
+        logger.warning(
+            "The OpenRouter catalogue could not be fetched (%s: %s). %s The next attempt is made in %.0f s at the earliest.",
+            type(exc).__name__,
+            exc,
+            "Prices and limits are unknown, and cost estimates are 0." if pkg._MODELS_CATALOGUE is None else "The one from before stays in use.",
+            note_failure(pkg._MODELS_URL),
+        )
+        return
+    pkg._MODELS_CATALOGUE = catalogue
+    pkg._MODELS_CATALOGUE_FETCHED_AT = time.monotonic()
 
 
 async def _ensure_catalogue_warm_async(timeout: float = 10.0) -> None:
     """Async-safe pre-warm of the catalogue cache, via ``asyncio.to_thread`` so the blocking
     ``httpx.get()`` in ``_fetch_models_catalogue`` runs off the event-loop thread.
 
-    Regression fix (2026-07-21 audit): ``context_window``/``max_output_tokens`` are plain
-    (necessarily sync) properties that call ``_fetch_models_catalogue()`` on a cache miss --
-    calling that directly from an async property has NO await point, so it synchronously blocks
-    the WHOLE event loop (every other in-flight coroutine) for up to ``timeout`` seconds. Callers
-    on the async path should await this BEFORE the sync property is read, so the property call
-    that follows is a cheap cache-hit.
+    ``context_window``/``max_output_tokens`` are plain (necessarily sync) properties that call
+    ``_fetch_models_catalogue()`` on a cache miss: calling that directly from an async property has NO
+    await point, so it would block the WHOLE event loop (every other in-flight coroutine) for up to
+    ``timeout`` seconds. Callers on the async path should await this BEFORE the sync property is read,
+    so the property call that follows is a cheap cache-hit.
     """
     if _catalogue_is_fresh():
         return
@@ -123,93 +125,139 @@ async def _ensure_catalogue_warm_async(timeout: float = 10.0) -> None:
         await loop.run_in_executor(None, _fetch_models_catalogue, timeout)
 
 
+# ── prices ──────────────────────────────────────────────────────────────
+
+_WEEKDAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")  # strftime("%A") follows the locale
+
+
+def _overrides(pricing: Mapping[str, Any]) -> list[Mapping[str, Any]]:
+    """The entries of ``pricing.overrides``: prices for long prompts, or for certain hours."""
+    entries = pricing.get("overrides")
+    return [e for e in entries if isinstance(e, Mapping)] if isinstance(entries, list) else []
+
+
+def _override_holds(entry: Mapping[str, Any], prompt_tokens: int, now: datetime) -> bool:
+    """Whether every condition of an entry of ``pricing.overrides`` is met by a request of ``prompt_tokens`` at ``now`` (UTC)."""
+    if "min_prompt_tokens" in entry:
+        threshold = finite_float(entry["min_prompt_tokens"])
+        if threshold is None or prompt_tokens <= threshold:
+            return False
+    days = entry.get("utc_days")
+    if isinstance(days, list) and days and _WEEKDAYS[now.weekday()] not in days:
+        return False
+    start, end = finite_float(entry.get("utc_start")), finite_float(entry.get("utc_end"))
+    if start is None or end is None:
+        return "utc_start" not in entry and "utc_end" not in entry
+    clock = now.hour * 100 + now.minute  # the listing writes 10:30 as 1030
+    return start <= clock < end if start < end else clock >= start or clock < end
+
+
+def _prices_of_request(pricing: Mapping[str, Any], prompt_tokens: int, now: datetime) -> Mapping[str, Any]:
+    """``pricing`` as it is for one request, by the rules of OpenRouter's API reference for ``overrides``.
+
+    The entries for hours of the day come first, in their order, then the one for the longest prompt that this request exceeds. A price that an entry does not
+    name stays what it was.
+    """
+    entries = [e for e in _overrides(pricing) if _override_holds(e, prompt_tokens, now)]
+    if not entries:
+        return pricing
+    long_prompt = [e for e in entries if "min_prompt_tokens" in e]
+    ordered = [e for e in entries if "min_prompt_tokens" not in e]
+    ordered.extend(sorted(long_prompt, key=lambda e: float(e["min_prompt_tokens"]))[-1:])
+    merged = dict(pricing)
+    for entry in ordered:
+        merged.update(entry)
+    return merged
+
+
+def _usual_prices(model: str) -> Mapping[str, Any]:
+    """The ``pricing`` block of ``model`` in the catalogue, empty when there is none."""
+    entry = _fetch_models_catalogue().get(model)
+    pricing = entry.get("pricing") if entry else None
+    return pricing if isinstance(pricing, Mapping) else {}
+
+
+def _as_pricing(prices: Mapping[str, Any]) -> Pricing | None:
+    """A ``pricing`` block in USD per million tokens, None when the price of the input or that of the output is not known."""
+    prompt, completion = listed_price_per_1m(prices.get("prompt")), listed_price_per_1m(prices.get("completion"))
+    if prompt is None or completion is None:
+        return None
+    return Pricing(prompt, completion, listed_price_per_1m(prices.get("input_cache_read")), listed_price_per_1m(prices.get("input_cache_write")))
+
+
+def usual_pricing(model: str) -> Pricing | None:
+    """The prices of ``model`` for a short prompt at an ordinary hour; None when the catalogue has none."""
+    return _as_pricing(_usual_prices(model))
+
+
+def request_pricing(model: str, prompt_tokens: int, now: datetime | None = None) -> Pricing | None:
+    """The prices of ``model`` for one request with a prompt of ``prompt_tokens`` at ``now`` (by default this moment); None when the catalogue has none.
+
+    Some models cost more for a long prompt, or at certain hours.
+    """
+    return _as_pricing(_prices_of_request(_usual_prices(model), prompt_tokens, datetime.now(timezone.utc) if now is None else now))
+
+
+def long_prompt_tier(pricing: Mapping[str, Any]) -> LongContextTier | None:
+    """The first price step for long prompts in a listing, as multiples of its usual prices; None when it has none."""
+    at_any_hour = [e for e in _overrides(pricing) if not {"utc_days", "utc_start", "utc_end"} & set(e)]
+    steps = [e for e in at_any_hour if finite_float(e.get("min_prompt_tokens")) is not None]
+    if not steps:
+        return None
+    step = min(steps, key=lambda e: float(e["min_prompt_tokens"]))
+
+    def times(key: str) -> float:
+        """How many times its usual price ``key`` costs above the step."""
+        usual, above = listed_price(pricing.get(key)), listed_price(step.get(key))
+        return above / usual if usual and above is not None else 1.0
+
+    return LongContextTier(int(step["min_prompt_tokens"]), times("prompt"), times("completion"), times("input_cache_read"), times("input_cache_write"))
+
+
 _UNPRICED_MODELS_WARNED: set = set()
 
 
-def _per_token_cost_pair_or_none(model: str) -> "tuple[float, float] | None":
-    """Return ``(input_cost_per_1m, output_cost_per_1m)`` for ``model``, or ``None`` when the
-    catalogue cannot say.
+def _per_token_cost_pair_or_none(model: str) -> tuple[float, float] | None:
+    """``(input, output)`` USD per million tokens for ``model``, or None when the catalogue does not name both.
 
-    OpenRouter publishes pricing as USD-per-token strings under ``pricing.prompt`` and
-    ``pricing.completion``. Multiply by 1e6 to match the per-1M-tokens convention used everywhere
-    else in pyutilz.
-
-    ``None`` and ``(0.0, 0.0)`` are DIFFERENT answers (2026-09-03 audit F37): the catalogue comes
-    back empty after any ``/models`` outage and on the first call made from the event-loop thread,
-    and collapsing that into a confident zero made a whole process's OpenRouter spend read as free
-    on a cost dashboard, indistinguishable from a genuinely free model. Callers that must have a
-    number keep using ``_per_token_cost_pair``, which warns once per unpriced model id.
+    ``None`` and ``(0.0, 0.0)`` are DIFFERENT answers: a model whose price is unknown is not free. It is unknown after an outage at the start, for a model that
+    is not listed, and for a router such as ``openrouter/auto``, which costs what the model costs that it picks. Callers that must have a number use
+    :func:`_per_token_cost_pair`, which warns.
     """
-    catalogue = _fetch_models_catalogue()
-    entry = catalogue.get(model)
-    if not entry:
-        return None
-    pricing = entry.get("pricing") or {}
-    try:
-        in_per_1m = float(pricing.get("prompt", "0") or "0") * 1_000_000
-        out_per_1m = float(pricing.get("completion", "0") or "0") * 1_000_000
-    except (TypeError, ValueError) as exc:
-        logger.debug("_per_token_cost_pair_or_none: pricing is not numeric: %s: %s", type(exc).__name__, exc)
-        return None
-    return (in_per_1m, out_per_1m)
+    pricing = usual_pricing(model)
+    return None if pricing is None else (pricing.input, pricing.output)
 
 
-def _cache_read_cost_per_1m_or_none(model: str) -> "float | None":
-    """Return the cached-input (prompt-cache read) USD-per-1M rate for ``model``, or None.
+def _cache_read_cost_per_1m_or_none(model: str) -> float | None:
+    """USD per million prompt tokens read from the cache, or None when the catalogue does not say: the caller then takes the input rate, which is too much."""
+    return listed_price_per_1m(_usual_prices(model).get("input_cache_read"))
 
-    OpenRouter publishes it as a USD-per-token string under ``pricing.input_cache_read``; not every
-    model in the catalogue carries the field. None means "the catalogue cannot say", and the caller
-    falls back to the uncached input rate -- which over-estimates, so a missing field must never be
-    collapsed into 0.0.
+
+def _cache_write_cost_per_1m_or_none(model: str) -> float | None:
+    """USD per million prompt tokens written to the cache, or None when the catalogue does not say: the caller then takes the input rate.
+
+    Anthropic entries list ``input_cache_write`` (for five minutes) and ``input_cache_write_1h``. The usage block does not say which of them a write had, and
+    this package asks for the five-minute cache only.
     """
-    catalogue = _fetch_models_catalogue()
-    entry = catalogue.get(model)
-    if not entry:
-        return None
-    pricing = entry.get("pricing") or {}
-    raw = pricing.get("input_cache_read")
-    if raw is None or raw == "":
-        return None
-    try:
-        return float(raw) * 1_000_000
-    except (TypeError, ValueError) as exc:
-        logger.debug("_cache_read_cost_per_1m_or_none: pricing is not numeric: %s: %s", type(exc).__name__, exc)
-        return None
-
-
-def _cache_write_cost_per_1m_or_none(model: str) -> "float | None":
-    """Return the prompt-cache WRITE USD-per-1M rate for ``model`` (``pricing.input_cache_write``), or None.
-
-    Verified against a live ``/models`` listing 2026-09-26: Anthropic entries carry ``input_cache_write`` (1.25x the
-    input rate, the 5-minute TTL) and ``input_cache_write_1h`` (2x). The usage block does not say which TTL a write
-    used, and this package only ever requests the default ephemeral (5-minute) cache, so the 5-minute rate is the one.
-    None means the catalogue does not say, and the caller prices writes at the plain input rate.
-    """
-    entry = _fetch_models_catalogue().get(model)
-    raw = ((entry or {}).get("pricing") or {}).get("input_cache_write")
-    if raw is None or raw == "":
-        return None
-    try:
-        return float(raw) * 1_000_000
-    except (TypeError, ValueError) as exc:
-        logger.debug("_cache_write_cost_per_1m_or_none: pricing is not numeric: %s: %s", type(exc).__name__, exc)
-        return None
+    return listed_price_per_1m(_usual_prices(model).get("input_cache_write"))
 
 
 def _per_token_cost_pair(model: str) -> tuple[float, float]:
-    """Return ``(input_cost_per_1m, output_cost_per_1m)`` for ``model``, or ``(0.0, 0.0)`` with a
-    one-time warning when the catalogue has no pricing for it."""
+    """``(input, output)`` USD per million tokens for ``model``, or ``(0.0, 0.0)`` with a one-time warning when the catalogue has no price for it."""
     pair = _per_token_cost_pair_or_none(model)
     if pair is not None:
         return pair
     if model not in _UNPRICED_MODELS_WARNED:
         _UNPRICED_MODELS_WARNED.add(model)
         logger.warning(
-            "OpenRouter has no catalogue pricing for %r (catalogue unavailable or model absent); "
-            "per-token cost estimates for it are reported as 0. Reconcile with actual_cost_usd.",
+            "OpenRouter names no price for %r: the catalogue could not be read, does not list it, or its price depends on the route. "
+            "Cost estimates for it are 0. Reconcile with actual_cost_usd.",
             model,
         )
     return (0.0, 0.0)
+
+
+# ── limits ──────────────────────────────────────────────────────────────
 
 
 def _catalogue_is_loaded() -> bool:
@@ -221,6 +269,12 @@ def _catalogue_is_loaded() -> bool:
     truncates long generations - see ``max_output_tokens``.
     """
     return bool(_pkg()._MODELS_CATALOGUE)
+
+
+def _limit(raw: Any) -> int | None:
+    """A limit of a listing as a whole number, None when it is missing, zero or no number."""
+    number = finite_float(raw)
+    return int(number) if number else None
 
 
 def _resolve_model_limits(model: str) -> tuple[int | None, int | None]:
@@ -235,19 +289,8 @@ def _resolve_model_limits(model: str) -> tuple[int | None, int | None]:
     Returns ``(None, None)`` for unknown models — callers fall back to
     the class-level defaults.
     """
-    catalogue = _fetch_models_catalogue()
-    entry = catalogue.get(model)
+    entry = _fetch_models_catalogue().get(model)
     if not entry:
         return (None, None)
     top = entry.get("top_provider") or {}
-    ctx = top.get("context_length") or entry.get("context_length")
-    max_out = top.get("max_completion_tokens")
-    try:
-        ctx_int = int(ctx) if ctx else None
-    except (TypeError, ValueError):
-        ctx_int = None
-    try:
-        max_out_int = int(max_out) if max_out else None
-    except (TypeError, ValueError):
-        max_out_int = None
-    return (ctx_int, max_out_int)
+    return (_limit(top.get("context_length") or entry.get("context_length")), _limit(top.get("max_completion_tokens")))

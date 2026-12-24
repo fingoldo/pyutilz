@@ -13,8 +13,8 @@ What's distinctive about a meta-provider, and how this class handles it:
 
 2. **Lazy ``/api/v1/models`` lookup for ``estimate_cost()``** — predictions
    before the call still need a per-token rate. We fetch the public model
-   catalogue once per process, cache it, and look up the active model.
-   On any failure (network, schema drift) we degrade silently to zeros.
+   catalogue, keep it for five minutes (longer while it cannot be renewed), and
+   look up the active model. Without a price for it the estimate is 0, with a warning.
 
 3. **Routing knobs as hashable kwargs** — ``provider_order``, ``provider_only``,
    ``provider_ignore``, ``provider_sort``, ``provider_allow_fallbacks``,
@@ -42,7 +42,7 @@ try:
 except ImportError:  # optional extra 'llm': absent in a core-only install
     httpx = None
 
-from pyutilz.dev.logginglib import ONCE, log_throttle
+from pyutilz.core._log_throttle import ONCE, log_throttle
 from pyutilz.llm.exceptions import LLMProviderError
 from pyutilz.llm._thinking import thinking_tokens
 from pyutilz.llm.base import PerCallAttr
@@ -200,8 +200,8 @@ class OpenRouterProvider(OpenRouterAccountingMixin, OpenRouterEndpointsMixin, Op
         self._site_url = site_url
         super().__init__(api_key=resolved_key, model=model, max_concurrent=max_concurrent)
 
-        self._provider_order = provider_order
-        self._provider_ignore = provider_ignore
+        self._provider_order = own["provider_order"]
+        self._provider_ignore = own["provider_ignore"]
         self._provider_sort = provider_sort
         self._provider_allow_fallbacks = provider_allow_fallbacks
         self._models_fallback = own["models_fallback"]
@@ -222,17 +222,17 @@ class OpenRouterProvider(OpenRouterAccountingMixin, OpenRouterEndpointsMixin, Op
         # Built once: the routing block is the same for every request of this instance (validated here, so a typo such
         # as data_collection="denied" fails at construction rather than as a 400 on the first paid call).
         self._provider_field = build_provider_field(
-            order=provider_order,
-            ignore=provider_ignore,
-            only=provider_only,
+            order=own["provider_order"],
+            ignore=own["provider_ignore"],
+            only=own["provider_only"],
             sort=provider_sort,
             allow_fallbacks=provider_allow_fallbacks,
             data_collection=provider_data_collection,
             zdr=provider_zdr,
-            quantizations=provider_quantizations,
-            max_price=provider_max_price,
-            preferred_min_throughput=provider_preferred_min_throughput,
-            preferred_max_latency=provider_preferred_max_latency,
+            quantizations=own["provider_quantizations"],
+            max_price=own["provider_max_price"],
+            preferred_min_throughput=own["provider_preferred_min_throughput"],
+            preferred_max_latency=own["provider_preferred_max_latency"],
             require_parameters=provider_require_parameters,
         )
         self._plugins = build_plugins(enable_web_search, web_search_engine, web_search_max_results, pdf_engine)
@@ -486,13 +486,13 @@ class OpenRouterProvider(OpenRouterAccountingMixin, OpenRouterEndpointsMixin, Op
         ID. See https://openrouter.ai/docs/use-cases/reasoning-tokens.
 
         Mapping:
-          * ``False`` / empty string -> ``{"reasoning": {"effort": "minimal", "exclude": True}}``
+          * ``False`` / empty string / ``"none"`` -> ``{"reasoning": {"enabled": False}}``. A model that has
+            to reason refuses that, so it gets ``{"reasoning": {"effort": "minimal", "exclude": True}}``
             (smallest available reasoning budget, hidden from the response too).
           * ``True`` -> ``{"reasoning": {"effort": "medium"}}``
             (provider's middle-ground default).
           * a positive ``int`` -> ``{"reasoning": {"max_tokens": n}}`` (a reasoning budget in tokens).
-          * ``"low" | "medium" | "high" | "minimal" | "xhigh" | "max"`` (or any other str; ``"none"``
-            normalises to disabled, i.e. the ``enabled: False`` form above)
+          * ``"low" | "medium" | "high" | "minimal" | "xhigh" | "max"`` (or any other str)
             -> ``{"reasoning": {"effort": <str>}}`` (passed through as-is;
             unknown strings are accepted by OR and forwarded to upstream
             which may reject them with a 400).
@@ -762,7 +762,9 @@ class OpenRouterProvider(OpenRouterAccountingMixin, OpenRouterEndpointsMixin, Op
 
         ``total_cost_usd`` (from base) is the per-token *estimate* via
         /models pricing. ``actual_cost_usd`` is what OR actually billed —
-        preferred when reconciling spend.
+        preferred when reconciling spend. ``long_context_surcharge_usd`` is the
+        part of the estimate for long prompts, and for hours at which a model
+        costs more or less than usual (then it can be negative).
         ``upstream_inference_cost_usd`` populates only on BYOK calls and
         gives you the bare upstream price, separate from any OR markup.
         """
@@ -779,7 +781,7 @@ class OpenRouterProvider(OpenRouterAccountingMixin, OpenRouterEndpointsMixin, Op
             base["pricing_available"] = False
         else:
             base["input_cost_usd"], base["output_cost_usd"] = estimate
-            base["total_cost_usd"] = estimate[0] + estimate[1]
+            base["total_cost_usd"] = estimate[0] + estimate[1] + base["long_context_surcharge_usd"]
             base["pricing_available"] = True
         base["actual_cost_usd"] = self.total_actual_cost_usd
         base["last_actual_cost_usd"] = self.last_actual_cost_usd

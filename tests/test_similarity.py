@@ -11,6 +11,8 @@ Includes Hypothesis property-based tests and doctest validation.
 """
 
 import doctest
+import unicodedata
+
 import pytest
 
 hypothesis = pytest.importorskip("hypothesis")
@@ -18,6 +20,7 @@ pytest.importorskip("jellyfish")  # transitively imported by pyutilz.text.simila
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
+from pyutilz.text.similarity import _common as similarity_common
 from pyutilz.text.similarity import (
     levenshtein_strings_similarity,
     contigous_strings_similarity,
@@ -991,3 +994,52 @@ class TestStopWordsAffectBaseScore:
         a, b = ["SOME", "NAUSEA"], ["NAUSEA"]
         assert sentences_similarity(a, b) == sentences_similarity(a, b, stop_words=None)
         assert sentences_similarity_numba(a, b) == sentences_similarity_numba(a, b, stop_words=None)
+
+
+class TestAbbreviationsAreWrittenLikeTheSentence:
+    """Terms were looked up as typed in a sentence that no longer had dots, hyphens or lower case, so "F.C." never matched."""
+
+    @pytest.mark.parametrize(
+        "sentence, terms, expected",
+        [
+            ("F.C. BAYERN", ["F.C."], ["BAYERN"]),
+            ("AL-NASSR CLUB", ["AL-"], ["NASSR", "CLUB"]),
+            ("BAYERN FC", ["fc"], ["BAYERN"]),
+            ("FC BAYERN FC", ["FC"], ["BAYERN"]),
+            ("FC FC", ["FC"], ["FC"]),
+            ("BAYERN", ["", "."], ["BAYERN"]),
+        ],
+    )
+    def test_the_term_is_removed(self, sentence, terms, expected):
+        assert normalize_sentence(sentence, abbreviations=terms) == expected
+
+
+class TestCodePointsAndComposedForms:
+    """The pure Python path and the numba kernel give one score, and a stop word is found in either Unicode form."""
+
+    @pytest.mark.parametrize(
+        "first, second",
+        [
+            (["\u0e01\u0e34\u0e19\u0e01\u0e34"], ["\u0e01\u0e34\u0e19\u0e19\u0e38"]),
+            (["\u0928\u092e\u0938\u094d\u0924\u0947"], ["\u0928\u092e\u0915"]),
+            (["\U0001f468\u200d\U0001f469\u200d\U0001f467"], ["\U0001f468\u200d\U0001f467"]),
+        ],
+    )
+    def test_the_two_paths_agree_on_marks_and_sequences(self, first, second):
+        assert sentences_similarity(first, second) == pytest.approx(sentences_similarity_numba(first, second))
+
+    @pytest.mark.parametrize("first, second, distance", [("kitten", "sitting", 3), ("", "abc", 3), ("\u0e01\u0e34", "\u0e01", 1), ("ab", "ab", 0)])
+    def test_the_distance_counts_code_points_with_and_without_jellyfish(self, monkeypatch, first, second, distance):
+        assert similarity_common.levenshtein_distance(first, second) == distance
+        monkeypatch.setattr(similarity_common, "_jellyfish_distance", None)
+        assert similarity_common.levenshtein_distance(first, second) == distance
+        assert similarity_common.levenshtein_distance(second, first) == distance
+
+    @pytest.mark.parametrize("stop_word", ["\u043a\u043e\u0442\u043e\u0440\u044b\u0438\u0306", "cafe\u0301"])
+    def test_a_decomposed_stop_word_is_removed_by_every_path(self, stop_word):
+        composed = unicodedata.normalize("NFC", stop_word)
+        query, candidate = [stop_word, "house"], ["house"]
+        index = SentenceSimilarityIndex([candidate], stop_words=[composed])
+        assert sentences_similarity(query, candidate, stop_words=[composed]) == 1.0
+        assert sentences_similarity_numba(query, candidate, stop_words=[composed]) == 1.0
+        assert index.query(query) == [1.0]

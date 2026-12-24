@@ -285,6 +285,11 @@ class ScriptedServer(LoopbackServer):
         self.asked: list[Asked] = []
         self.hung_up: queue.Queue[bool] = queue.Queue()
 
+    def begin_anew(self, *replies: Answer) -> None:
+        """Answer with ``replies`` from now on, and forget what was ``asked``."""
+        self._replies = list(replies)
+        self.asked.clear()
+
     def answer(self, asked: Asked) -> Reply:
         """The reply to one request."""
         return self.next_reply(asked.body)
@@ -371,9 +376,13 @@ class VirtualTime:
         monkeypatch.setattr("random.random", lambda: 0.0)
         monkeypatch.setattr("random.uniform", lambda low, high: float(low))
 
-    async def _sleep(self, seconds: float) -> None:
+    def nap(self, seconds: float) -> None:
+        """A pause of code that runs without an event loop, in the place of ``time.sleep``."""
         self.pauses.append(float(seconds))
         self.now += seconds
+
+    async def _sleep(self, seconds: float) -> None:
+        self.nap(seconds)
 
 
 def run(coroutine: Any) -> Any:

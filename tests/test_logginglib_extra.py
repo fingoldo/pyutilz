@@ -251,20 +251,20 @@ def test_log_loaded_rows_defaults_to_en_with_no_reports_language_anywhere():
 from pyutilz.dev.logginglib import logged
 
 
-def test_logged_decorator():
-    _logginglib_mod.EXTERNAL_IP = "127.0.0.1"
+def test_logged_decorator(known_address):
+    captured = {}
 
     @logged()
     def my_func(x, y, results_log=None):
+        captured["results_log"] = results_log
         return x + y
 
     result = my_func(1, 2)
     assert result == 3
+    assert captured["results_log"]["node"] == {"ip": known_address}
 
 
-def test_logged_decorator_with_special_vars():
-    _logginglib_mod.EXTERNAL_IP = "127.0.0.1"
-
+def test_logged_decorator_with_special_vars(known_address):
     captured = {}
 
     @logged()
@@ -289,14 +289,16 @@ def test_logged_decorator_with_special_vars():
 
 
 def test_logged_decorator_explicit_only():
-    _logginglib_mod.EXTERNAL_IP = None
+    captured = {}
 
     @logged(explicit_only=True, include_node_ip=False)
     def my_func(x, results_log=None):
+        captured["results_log"] = results_log
         return x
 
     result = my_func(42)
     assert result == 42
+    assert "node" not in captured["results_log"]
 
 
 # ---------------------------------------------------------------------------

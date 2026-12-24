@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING, Any
 from pyutilz.core.env_number import env_int
 from pyutilz.llm.config import get_llm_settings
 from pyutilz.llm.base import LLMProvider
-from pyutilz.dev.logginglib import ONCE, log_throttle
+from pyutilz.core._log_throttle import ONCE, log_throttle
 
 if TYPE_CHECKING:
     from pyutilz.llm.config import LLMSettings

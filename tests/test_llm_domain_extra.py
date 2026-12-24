@@ -1,6 +1,7 @@
 """Regression tests for pyutilz.llm.* (2026-07-21 audit fixes)."""
 
 import asyncio
+from collections import OrderedDict
 
 import pytest
 
@@ -135,22 +136,28 @@ class TestGenerateBatchCancelsOrphanedTasks:
 
 
 class TestTokenCounterModelAwareEncoding:
-    def test_model_specific_encoding_used_when_available(self):
+    """tiktoken itself says which encoding a model has. Only the files of the encodings are left out, since they are downloads."""
+
+    @pytest.fixture(autouse=True)
+    def _an_empty_cache(self, monkeypatch):
+        monkeypatch.setattr("pyutilz.llm.token_counter._encoding_cache", OrderedDict())
+
+    def test_model_specific_encoding_used_when_available(self, monkeypatch):
         tiktoken = pytest.importorskip("tiktoken")
-        from pyutilz.llm.token_counter import count_tokens, _encoding_for_model
+        from pyutilz.llm.token_counter import _encoding_for_model
 
         if "o200k_base" not in tiktoken.list_encoding_names():
             pytest.skip("this tiktoken is older than gpt-4o and counts it with cl100k_base")
-        enc_gpt4o = _encoding_for_model("gpt-4o")
-        assert enc_gpt4o.name == "o200k_base"
-        n = count_tokens("hello world", model="gpt-4o")
-        assert n > 0
+        monkeypatch.setattr("tiktoken.model.get_encoding", lambda name: name)
+        assert _encoding_for_model("gpt-4o") == "o200k_base"
+        assert _encoding_for_model("gpt-4") == "cl100k_base"
 
-    def test_unknown_model_falls_back_to_default(self):
-        pytest.importorskip("tiktoken")
-        from pyutilz.llm.token_counter import count_tokens
+    def test_unknown_model_falls_back_to_default(self, monkeypatch):
+        tiktoken = pytest.importorskip("tiktoken")
+        from pyutilz.llm.token_counter import _encoding_for_model
 
-        assert count_tokens("hello world", model="totally-unknown-model-xyz") == count_tokens("hello world") == 2
+        monkeypatch.setattr(tiktoken, "get_encoding", lambda name: name)
+        assert _encoding_for_model("totally-unknown-model-xyz") == _encoding_for_model(None) == "cl100k_base"
 
 
 class TestLLMTruncationErrorWiring:

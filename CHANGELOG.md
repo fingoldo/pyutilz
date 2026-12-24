@@ -9,6 +9,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Behaviour change
 
+- `compute_entropy_stats` with order 0 returns the entropy of the characters as the raw value (it was always 0.0).
+- `tokenize_to_words` keeps the letters of every alphabet; Russian words were dropped and accented ones split.
+- `create_tabs` of `dev.dashlib` draws no tab that is hidden from the user's role; the first tab was drawn for everybody.
+- `CircuitBreaker` and `ensure_idle_devices` measure their waits with the monotonic clock; a step of the wall clock ended or prolonged them.
+- `ensure_idle_devices(max_wait_seconds=0)` looks at the devices once; it always answered False.
+- `ensure_idle_devices` returns False for a GPU in `gpu_ids` that does not exist; it answered True without looking at any.
+- `gpu_ids` of `ensure_idle_devices` and `UtilizationMonitor` are CUDA's numbers; they were those of nvidia-smi or positions on a board.
+- `UtilizationMonitor` reports None for what a GPU does not measure; it averaged in a 0.
+- `get_max_singledisk_free_space_gb` returns the share of the drive in use, 0 to 100; it was the free share, 0 to 1. A drive mounted at several places counts once.
+- `get_nvidia_smi_info` keeps versions and serial numbers as texts, and `include_stats=False` leaves out every value that changes by itself.
+- `get_power_plan` returns a dict on Linux too, `{"governors": [...]}`; it returned a list.
+- `check_large_pages_support` returns None on macOS, where nothing tells; it returned True on every Mac.
+- Each flag of `get_system_info` works alone: `return_network_info` had no effect without `return_os_info`, and `return_sensitive_info` alone switched everything on.
+- `get_system_info` names frequencies `..._mhz` in place of `..._hz`; the values were in MHz all along.
+- `get_system_info` raises `subprocess.TimeoutExpired` when the machine does not tell its id within a minute; it could wait for ever.
+- `dev.freevar_analysis.split_out_module` raises `FileExistsError` for a target that exists; it replaced the file. State behind `global` moves as a whole or is refused.
+- Snapshots of `dev.blast_radius` raise `ValueError` when the key does not tell two rows apart; what happened to the first one was lost, and the check passed.
+- `dev.blast_radius.diff_snapshots` takes `True` and `1` for different values and a stored NaN for unchanged.
+- `dev.block_extract.plan_extraction` refuses more blocks: every one that would not mean the same in a helper, such as a closure over a name that is bound again.
+- `OpenRouterBatchClient.wait` ends at once when no later poll can help, such as with a wrong key, an unknown batch or an empty account; it polled for 26 hours.
+- `BatchResult.ok` of `OpenRouterBatchClient` is False for a blank answer and for one that broke off or was filtered; both counted as complete.
+- `OpenRouterBatchClient.run` looks for the batch of an interrupted submit for up to 15 minutes before it submits again.
+- `OpenRouterDecisionsClient` asks `/api/v1/decisions`, the documented address, in place of `/api/alpha/decisions`.
+- `OpenRouterDecisionsClient` reports an answer that does not fit its question, such as an unknown label, as missing; it returned it.
+- `OpenRouterDecisionsClient` waits at most two minutes for a `Retry-After`; it slept as long as the server said.
+- `list_openrouter_models` and `is_model_healthy` read every uptime as a percentage; 0.8 meant 80 % when no other uptime of the model exceeded 1.
+- `list_openrouter_models(return_only_healthy=True)` judges a model without an uptime for the last 30 minutes by that of the last day or 5 minutes; it was left out.
+- `list_openrouter_models`: a model without a known price, such as `openrouter/auto`, passes no price limit and comes last by price; it counted as the cheapest.
+- `list_openrouter_models` raises `ValueError` for an unknown `sort_by` or `group_sort_by`; it sorted by name.
+- The first call to a Claude model that the table of prices lacks reads its limits and prices from OpenRouter's public list.
 - Default models: `gemini-3.5-flash-lite` for `GeminiProvider`, `gpt-6-luna` for `OpenAIProvider` and `OpenRouterProvider`; the vendors switched the earlier ones off or will do so in January 2027.
 - `XAIProvider.max_output_tokens` is None, because xAI sets no such limit; it said 30,000.
 - `AnthropicProvider` turns thinking off for `thinking=False`, its default, and for an unknown word, also on Sonnet 5, Sonnet 5.5, Opus 5 and Haiku 5.5, which thought nevertheless; `None` leaves the choice to the model.
@@ -87,6 +117,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `pyutilz.dev.carve_by_name`: moves the functions whose names fit a pattern, with everything they need, into a new module beside the old one.
+- `OpenRouterDecisionsClient.possibly_billed_attempts` counts the attempts whose answer was lost, which may be on the bill.
 - `OpenAIProvider`, `GeminiProvider` and `XAIProvider` warn once when the vendor has announced that it switches the model off.
 - `AnthropicProvider.collect_message_batch` gets the answers of a message batch by its id, which is in the log and in every error.
 - Prices and limits of Claude Fable 5.2, Mythos 5.2, Mythos Preview, Opus 5.6, Sonnet 3, 3.5, 5.5 and 5.6, and Haiku 5.5, whose long prompts cost five times as much.
@@ -156,6 +188,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `normalize_sentence` removes abbreviations written with dots, hyphens or lower case, and every copy of one.
+- `sentences_similarity` works without `jellyfish`, scores Thai, Indic and emoji text like the numba path, and finds decomposed stop words.
+- `strip_doubled_characters` no longer hangs on an empty entry; `shorten_path` replaces the prefix only where the path begins with it.
+- `strip_ai_patterns` no longer removes words that belong to a sentence ("No problem was found") and keeps verb forms ("utilizes" gives "uses").
+- `strip_ai_patterns` and `fix_dashes` leave code, links, file names, indentation and columns as they are.
+- `humanize` protects the copy of a repeated text that the passed span points at, not the first one.
+- `introduce_typos` makes the number of typos asked for whenever the text has a place for them; `strip_emojis` removes flag tag characters.
+- Hardware probes and `dev.ci_log_analyzer` start no program from the current directory; on Windows a planted `nvidia-smi.exe` or `gh.exe` was run.
+- `register_scraper` can be called again after a failed insert; the node stayed without its hardware record and first heartbeat.
+- The first CPU sample of `UtilizationMonitor` and `get_system_info` is a measurement; it was always 0.0.
+- `UtilizationMonitor.start()` after `stop(timeout=...)` goes on sampling; the monitor ended without a word.
+- `dev.ci_log_analyzer` finds failed tests whose id contains a space and lines in colour; it dropped them.
+- `get_system_info` loses only the part whose probe fails; every later part was missing as well.
+- `trim_windows_process_memory(pid)` trims the process with that id; it took the id for a handle and failed.
+- `get_own_memory_usage` follows a drop below 0.1 GB from the second reading on; it went on returning the old value.
+- `show_tracemalloc_snapshot` leaves a trace of the caller running; it stopped it.
+- The names of Windows power plans are read in the language of the system, and so are answers of `lscpu` and `dmidecode`.
+- `parse_dmidecode_info` keeps part numbers as texts and every list of a section, and returns None when `sudo` refuses.
+- `dev.block_extract` hands back every value that later code reads: also from a `match` pattern, from a walrus in a comprehension and for the next pass of a loop.
+- `dev.block_extract` keeps texts over several lines as they are, reads `__init__.py` and other encodings right, and leaves both files alone when a move fails.
+- `dev.freevar_analysis.split_out_module` gives back every name that the moved code binds and leaves imports in place; tuple assignments, import guards and late imports broke the module.
+- `OpenRouterBatchClient.run` finds the batch of an interrupted submit again; OpenRouter lists it under another model name, so the requests were paid for twice.
+- `OpenRouterBatchClient`: one unreadable entry no longer hides all other results of a batch, and a page of HTML no longer ends the wait.
+- Cost estimates of `OpenRouterProvider` contain the higher prices for long prompts and for certain hours; `get_session_cost()` names that part `long_context_surcharge_usd`.
+- While OpenRouter's list of models cannot be read, the last one stays in use and calls do not wait ten seconds each; prices and limits were lost.
+- `list_openrouter_models` returns rows of the caller's own; a change to one changed the prices of every `OpenRouterProvider`.
+- `OpenRouterProvider(provider_only="Anthropic")` and every other option with names take one plain text as one name; its letters were sent.
+- `OpenRouterProvider` asks for an endpoint that can reason also when `exclude` keeps the reasoning out of the answer.
+- Ctrl+C ends `list_openrouter_models(return_only_healthy=True)` after the requests under way; it waited for all of them.
 - Prices and limits of the OpenAI, Gemini and xAI models are those of December 2026; many were outdated or missing. Google's announced prices of 2027 apply from their day on.
 - OpenAI, Gemini and xAI models that the price tables lack cost as much as the nearest listed one; they were priced as a cheap model that is gone.
 - LLM requests that let the model think wait at least 20 minutes, on xAI an hour; they were cut after four minutes, repeated and billed again.

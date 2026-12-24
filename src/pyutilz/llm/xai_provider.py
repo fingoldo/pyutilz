@@ -25,7 +25,7 @@ from pyutilz.llm._retry import lazy_retry
 from pyutilz.llm._thinking import nearest_level, thinking_level
 from pyutilz.llm.base import normalize_thinking
 from pyutilz.llm.config import get_llm_settings, resolve_api_key
-from pyutilz.dev.logginglib import ONCE, log_throttle
+from pyutilz.core._log_throttle import ONCE, log_throttle
 from pyutilz.llm.exceptions import LLMProviderError, LLMSafetyBlockError, LLMStreamInterruptedError, LLMTruncationError
 from pyutilz.llm._pricing import LongContextTier
 from pyutilz.llm._xai_models import XAI_LONG_PROMPT, XAI_MODELS, XAIModelSpec, known_xai_model, xai_model_spec, xai_row_name

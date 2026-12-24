@@ -132,10 +132,10 @@ def test_get_power_plan_windows(mock_wp, mock_plat):
 
 
 @patch("pyutilz.system.system.probing.platform")
-@patch("pyutilz.system.system.probing.get_linux_power_plan", return_value={"governor": "performance"})
+@patch("pyutilz.system.system.probing.get_linux_power_plan", return_value=["performance"])
 def test_get_power_plan_linux(mock_lp, mock_plat):
     mock_plat.system.return_value = "Linux"
-    assert get_power_plan() == {"governor": "performance"}
+    assert get_power_plan() == {"governors": ["performance"]}
 
 
 # -- get_python_info --
