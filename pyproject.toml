@@ -388,6 +388,12 @@ dev = [
     # ci.yml runs the suite with `-n auto --dist=loadgroup` (4 vCPU runners); loadgroup honours any
     # @pytest.mark.xdist_group pin. pytest-cov merges worker data itself.
     "pytest-xdist>=3.5",
+    # Packages that some tests skip without; with none of them in CI those tests ran nowhere (tests/test_meta/test_skipped_packages_are_installed.py).
+    "zstandard>=0.21",
+    "pgvector>=0.2",
+    "ipython>=8.0",
+    # claude-code-sdk needs Python 3.10; 0.0.25 is the release the patches of llm/claude_code_provider.py were written for.
+    "claude-code-sdk>=0.0.25,<0.0.31 ; python_version >= '3.10'",
     # pytest-randomly randomises test ORDER each run, which is what makes order-dependence
     # (shared module state such as pyutilz.llm.factory._provider_cache, or a sys.modules stub
     # leaking between files) actually surface instead of hiding behind a fixed alphabetical
