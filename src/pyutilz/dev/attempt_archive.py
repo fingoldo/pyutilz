@@ -61,7 +61,7 @@ __all__ = [
 #: ``interrupted`` is an upstream failure AFTER generation began (``LLMStreamInterruptedError``: a mid-stream error event
 #: or ``finish_reason == "error"``). It used to be archived as ``truncated`` whenever it carried partial text, which
 #: made it indistinguishable from a length cut-off, the one failure a larger output budget fixes.
-OUTCOMES = ("accepted", "superseded", "parse_failed", "truncated", "interrupted", "error")
+OUTCOMES = ("accepted", "superseded", "parse_failed", "truncated", "interrupted", "stopped", "error")
 _ARCHIVED_FLAG = "_pyutilz_attempt_archive_installed"
 
 
@@ -164,9 +164,9 @@ class DirectoryContentStore:
 
     async def put(self, text: str) -> Optional[str]:
         """Store ``text`` and return its digest, or ``None`` if the write failed."""
-        digest = sha256_text(text)
-        target = self.path_for(digest)
         try:
+            digest = sha256_text(text)
+            target = self.path_for(digest)
             if target.exists():
                 return digest
             self.root.mkdir(parents=True, exist_ok=True)
@@ -183,8 +183,8 @@ class DirectoryContentStore:
             finally:
                 with contextlib.suppress(OSError):  # it is gone already when it has become the target
                     os.unlink(tmp)
-        except OSError as exc:
-            logger.warning("could not store response text %s under %s: %s", digest[:12], self.root, exc)
+        except (OSError, UnicodeError) as exc:  # a lone surrogate has no UTF-8 form
+            logger.warning("could not store a response text of %d characters under %s: %s", len(text), self.root, exc)
             return None
         return digest
 
@@ -238,12 +238,12 @@ class JsonlAttemptSink:
 
     async def record(self, attempt: AttemptRecord) -> None:
         """Append one attempt as a JSON line; a failed write is logged and counted, never raised."""
-        line = jsonlib.dumps(attempt.to_dict(), sort_keys=True, default=str)
         try:
+            line = _json_line(attempt.to_dict())
             self.path.parent.mkdir(parents=True, exist_ok=True)
-            with self.path.open("a", encoding="utf-8") as fh:
+            with self.path.open("a", encoding="utf-8", errors="replace") as fh:
                 fh.write(line + "\n")
-        except OSError as exc:
+        except (OSError, TypeError, ValueError) as exc:
             self.dropped += 1
             logger.warning("could not append attempt %s to %s: %s", attempt.attempt_number, self.path, exc)
             return
@@ -254,6 +254,15 @@ class JsonlAttemptSink:
         if not self.path.exists():
             return []
         return [jsonlib.loads(line) for line in self.path.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+
+def _json_line(record: Dict[str, Any]) -> str:
+    """``record`` as one JSON line. A lone surrogate, which a provider answer may hold, becomes "?": the record of a billed call is kept."""
+    try:
+        return jsonlib.dumps(record, sort_keys=True, default=str)
+    except (TypeError, ValueError):
+        printable = {key: value.encode("utf-8", "replace").decode("utf-8") if isinstance(value, str) else value for key, value in record.items()}
+        return jsonlib.dumps(printable, sort_keys=True, default=str)
 
 
 def _int_or_none(value: Any) -> Optional[int]:
@@ -435,16 +444,19 @@ class _Archiver:
     async def keep(self, text: Optional[str], started: float, started_at: str, error: Optional[BaseException] = None, first_token_at: Optional[float] = None) -> None:
         """Store the attempt's text, then record the attempt with the provider's metadata for this call."""
         self.attempts += 1
+        number = self.attempts  # taken now: other calls count on while this one awaits
         meta = metadata_from_provider(self.provider)
         digest = await self.store.put(text) if text else None
         reasoning = getattr(self.provider, "last_reasoning_text", None)
         reasoning_digest = await self.store.put(reasoning) if isinstance(reasoning, str) and reasoning else None
-        if error is not None:
+        if isinstance(error, GeneratorExit):  # the consumer had enough: nothing failed
+            outcome, error = "stopped", None
+        elif error is not None:
             outcome = "interrupted" if _is_stream_interruption(error) else ("truncated" if text else "error")
         else:
             outcome = "truncated" if self.is_truncated(meta) else "accepted"
         record = AttemptRecord(
-            attempt_number=self.attempts,
+            attempt_number=number,
             outcome=outcome,
             raw_text=text,
             response_sha256=digest,
@@ -557,8 +569,9 @@ def _archived_stream(stream: Callable[..., Any], archiver: _Archiver) -> Callabl
         parts: List[str] = []
         failure: Optional[BaseException] = None
         first_token_at: Optional[float] = None
+        inner = stream(*args, **kwargs)
         try:
-            async for chunk in stream(*args, **kwargs):
+            async for chunk in inner:
                 if isinstance(chunk, str):
                     if first_token_at is None:
                         # Time to first token, measured rather than asked for: a route that never starts
@@ -570,6 +583,9 @@ def _archived_stream(stream: Callable[..., Any], archiver: _Archiver) -> Callabl
             failure = exc
             raise
         finally:
+            close = getattr(inner, "aclose", None)
+            if close is not None:  # a consumer that stops early: end the request before the record is written
+                await close()
             await archiver.keep("".join(parts) or None, started, started_at, error=failure, first_token_at=first_token_at)
 
     return archived_stream

@@ -17,7 +17,7 @@ logger=logging.getLogger(__name__)
 # Normal Imports
 # ----------------------------------------------------------------------------------------------------------------------------
 
-from typing import TYPE_CHECKING, Any, List
+from typing import TYPE_CHECKING, Any, List, Optional, Tuple
 
 import numpy as np
 
@@ -43,11 +43,12 @@ class CsrIndPtrConstructor:
         """Close the current row by recording the current element count as the next indptr boundary."""
         self.indptr.append(len(self.indices))
 
-    def build_matrix(self, dtype: np.dtype, clear_source: bool = True) -> csr_matrix:
+    def build_matrix(self, dtype: np.dtype, clear_source: bool = True, shape: Optional[Tuple[int, int]] = None) -> csr_matrix:
         """Materialise the accumulated (data, indices, indptr) triple into a scipy csr_matrix.
 
         Args:
             dtype: dtype of the resulting matrix's data array.
+            shape: (rows, columns) of the result. Without it the shape ends at the largest index, so empty trailing rows or columns are lost.
             clear_source: if True, empty the internal buffers after building, leaving the
                 instance reusable for the next matrix.
 
@@ -60,7 +61,8 @@ class CsrIndPtrConstructor:
             self.add_row()
         from scipy.sparse import csr_matrix
 
-        matrix = csr_matrix((self.data, self.indices, self.indptr), dtype=dtype)
+        matrix = csr_matrix((self.data, self.indices, self.indptr), dtype=dtype, shape=shape)
+        matrix.check_format()  # a column index outside the given shape would be stored as it is
         if clear_source:
             # Reset to empty buffers rather than `del`-ing the attributes, which left the builder
             # permanently broken (AttributeError on the next add_element).
@@ -85,13 +87,14 @@ class CsrRowColConstructor:
         self.cols.append(col)
         self.data.append(element)
 
-    def build_matrix(self, dtype: np.dtype, clear_source: bool = True) -> csr_matrix:
+    def build_matrix(self, dtype: np.dtype, clear_source: bool = True, shape: Optional[Tuple[int, int]] = None) -> csr_matrix:
         """Materialise the accumulated (row, col, data) triples into a scipy csr_matrix.
 
         Duplicate (row, col) entries are summed by scipy during construction.
 
         Args:
             dtype: dtype of the resulting matrix's data array.
+            shape: (rows, columns) of the result. Without it the shape ends at the largest index, so empty trailing rows or columns are lost.
             clear_source: if True, empty the internal buffers after building, leaving the
                 instance reusable for the next matrix.
 
@@ -100,7 +103,7 @@ class CsrRowColConstructor:
         """
         from scipy.sparse import csr_matrix
 
-        matrix = csr_matrix((self.data, (self.rows, self.cols)), dtype=dtype)
+        matrix = csr_matrix((self.data, (self.rows, self.cols)), dtype=dtype, shape=shape)
         if clear_source:
             self.rows = []
             self.cols = []
@@ -116,14 +119,17 @@ def get_sparse_memory_usage(mat: object) -> int:
     "unsupported input" sentinel let callers silently under-count real memory usage when summing
     across mixed container types.
     """
-    from scipy.sparse import coo_matrix, csc_matrix, csr_matrix
+    from scipy.sparse import issparse
+
+    sparse: Any = mat  # the matrix and the array classes alike
+    kind = sparse.format if issparse(mat) else None
 
     try:
-        if isinstance(mat, (csr_matrix, csc_matrix)):
+        if kind in ("csr", "csc"):
             # csr and csc share the same (data, indptr, indices) layout, just transposed semantics.
-            return int(mat.data.nbytes + mat.indptr.nbytes + mat.indices.nbytes)  # int(): numpy's .nbytes arithmetic yields np.intp, not the declared int
-        elif isinstance(mat, coo_matrix):
-            return int(mat.data.nbytes + mat.row.nbytes + mat.col.nbytes)
+            return int(sparse.data.nbytes + sparse.indptr.nbytes + sparse.indices.nbytes)  # int(): numpy's .nbytes arithmetic yields np.intp, not the declared int
+        elif kind == "coo":
+            return int(sparse.data.nbytes + sparse.row.nbytes + sparse.col.nbytes)
         else:
             raise TypeError(f"Unsupported sparse matrix type: {type(mat)}")
     except AttributeError as e:

@@ -233,8 +233,10 @@ def _verify_sidecar(
         return False
     try:
         with open(sidecar, encoding="utf-8") as f:
-            expected = f.read().strip().split()[0].lower()
+            expected = f.read().strip().split()[0].lstrip("\\").lower()  # sha256sum starts the line so when it escapes the file name
     except (OSError, UnicodeDecodeError, IndexError) as exc:
+        if payload is not None and isinstance(exc, OSError):
+            raise  # for safe_load: a sidecar that cannot be read just now says nothing about the payload
         logger.error("verify_sidecar: could not read sidecar %s: %s", sidecar, exc)
         return False
     if not _SHA256_HEX_RE.match(expected):
@@ -291,8 +293,8 @@ def safe_load(path: str, *, allow_unverified: Optional[bool] = None, env_var: st
     try:
         with open(path, "rb") as f:
             payload = f.read()
-    except OSError:
-        payload = None  # missing / unreadable: _verify_sidecar reports it and returns False
+    except FileNotFoundError:  # any other OSError is raised: the file may be fine, so it must not count as a mismatch
+        payload = None
     if payload is None or not _verify_sidecar(path, allow_unverified=allow_unverified, env_var=env_var, payload=payload):
         raise PickleVerificationError(
             f"safe_load: refusing to unpickle {path!r}; sha256 sidecar missing or mismatch. "
