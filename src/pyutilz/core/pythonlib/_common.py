@@ -28,6 +28,7 @@ from typing import Any, Callable, Iterable, Literal, Optional, Sequence, Set, Tu
 from typing import TYPE_CHECKING
 from collections.abc import Mapping as MappingABC, Sized as SizedABC
 
+import importlib
 import time
 import numbers
 import inspect
@@ -37,7 +38,6 @@ from os.path import abspath, exists, join
 from contextlib import contextmanager
 from functools import lru_cache
 import os, sys
-import joblib
 import errno
 
 import re
@@ -56,32 +56,18 @@ import importlib.util, subprocess  # nosec B404 - only used below to shell out t
 import shelve  # nosec B403 - open_safe_shelve below only opens a locally-supplied, lock-protected db_path; no untrusted/network data is ever unpickled from an unknown source
 import contextlib
 
-
-def _lazy_import(name: str) -> Any:
-    """Bind a module now and execute it on first attribute access.
-
-    portalocker imports redis eagerly, which dominates the import time of every pyutilz module that imports this package.
-    Only filesystem.open_safe_shelve needs the lock, so the cost is paid on first use instead.
-    """
-    spec = importlib.util.find_spec(name)
-    if spec is None or spec.loader is None:
-        raise ImportError(f"No module named {name!r}")
-    loader = importlib.util.LazyLoader(spec.loader)
-    spec.loader = loader
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[name] = module
-    loader.exec_module(module)
-    return module
-
-
-portalocker = _lazy_import("portalocker")
-
 if TYPE_CHECKING:
     from numba import njit as njit
+    import joblib
+    import portalocker
 
 
 def __getattr__(name: str) -> Any:
-    """``njit`` (importing numba costs about 1.8 s of CPU) is bound on first use, not when this module is imported."""
+    """``njit`` (importing numba costs about 1.8 s of CPU), ``joblib`` (it imports numpy) and ``portalocker`` (it imports redis) are bound on first use."""
+    if name in ("joblib", "portalocker"):
+        module = importlib.import_module(name)
+        globals()[name] = module
+        return module
     if name == "njit":
         from numba import njit
 

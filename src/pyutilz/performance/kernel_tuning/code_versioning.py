@@ -1,8 +1,9 @@
 """Deterministic code-version hashing for ``kernel_tuning_cache``.
 
 A kernel's cached tuning is keyed partly by a ``code_version`` so a tuning is
-invalidated **only** when the function's logic changes -- not on comment /
-whitespace / docstring / decorator edits. ``KernelTuningCache`` checks it
+invalidated **only** when the function's logic or the arguments of its jit
+decorator change -- not on comment / whitespace / docstring edits or on other
+decorators. ``KernelTuningCache`` checks it
 alongside ``hw_fingerprint`` + provenance.
 
 Recipe (per fn): unwrap ``functools.wraps`` (``__wrapped__``) then numba's
@@ -14,9 +15,8 @@ than ``ast.dump``'s node repr). Hash ``variant_fns`` + a developer-curated
 don't textually contain) + a per-spec integer ``salt``.
 
 The ``salt`` is the escape hatch for semantic dependencies the source hashing
-cannot see: module-level constants a sweep reads, numba ``@njit`` directive
-changes (``parallel`` / ``fastmath`` -- stripped with the decorator), or a data
-generator the sweep uses. Bump it manually when such a dep changes.
+cannot see: module-level constants a sweep reads or a data generator the sweep
+uses. Bump it manually when such a dep changes.
 
 Never raises: if source is unavailable (C-extension, REPL-defined, lost source)
 it falls back to a ``module+qualname+signature`` identity string.
@@ -63,24 +63,26 @@ def _find_named_def(tree: ast.AST, name: Any) -> Any:
     return None
 
 
-def _decorator_call_args(target: Any) -> list:
-    """Canonical text of every decorator-call argument, folded into the hash.
+#: The decorators whose arguments change the compiled code.
+_JIT_DECORATORS = frozenset({"jit", "njit", "vectorize", "guvectorize"})
 
-    Keeps decorator CALL-ARGS but not the decorator's identity/import path (B5):
-    a numba directive change (@njit(parallel=True) -> fastmath=True) alters
-    codegen AND the optimal tuning, so it must invalidate the cache; a bare
-    decorator rename / import move must not.
+
+def _decorator_call_args(target: Any) -> list:
+    """Canonical text of every argument of the jit decorators, folded into the hash.
+
+    A numba directive change (@njit(parallel=True) -> fastmath=True) alters codegen AND the optimal tuning, so it must invalidate the cache; a change
+    of a label on a registration or logging decorator must not.
     """
     deco_args: list = []
     for deco in target.decorator_list:
-        if isinstance(deco, ast.Call):
+        if isinstance(deco, ast.Call) and _canonical(deco.func).rsplit(".", 1)[-1] in _JIT_DECORATORS:
             deco_args += [_canonical(a) for a in deco.args]
             deco_args += [f"{kw.arg}={_canonical(kw.value)}" for kw in deco.keywords]
     return deco_args
 
 
 def _normalized_source(fn: Callable) -> str:
-    """Comment/whitespace/docstring/decorator-insensitive canonical source of ``fn``.
+    """Comment/whitespace/docstring-insensitive canonical source (of the decorators only the jit arguments count) of ``fn``.
 
     Falls back to an identity string if the source cannot be retrieved or parsed."""
     original = _unwrap(fn)

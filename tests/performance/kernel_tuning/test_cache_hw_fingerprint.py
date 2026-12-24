@@ -308,7 +308,7 @@ def test_persisted_entries_are_keyed_by_the_visible_device_selector(env, monkeyp
     env.device_id = 1
     fp = env.fp()
     assert "_d1_" in fp
-    assert set(env.persisted()) == {"0", "1"}
+    assert set(env.persisted()) == {"0", "1|d1"}  # the current device is part of the selector when it is not 0
 
 
 def test_entry_recorded_under_other_package_versions_is_discarded(env):

@@ -2,6 +2,9 @@
 
 from .version import __version__
 
+import importlib.abc
+import importlib.util
+import os
 import sys
 import types
 from importlib import import_module
@@ -60,15 +63,41 @@ def _create_lazy_module(real_module_name, proxy_fullname):
     def __getattr__(name):
         # Skip dunder attributes to avoid triggering imports from IPython autoreload,
         # inspect.getmodule, hasattr(module, '__file__'), etc.
-        if name.startswith("__") and name.endswith("__"):
+        if name.startswith("__") and name.endswith("__") and name != "__all__":
             raise AttributeError(name)
         real_mod = import_module(real_module_name)
         sys.modules[proxy_fullname] = real_mod
+        if name == "__all__" and not hasattr(real_mod, "__all__"):  # a star import asks; without an answer it binds nothing
+            return [public for public in dir(real_mod) if not public.startswith("_")]
         return getattr(real_mod, name)
 
     proxy_mod = types.ModuleType(proxy_fullname)
+    folder = os.path.join(os.path.dirname(__file__), *real_module_name.split(".")[1:])
+    if os.path.isdir(folder):  # a package: without a path its submodules could not be imported through the alias
+        proxy_mod.__path__ = [folder]
     proxy_mod.__getattr__ = __getattr__  # type: ignore[method-assign]  # PEP 562 lazy-module-proxy pattern: instance-level __getattr__ on a ModuleType is the intended mechanism
     return proxy_mod
+
+class _AliasSubmodules(importlib.abc.MetaPathFinder, importlib.abc.Loader):
+    """``import pyutilz.<alias>.<sub>`` gives the module under its real name: imported under the alias it would run a second time, with its own state."""
+
+    def find_spec(self, fullname, path=None, target=None):
+        parts = fullname.split(".")
+        if len(parts) < 3 or parts[0] != "pyutilz" or parts[1] not in _MODULE_ALIASES:
+            return None
+        return importlib.util.spec_from_loader(fullname, self)
+
+    def create_module(self, spec):
+        _, alias, rest = spec.name.split(".", 2)
+        module = import_module(f"{_MODULE_ALIASES[alias]}.{rest}")
+        spec.loader_state = module.__spec__  # the import system is about to put the alias spec in its place
+        return module
+
+    def exec_module(self, module):
+        module.__spec__ = module.__spec__.loader_state
+
+
+sys.meta_path.insert(0, _AliasSubmodules())
 
 # Register lazy proxy modules
 for alias, real_name in _MODULE_ALIASES.items():

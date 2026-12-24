@@ -17,7 +17,6 @@ from ._common import (
     exists,
     inspect,
     join,
-    joblib,
     logger,
     os,
     re,
@@ -128,6 +127,8 @@ def load_file(fpath: str, unpickle_to_pd: bool = True, *, allow_unverified: Opti
         if kwargs and fpath.lower().endswith((".joblib", ".bin")):
             raise TypeError(f"load_file: {', '.join(sorted(kwargs))} cannot be used with {os.path.splitext(fpath)[1]} files")
         if fpath.lower().endswith(".joblib"):
+            import joblib
+
             return joblib.load(io.BytesIO(_read_verified_pickle(fpath, allow_unverified)))  # nosec B301 - sidecar verified in _read_verified_pickle
         elif fpath.lower().endswith(".pckl"):
             if unpickle_to_pd:
@@ -139,6 +140,8 @@ def load_file(fpath: str, unpickle_to_pd: bool = True, *, allow_unverified: Opti
 
                 payload = _read_verified_pickle(fpath, allow_unverified)
                 if not payload.startswith(b"\x80"):  # no plain pickle: what ObjectsDumper writes is compressed by joblib
+                    import joblib
+
                     return joblib.load(io.BytesIO(payload), **kwargs)  # nosec B301 - sidecar verified in _read_verified_pickle
                 return pd.read_pickle(io.BytesIO(payload), **kwargs)  # deserialize-ok: the bytes come from _read_verified_pickle, which checks the sha256 sidecar first  # nosec B301 - sidecar verified in _read_verified_pickles deserializing a named local file
             from pyutilz.core.safe_pickle import safe_load
@@ -243,10 +246,14 @@ class ObjectsDumper(ObjectsAndFilesProcessor):
         3
     """
 
-    def __init__(self, process_fcn: Callable = joblib.dump, process_kwargs: Optional[dict] = None, rewrite_existing: bool = True):
+    def __init__(self, process_fcn: Optional[Callable] = None, process_kwargs: Optional[dict] = None, rewrite_existing: bool = True):
         if process_kwargs is None:
             process_kwargs = {"compress": 9}
-        self.process_fcn = process_fcn
+        if process_fcn is None:
+            import joblib
+
+            process_fcn = joblib.dump
+        self.process_fcn: Callable = process_fcn
         self.process_kwargs = process_kwargs
         self.rewrite_existing = rewrite_existing
 
@@ -286,10 +293,14 @@ class ObjectsLoader(ObjectsAndFilesProcessor):
         3
     """
 
-    def __init__(self, process_fcn: Callable = joblib.load, process_kwargs: Optional[dict] = None, rewrite_existing: bool = False):
+    def __init__(self, process_fcn: Optional[Callable] = None, process_kwargs: Optional[dict] = None, rewrite_existing: bool = False):
         if process_kwargs is None:
             process_kwargs = {}
-        self.process_fcn = process_fcn
+        if process_fcn is None:
+            import joblib
+
+            process_fcn = joblib.load
+        self.process_fcn: Callable = process_fcn
         self.process_kwargs = process_kwargs
         self.rewrite_existing = rewrite_existing
 

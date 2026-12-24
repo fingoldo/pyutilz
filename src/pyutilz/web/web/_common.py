@@ -9,7 +9,12 @@ documented there, so this module can be imported by every sibling without any cy
 import logging
 from typing import Any, Optional
 
-from joblib import hash as joblib_hash  # noqa: F401 -- re-exported: the package binds it for callers/tests
+
+def joblib_hash(value: Any) -> Any:
+    """``joblib.hash``, with joblib (and numpy, which it imports) loaded at the first call."""
+    from joblib import hash as _hash
+
+    return _hash(value)
 
 from pyutilz.core.retry_after import retry_after_seconds
 from pyutilz.text.secrets_scrub import CREDENTIAL_NAME_RE, log_excerpt, redact_secrets

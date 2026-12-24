@@ -49,7 +49,6 @@ import urllib.request
 import urllib.parse
 from random import random, shuffle
 from datetime import datetime
-from joblib import hash as joblib_hash
 from time import sleep
 import warnings
 import http
@@ -132,6 +131,7 @@ from ._common import (
     _parse_retry_after,
     _redact_headers,
     _redact_proxies_dict,
+    joblib_hash,
     _redact_proxy_url,
     report_params,
 )

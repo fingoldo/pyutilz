@@ -188,6 +188,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Large JSON integers stay exact with orjson, and only jit decorator arguments change a kernel's code version.
+- Submodules imported through a legacy alias are the real modules, and text helpers no longer load joblib or portalocker.
 - Job and layout names are URL-encoded, and every submodule of core, dev and system is reachable as an attribute.
 - A backup run skips files that vanish after the scan; database and Redis connections notice a silently dropped tunnel.
 - numba_launchable_with_shared counts the static shared memory of compiled kernels.
