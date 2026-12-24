@@ -106,7 +106,8 @@ def _current_device_id() -> int:
     try:
         rt = cuda_runtime_api()
         if rt is None:
-            raise ImportError("cupy is not installed")
+            logger.debug("No cupy on this host, device 0 assumed")  # the normal state of a machine without a GPU, not a failure
+            return 0
         return int(rt.getDevice())
     except Exception as e:
         logger.warning("Current CUDA device probe failed (%s), falling back to device 0", e)
@@ -248,7 +249,11 @@ def _one_dist_version(name: str) -> Optional[str]:
     try:
         from importlib import metadata
 
-        return _token(metadata.version(name))
+        try:
+            return _token(metadata.version(name))
+        except metadata.PackageNotFoundError:
+            logger.debug("distribution %s is not installed", name)
+            return None
     except Exception as e:
         logger.warning("distribution %s version unavailable (%s)", name, e)
         return None
