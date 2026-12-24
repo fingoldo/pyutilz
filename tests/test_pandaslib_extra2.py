@@ -195,7 +195,7 @@ class TestReadStatsEdgeCases:
             sentinel_field="source",
         )
         # Should use "source1" since "source" already exists
-        assert "source1" in result.columns or "source" in result.columns
+        assert {"source", "source1"} <= set(result.columns)
 
     def test_delete_after_exception_handled(self, tmp_path):
         """Lines 483-484: exception during file deletion is silently caught."""

@@ -54,3 +54,12 @@ def test_only_jit_arguments_of_decorators_count(tmp_path, monkeypatch):
 
     assert version("label(name='a')") == version("label(name='b')")
     assert version("njit(fastmath=True)") != version("njit(fastmath=False)")
+
+
+def test_the_host_salt_does_not_depend_on_the_import_order():
+    _run(
+        "from pyutilz.performance.kernel_tuning import host_routing as hr\n"
+        "before = hr.signature_salt()\n"
+        "import scipy.linalg\n"
+        "assert hr.signature_salt() == before\n"
+    )

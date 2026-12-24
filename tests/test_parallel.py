@@ -29,7 +29,7 @@ class TestMemMapArray:
             mem_map_array(test_array, temp_file.name, mmap_mode="r+")
 
             # Should have added temp directory to tracking list
-            assert len(_TEMP_DIRS) >= initial_count, "Temp directory should be tracked for cleanup (resource leak fix)"
+            assert len(_TEMP_DIRS) == initial_count + 1, "the directory of the mapped file is tracked for cleanup"
         finally:
             # Cleanup
             if os.path.exists(temp_file.name):

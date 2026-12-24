@@ -22,7 +22,7 @@ class TestWebUtilities:
         result = make_proxies_dict(proxy_user="user", proxy_pass="pass", proxy_server="proxy.com", proxy_port=8080, proxy_type="https")
 
         assert isinstance(result, dict)
-        assert "https" in result or "http" in result
+        assert result == {"http": "https://user:pass@proxy.com:8080", "https": "https://user:pass@proxy.com:8080"}  # pragma: allowlist secret
 
     def test_is_rotating_proxy_true(self):
         """Test detecting rotating proxy"""

@@ -11,12 +11,6 @@ class TestLLMProviderABC:
         with pytest.raises(TypeError, match="abstract method"):
             LLMProvider()
 
-    def test_max_output_tokens_default(self):
-        assert LLMProvider.max_output_tokens.fget.__doc__ or True
-
-    def test_context_window_default(self):
-        assert LLMProvider.context_window.fget.__doc__ or True
-
 
 class TestExtractJsonEdgeCases:
     def test_json_array_in_code_block_raises_parsing_error(self):

@@ -154,7 +154,7 @@ class TestGetAttr:
         result = get_attr(obj, "missing", default_value=custom_default)
 
         # Should return the custom default
-        assert result == custom_default or result == []
+        assert result == custom_default
 
 
 @pytest.mark.parametrize("input_obj,expected_type", [
@@ -471,7 +471,7 @@ class TestObjectOperations:
         result = flatten_keys_to_dict(obj)
 
         assert isinstance(result, dict)
-        assert "attr1" in result or "attr2" in result or len(result) >= 0
+        assert result == {}  # attributes of a class body are not keys
 
     def test_ensure_dict_elem(self):
         """Test ensuring dict element exists"""

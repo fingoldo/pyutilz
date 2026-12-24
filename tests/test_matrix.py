@@ -298,7 +298,7 @@ class TestGetSparseMemoryUsage:
         memory = get_sparse_memory_usage(matrix)
 
         # Empty matrix still has some overhead
-        assert memory >= 0
+        assert memory > 0
 
 
 class TestEdgeCases:

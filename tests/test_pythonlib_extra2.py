@@ -500,7 +500,7 @@ def test_check_cpu_flag():
 def test_check_cpu_flag_nonexistent():
     result = check_cpu_flag("nonexistent_flag_xyz")
     # Either False (flag not found) or False (cpuinfo not installed)
-    assert result is False or isinstance(result, bool)
+    assert result is False
 
 
 # ---------------------------------------------------------------------------

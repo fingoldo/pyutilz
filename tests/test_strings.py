@@ -205,7 +205,7 @@ class TestStringUtilities:
         from pyutilz.text.strings import underscorize_variable
 
         result = underscorize_variable("CamelCaseVar")
-        assert "_" in result or result.islower()
+        assert result == "camel_case_var"
 
     def test_slugify(self):
         """Test URL-safe slug generation"""
@@ -253,7 +253,7 @@ class TestStringUtilities:
 
         text = "hello    world"
         result = fix_spaces(text)
-        assert "    " not in result or result == text
+        assert result == text  # runs of spaces are not what it mends
 
     def test_ensure_space_after_comma(self):
         """Test ensuring space after comma"""
@@ -320,7 +320,7 @@ class TestJSONUtilities:
         assert result is not None
         # Can convert to string
         str_result = str(result)
-        assert "key" in str_result or "value" in str_result or result is not None
+        assert "key" in str_result and "value" in str_result
 
     def test_get_jsonlist_property(self):
         """Test extracting property from JSON list"""
@@ -402,7 +402,7 @@ class TestHTMLProcessing:
         result = parse_html(html, sep=". ")
 
         assert isinstance(result, str)
-        assert "Hello" in result or result is not None
+        assert result == "Hello. World"
 
     def test_fix_quotations(self):
         """Test fixing quotations"""
@@ -509,7 +509,7 @@ class TestTokenProcessing:
         result = remove_videos(text, token="[[VIDEOID:", token2="]]")
 
         assert isinstance(result, str)
-        assert "VIDEOID" not in result or result == text
+        assert result == "Text  more text"
 
 
 class TestPathOperations:

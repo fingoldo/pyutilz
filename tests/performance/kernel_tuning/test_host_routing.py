@@ -103,7 +103,8 @@ def test_the_salt_follows_the_cpu_layout_and_the_blas_pools(monkeypatch):
     assert a == hr.signature_salt(1) and a != hr.signature_salt(2)
     monkeypatch.setattr(hr, "host_signature", lambda: dict(base, physical=8))
     assert hr.signature_salt(1) != a
-    monkeypatch.setattr(hr, "host_signature", lambda: dict(base, libraries=[("blas", "openblas", 8)]))
+    monkeypatch.setattr(hr, "host_signature", lambda: dict(base))
+    monkeypatch.setenv("OMP_NUM_THREADS", "3")
     assert hr.signature_salt(1) != a
     assert 0 <= a < 2**31
 

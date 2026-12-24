@@ -388,12 +388,13 @@ class TestOptimizeDtypsBranches:
     def test_not_inplace_returns_copy(self):
         df = pd.DataFrame({"a": np.array([1, 2, 3], dtype=np.int64)})
         result = optimize_dtypes(df, reduce_size=True, inplace=False)
-        assert result is not df or True  # may be same if no changes needed
+        assert result is not df
+        assert df["a"].dtype == np.int64, "the input was changed"
 
     def test_use_uint_false(self):
         df = pd.DataFrame({"a": np.array([1, 2, 3], dtype=np.int64)})
         result = optimize_dtypes(df, use_uint=False, inplace=False)
-        assert "uint" not in result["a"].dtype.name or pd.api.types.is_integer_dtype(result["a"])
+        assert result["a"].dtype == np.int8
 
     def test_float_precision_preserved(self):
         df = pd.DataFrame({"a": np.array([2.205001270000e09 + 0.123456789], dtype=np.float64)})

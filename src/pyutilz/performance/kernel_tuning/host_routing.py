@@ -7,13 +7,14 @@ measurement exists, or when it fails, the caller's ``fallback`` (the old constan
 
 The sweep is the grid sweep of :func:`pyutilz.dev.benchmarking.sweep_backend_grid` with host-only variants, so every form is timed on the same inputs and a form whose output differs from the
 reference's beyond the tolerances is dropped from the cell. The measurement is made by the offline sweep only (``retune_all``, the tuning CLI): ``choose`` never starts a sweep beside the caller's own threads, which would bias the crossover being measured. The cache entry is keyed by the machine fingerprint and by the code of the forms; this module adds the logical and physical CPU counts and
-the thread counts of the BLAS libraries to the salt, so a change of the BLAS thread pool or of the SMT setting re-tunes. The salt is computed once, when the route is
-registered: a pool that is resized later in the same process (``threadpoolctl.threadpool_limits``) keeps the route measured for the size at registration.
+the configured thread limits (numba, ``OMP_NUM_THREADS`` and the like) to the salt, so a change of those or of the SMT setting re-tunes. The libraries that happen to be loaded are no part of it: they
+depend on what was imported first, and the tuning CLI and the application would get different keys. The salt is computed once, when the route is registered.
 """
 
 from __future__ import annotations
 
 import logging
+import os
 import threading
 import zlib
 from collections.abc import Callable, Mapping, Sequence
@@ -53,8 +54,6 @@ def host_signature() -> "dict[str, Any]":
     """The facts of this machine the crossover of two host forms depends on: logical and physical CPU counts, and the thread count of every BLAS / OpenMP library loaded.
 
     A fact that cannot be read is ``None`` (or an empty list), never an error: the signature only feeds the salt of the cache entry."""
-    import os
-
     logical = os.cpu_count()
     physical: "Optional[int]" = None
     try:
@@ -71,10 +70,19 @@ def host_signature() -> "dict[str, Any]":
     return {"logical": logical, "physical": physical, "libraries": libraries}
 
 
+#: The variables by which the thread pools are sized before they start.
+_THREAD_LIMIT_VARIABLES = ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "NUMBA_NUM_THREADS")
+
+
+def _thread_limits() -> "list[str]":
+    """The configured thread limits, which do not depend on what has been imported."""
+    return [f"{name}={os.environ.get(name, '').strip()}" for name in _THREAD_LIMIT_VARIABLES]
+
+
 def signature_salt(salt: int = 0) -> int:
-    """``salt`` combined with the host signature into one non-negative integer below ``2**31``: a different SMT layout or BLAS thread pool gives a different salt, so the stored choice is stale."""
+    """``salt`` combined with the host signature into one non-negative integer below ``2**31``: a different SMT layout or thread limit gives a different salt, so the stored choice is stale."""
     sig = host_signature()
-    return zlib.crc32(repr((int(salt), sig["logical"], sig["physical"], sig["libraries"])).encode("utf-8")) & 0x7FFFFFFF
+    return zlib.crc32(repr((int(salt), sig["logical"], sig["physical"], _thread_limits())).encode("utf-8")) & 0x7FFFFFFF
 
 
 _SEEN_MAX = 1024

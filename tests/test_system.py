@@ -291,7 +291,7 @@ class TestSystemUtilities:
         result = get_libs_versions("pytest")
         assert isinstance(result, dict)
         # May be empty for built-in modules without __version__
-        assert len(result) >= 0
+        assert result["pytest"] == pytest.__version__
 
     def test_get_libs_versions_single(self):
         """Test with single library"""
