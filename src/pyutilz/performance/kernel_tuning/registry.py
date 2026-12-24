@@ -86,15 +86,9 @@ class TunerSpec:
     """Environment variable key for a one-shot override (e.g. 'MLFRAME_FE_BACKEND').
     The value selects the variant/decision directly, bypassing the cache."""
 
-    max_dims: Optional[dict[str, int]] = None
-    """Upper-bound dims for practical tuning. Sweep stops if any axis exceeds
-    its bound (e.g. {'n_max': 1_000_000}), sparing huge benchmarks. Use to
-    cap grid-search explosion."""
-
     equiv_tol: Optional[dict[str, float]] = None
-    """Tolerance for numerical equivalence when comparing variants. Keys are
-    metrics (e.g. 'max_abs_diff', 'rel_error'). If set, conflicting regions
-    are rejected + warned, never silently substituted."""
+    """Tolerance for numerical equivalence when comparing variants: ``{"max_abs_diff": x}``, the one metric
+    that is checked. If set, conflicting regions are rejected + warned, never silently substituted."""
 
     gpu_capable: bool = False
     """Whether this kernel has GPU variants and residency matters. If True,
@@ -362,6 +356,12 @@ def _wants_grid_placements(kwargs: dict) -> bool:
     return importlib.util.find_spec("cupy") is not None
 
 
+def _defining_module(spec: "TunerSpec") -> str:
+    """The module of the first variant of ``spec`` (of its tuner when it lists none)."""
+    functions = tuple(spec.variant_fns or ()) or (spec.tuner,)
+    return str(getattr(functions[0], "__module__", None))
+
+
 def kernel_tuner(**kwargs) -> "TunerSpec":
     """Build + register a TunerSpec. Call it directly at a consumer module's
     top level (pyutilz is a hard dependency, so no defensive try/except is
@@ -389,6 +389,9 @@ def kernel_tuner(**kwargs) -> "TunerSpec":
     if "residencies" not in kwargs and _wants_grid_placements(kwargs):
         kwargs["tuner"] = _placed_grid_tuner(kwargs["tuner"])
         kwargs["residencies"] = _GRID_PLACEMENTS
+    unknown = sorted(set(kwargs.get("equiv_tol") or ()) - {"max_abs_diff"})
+    if unknown:
+        raise ValueError(f"kernel_tuner: equiv_tol checks max_abs_diff only, not {', '.join(unknown)}")
     spec = TunerSpec(**kwargs)
     spec.residencies = normalize_scenarios(spec.residencies)
     if len(spec.residencies) > 1 and callable(spec.tuner):
@@ -400,7 +403,11 @@ def kernel_tuner(**kwargs) -> "TunerSpec":
         # consumer subgraph, or two import paths reaching the same module) re-runs the decorator with an equivalent
         # spec. Overwrite -- it is the same kernel. Raising here would break every consumer imported after the
         # re-registration (e.g. the whole MRMR/RFECV path once the feature_selection.filters subgraph is re-imported).
-        logger.debug("kernel_tuner: re-registering %s (module re-import); overwriting prior spec", spec.kernel_name)
+        before, now = _defining_module(_REGISTRY[spec.kernel_name]), _defining_module(spec)
+        if before != now:  # two kernels under one name share one cache entry, and each tunes over the other's
+            logger.warning("kernel_tuner: %s is registered by %s and by %s; the later one replaces the earlier", spec.kernel_name, before, now)
+        else:
+            logger.debug("kernel_tuner: re-registering %s (module re-import); overwriting prior spec", spec.kernel_name)
     _REGISTRY[spec.kernel_name] = spec
     return spec
 
@@ -505,7 +512,7 @@ def retune_all(
             existing tuning before measuring).
 
     Returns:
-        {kernel_name: n_regions_tuned, ...}
+        {(gpu_model, kernel_name): n_regions_tuned, ...}, where ``gpu_model`` is "cpu" for a kernel without GPU variants.
 
     Side effects:
         - Calls discover_tuners (repopulates registry WITHOUT clearing it first --

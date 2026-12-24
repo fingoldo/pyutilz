@@ -900,19 +900,6 @@ def _async_sweep_idle_max_wait() -> float:
     return max(0.0, env_number("PYUTILZ_KERNEL_SWEEP_IDLE_MAX_WAIT", 120.0, minimum=-math.inf))
 
 
-def _async_sweep_hw_busy() -> bool:
-    """True iff the CPU or GPU is busy enough that an async sweep should defer (so we only ever
-    benchmark on idle hardware -- a contended sweep both taxes the caller and records contended
-    timings as this host's optimum). Delegates to the shared ``benchmark.hardware_busy`` (CPU via
-    psutil, GPU via GPUtil, threshold ``PYUTILZ_KERNEL_SWEEP_HW_BUSY`` default 0.40). Never trips on
-    hardware it cannot measure (no psutil / no GPU)."""
-    try:
-        from ..benchmark import hardware_busy
-        return hardware_busy()
-    except Exception as e:
-        logger.warning("hardware_busy() probe failed (%s), treating hardware as idle", e)
-        return False
-
 # Process-scoped "tuned this run" guard, keyed on (kernel_name, cache_path), so
 # get_or_tune sweeps at most once per kernel per process (tests that switch
 # PYUTILZ_KERNEL_CACHE_DIR get a different path -> a fresh re-tune).

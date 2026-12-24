@@ -94,7 +94,6 @@ from .cache_base import (
     _INVALIDATION_LOGGED_THIS_PROCESS,
     _NO_CODE_VERSION,
     _TUNED_THIS_PROCESS,
-    _async_sweep_hw_busy,
     _async_sweep_idle_max_wait,
     _async_sweep_start_delay,
     _build_provenance,

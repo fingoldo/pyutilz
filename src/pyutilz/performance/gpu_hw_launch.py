@@ -232,13 +232,15 @@ def numba_opt_in_dynamic_shared(dispatcher: object, dyn_smem: int) -> bool:
 def numba_launchable_with_shared(dispatcher: Any, args: tuple, dyn_smem: int) -> Any:
     """The numba ``@cuda.jit`` kernel to launch on ``args`` with ``dyn_smem`` bytes of dynamic shared memory, or ``None`` when the CURRENT device cannot give them.
 
-    Within the default (non-opt-in) limit that is ``dispatcher`` itself. Above it the kernel's dynamic shared-memory cap must be raised on a compiled function, so
+    Within the default (non-opt-in) limit that is ``dispatcher`` itself. The limit counts the static shared memory of the kernel too, which is known for what has been
+    compiled already; specialize a kernel with static shared arrays before asking. Above it the kernel's dynamic shared-memory cap must be raised on a compiled function, so
     the dispatcher is specialized for the types of ``args`` (numba compiles and caches it once per type tuple) and the cap of that specialization is raised; the
     caller launches the returned specialization with the same arguments."""
     props = device_props()
     if not props:
         return None
-    if int(dyn_smem) <= int(props["shared_per_block"]):
+    static = max((_kernel_static_shared(_NumbaCufunc(kern._codelibrary.get_cufunc())) for kern in getattr(dispatcher, "overloads", {}).values()), default=0)
+    if int(dyn_smem) + static <= int(props["shared_per_block"]):
         return dispatcher
     if int(dyn_smem) > int(props.get("shared_per_block_optin", props["shared_per_block"])):
         return None

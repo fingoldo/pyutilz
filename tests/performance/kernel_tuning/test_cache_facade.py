@@ -29,7 +29,7 @@ def test_facade_reexports_public_and_test_referenced_symbols():
         "gpu_capability_summary", "_pid_alive", "_kernel_dir", "_build_provenance",
         "provenance_changed", "_TUNED_THIS_PROCESS", "_DEFAULT_HOOKS",
         "_DEFAULT_INSTANCE", "_DEFAULT_CACHE", "_AXIS_SUFFIXES", "_region_matches",
-        "_async_sweep_hw_busy", "_async_sweep_start_delay", "threading",
+        "_async_sweep_start_delay", "threading",
     ):
         assert hasattr(ktc, name), f"facade missing {name!r}"
 

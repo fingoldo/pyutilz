@@ -7,6 +7,7 @@ import os
 from unittest import mock
 
 import pytest
+from pyutilz.performance.kernel_tuning.benchmark import hardware_busy
 
 from pyutilz.performance.kernel_tuning import cache as ktc
 
@@ -572,28 +573,28 @@ class TestAsyncSweepHwBusyGate:
     def test_busy_gpu_defers(self, monkeypatch):
         self._reset()
         self._patch(monkeypatch, gpu_load=0.95, cpu_pct=1.0)
-        assert ktc._async_sweep_hw_busy() is True
+        assert hardware_busy() is True
 
     def test_busy_cpu_defers(self, monkeypatch):
         self._reset()
         self._patch(monkeypatch, gpu_load=0.02, cpu_pct=80.0)
-        assert ktc._async_sweep_hw_busy() is True
+        assert hardware_busy() is True
 
     def test_idle_hw_proceeds(self, monkeypatch):
         self._reset()
         self._patch(monkeypatch, gpu_load=0.02, cpu_pct=5.0)
-        assert ktc._async_sweep_hw_busy() is False
+        assert hardware_busy() is False
 
     def test_no_deps_does_not_defer(self, monkeypatch):
         self._reset()
         self._patch(monkeypatch, gpu_load=None, cpu_pct=None)  # both imports raise
-        assert ktc._async_sweep_hw_busy() is False
+        assert hardware_busy() is False
 
     def test_threshold_above_one_disables_gate(self, monkeypatch):
         self._reset()
         self._patch(monkeypatch, gpu_load=0.99, cpu_pct=99.0)
         monkeypatch.setenv("PYUTILZ_KERNEL_SWEEP_HW_BUSY", "2.0")
-        assert ktc._async_sweep_hw_busy() is False
+        assert hardware_busy() is False
 
     def test_verdict_is_ttl_cached(self, monkeypatch):
         from pyutilz.performance.kernel_tuning import benchmark as bm
@@ -602,10 +603,10 @@ class TestAsyncSweepHwBusyGate:
         # own poll between _reset() and the first call, so the first call is not guaranteed to poll the mock.
         monkeypatch.setattr(bm, "_HW_BUSY_CACHE", None)
         gpu_mod, _ = self._patch(monkeypatch, gpu_load=0.95, cpu_pct=1.0, ttl_zero=False)
-        assert ktc._async_sweep_hw_busy() is True
+        assert hardware_busy() is True
         polls_after_first = gpu_mod.getGPUs.call_count
         # A second call within the TTL must NOT re-poll GPUtil: the count stays where the first call left it.
-        assert ktc._async_sweep_hw_busy() is True
+        assert hardware_busy() is True
         assert gpu_mod.getGPUs.call_count == polls_after_first
 
     def test_start_delay_env(self, monkeypatch):

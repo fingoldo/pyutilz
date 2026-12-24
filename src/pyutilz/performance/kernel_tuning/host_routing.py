@@ -7,7 +7,8 @@ measurement exists, or when it fails, the caller's ``fallback`` (the old constan
 
 The sweep is the grid sweep of :func:`pyutilz.dev.benchmarking.sweep_backend_grid` with host-only variants, so every form is timed on the same inputs and a form whose output differs from the
 reference's beyond the tolerances is dropped from the cell. The measurement is made by the offline sweep only (``retune_all``, the tuning CLI): ``choose`` never starts a sweep beside the caller's own threads, which would bias the crossover being measured. The cache entry is keyed by the machine fingerprint and by the code of the forms; this module adds the logical and physical CPU counts and
-the thread counts of the BLAS libraries to the salt, so a change of the BLAS thread pool or of the SMT setting re-tunes.
+the thread counts of the BLAS libraries to the salt, so a change of the BLAS thread pool or of the SMT setting re-tunes. The salt is computed once, when the route is
+registered: a pool that is resized later in the same process (``threadpoolctl.threadpool_limits``) keeps the route measured for the size at registration.
 """
 
 from __future__ import annotations
