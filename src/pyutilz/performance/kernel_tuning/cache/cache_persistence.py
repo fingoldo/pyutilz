@@ -293,7 +293,8 @@ class _CachePersistenceMixin(_CacheState):
         lock). Filename: ``<code_version>.<salt>.<pid>.<ts>.<rand>.json`` so every
         write is unique and prior tunings are never overwritten (a reader picks
         the newest). Best-effort remote write-through happens AFTER the local
-        write and OUTSIDE any lock (D9), so a hung S3 never stalls the local save.
+        write; a caller that holds the cache lock passes ``remote=False`` and calls
+        :meth:`_write_remote` once it has let go of it, so a slow store stalls nobody.
         """
         if self._in_memory or self._path is None:
             return
@@ -315,11 +316,26 @@ class _CachePersistenceMixin(_CacheState):
         if self._atomic_write_json(final_path, record):
             logger.info("kernel_tuning_cache: saved %s", final_path)
             self._gc_kernel_dir(kdir)
-        # Remote write-through OUTSIDE any lock (D9): one immutable object per
-        # (fp, kernel) -- last writer wins remotely, race-free, fire-and-forget.
-        if remote and self._remote is not None:
+        if remote:
+            self._write_remote()
+
+    def _write_remote(self, exclude: Optional[str] = None) -> None:
+        """Merge the local kernels into the shared object and write it. Call it without the cache lock.
+
+        Nothing is written when the object cannot be read first: the write would drop the kernels that only other machines tuned.
+        """
+        if self._in_memory or self._remote is None:
+            return
+        with self._remote_lock:  # one writer at a time, so that an older view does not land on a newer one
             try:
-                self._remote.write(hw_fingerprint(), self._remote_payload())
+                payload = self._remote_payload(exclude=exclude)
+            except Exception as e:
+                self._log_remote_failure("read (pre-write merge)", e)
+                return
+            try:
+                if self._remote.write(hw_fingerprint(), payload) is False:
+                    self._log_remote_failure("write", OSError("the backend reported a failed write"))
+                    return
                 self._note_remote_success()
             except Exception as e:
                 self._log_remote_failure("write", e)
@@ -336,13 +352,7 @@ class _CachePersistenceMixin(_CacheState):
         process's own _load() ran). Local entries always win over remote ones for the same name.
         """
         kernels = dict((self._loaded or {}).get("kernels", {}) if self._loaded else {})
-        try:
-            remote_data = self._remote.read(hw_fingerprint()) if self._remote is not None else None
-            if self._remote is not None:
-                self._note_remote_success()
-        except Exception as e:
-            self._log_remote_failure("read (pre-write merge)", e)
-            remote_data = None
+        remote_data = self._remote.read(hw_fingerprint()) if self._remote is not None else None
         if remote_data and remote_data.get("schema_version") == SCHEMA_VERSION:
             for name, entry in (remote_data.get("kernels", {}) or {}).items():
                 if name not in kernels and name != exclude and isinstance(entry, dict):  # an evicted one must not come back

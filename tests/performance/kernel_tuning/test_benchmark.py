@@ -47,16 +47,16 @@ class TestHardwareBusy:
         assert bm.hardware_busy(0.1, check_cpu=False, check_gpu=False) is False
 
     def test_a_fresh_verdict_is_reused_within_the_ttl(self, monkeypatch):
-        monkeypatch.setattr(bm, "_HW_BUSY_CACHE", (100.0, 0.5, True))
+        monkeypatch.setattr(bm, "_HW_BUSY_CACHE", (100.0, (0.5, False, False), True))
         clock = [100.0 + bm._HW_BUSY_TTL / 2]
         assert bm.hardware_busy(0.5, check_cpu=False, check_gpu=False, timer=lambda: clock[0]) is True
 
     def test_a_verdict_for_another_threshold_is_not_reused(self, monkeypatch):
-        monkeypatch.setattr(bm, "_HW_BUSY_CACHE", (100.0, 0.9, True))
+        monkeypatch.setattr(bm, "_HW_BUSY_CACHE", (100.0, (0.9, False, False), True))
         assert bm.hardware_busy(0.5, check_cpu=False, check_gpu=False, timer=lambda: 100.0) is False
 
     def test_an_expired_verdict_is_probed_again(self, monkeypatch):
-        monkeypatch.setattr(bm, "_HW_BUSY_CACHE", (100.0, 0.5, True))
+        monkeypatch.setattr(bm, "_HW_BUSY_CACHE", (100.0, (0.5, False, False), True))
         expired = 100.0 + bm._HW_BUSY_TTL + 1.0
         assert bm.hardware_busy(0.5, check_cpu=False, check_gpu=False, timer=lambda: expired) is False
 

@@ -167,12 +167,13 @@ def test_group_gpus_by_model(monkeypatch):
     fake = types.ModuleType("GPUtil")
     fake.getGPUs = lambda: [_G(0, "NVIDIA RTX 4090"), _G(1, "NVIDIA RTX 4090"), _G(2, "Tesla V100")]
     monkeypatch.setitem(sys.modules, "GPUtil", fake)
+    monkeypatch.setattr("pyutilz.system.gpu_dispatch._cuda_ordinals_by_uuid", lambda: None)  # these fake cards have no uuid
     monkeypatch.setattr(reg, "_gpu_compute_capability", lambda device_id: capability[device_id])
     groups = reg._group_gpus_by_model()
     assert len(groups) == 2  # the two identical 4090s collapse into one model
     assert sorted(len(v) for v in groups.values()) == [1, 2]
     assert [0, 1] in [sorted(v) for v in groups.values()]
-    assert set(groups) == {"NVIDIA_89", "Tesla_70"}
+    assert set(groups) == {"NVIDIA_RTX_4090_89", "Tesla_V100_70"}
 
 
 def test_same_name_different_capability_are_different_models(monkeypatch):
@@ -187,6 +188,7 @@ def test_same_name_different_capability_are_different_models(monkeypatch):
     fake = types.ModuleType("GPUtil")
     fake.getGPUs = lambda: [_G(0, "NVIDIA GeForce X"), _G(1, "NVIDIA GeForce X")]
     monkeypatch.setitem(sys.modules, "GPUtil", fake)
+    monkeypatch.setattr("pyutilz.system.gpu_dispatch._cuda_ordinals_by_uuid", lambda: None)  # these fake cards have no uuid
     monkeypatch.setattr(reg, "_gpu_compute_capability", lambda device_id: (6, 1) if device_id == 0 else (7, 5))
     assert len(reg._group_gpus_by_model()) == 2
 
@@ -246,6 +248,7 @@ def test_pick_least_loaded_device(monkeypatch):
     fake = types.ModuleType("GPUtil")
     fake.getGPUs = lambda: [_G(0, 0.7), _G(1, 0.2), _G(2, 0.5)]
     monkeypatch.setitem(sys.modules, "GPUtil", fake)
+    monkeypatch.setattr("pyutilz.system.gpu_dispatch._cuda_ordinals_by_uuid", lambda: None)  # these fake cards have no uuid
     assert reg._pick_least_loaded_device([0, 1, 2], idle_wait_tries=1, idle_wait_sec=0.0) == 1
     assert reg._pick_least_loaded_device([0, 2], idle_wait_tries=1, idle_wait_sec=0.0) == 2  # subset
     fake.getGPUs = lambda: [_G(0, 0.95), _G(1, 0.9)]  # all > 0.8 -> busy

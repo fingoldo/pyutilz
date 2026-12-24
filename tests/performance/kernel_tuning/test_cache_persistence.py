@@ -156,7 +156,7 @@ class TestGarbageCollectionDefaults:
         def _fails(pattern):
             raise PermissionError(13, "denied")
 
-        monkeypatch.setattr(cache_persistence_module._glob, "glob", _fails)
+        monkeypatch.setattr(cache_persistence_module, "_json_files", _fails)
         with caplog.at_level("DEBUG"):
             _Cache()._gc_kernel_dir(str(tmp_path), keep=1)
         assert any(rec.getMessage().endswith("GC skipped: PermissionError: [Errno 13] denied") for rec in caplog.records)

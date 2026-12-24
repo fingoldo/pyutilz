@@ -32,7 +32,6 @@ from .cache_base import (
     _tuned_guard_lock,  # noqa: F401
     cache_path,  # noqa: F401
     host_cache_dir,
-    hw_fingerprint,
     provenance_changed,  # noqa: F401
 )
 from .cache_hooks import LoggerHooks, TuningHooks, _DEFAULT_HOOKS  # noqa: F401 -- (TuningHooks used in annotations)
@@ -136,6 +135,7 @@ class KernelTuningCache(_CachePersistenceMixin, _CacheSweepClaimMixin, _CacheTun
         # tests/system/test_kernel_tuning_cache.py during the first
         # implementation pass).
         self._lock = threading.RLock()
+        self._remote_lock = threading.Lock()
         self._loaded: Optional[dict] = None  # None until first load() call
         # Per-kernel entries read before the full load (``_kernel_entry``) and whether the layout allows that read.
         self._lazy_entries = {}
@@ -171,6 +171,7 @@ class KernelTuningCache(_CachePersistenceMixin, _CacheSweepClaimMixin, _CacheTun
         dead weight and a correctness hazard."""
         state = self.__dict__.copy()
         state["_lock"] = None
+        state["_remote_lock"] = None
         state["_plan_cache"] = {}
         return state
 
@@ -179,6 +180,7 @@ class KernelTuningCache(_CachePersistenceMixin, _CacheSweepClaimMixin, _CacheTun
         empty ``_plan_cache`` (also for instances pickled before that field existed)."""
         self.__dict__.update(state)
         self._lock = threading.RLock()
+        self._remote_lock = threading.Lock()
         self._plan_cache = {}
 
     @classmethod
@@ -239,7 +241,8 @@ class KernelTuningCache(_CachePersistenceMixin, _CacheSweepClaimMixin, _CacheTun
             self._invalidate_plan(kernel_name)
             if hooks is not None:
                 hooks.persist(kernel_name, self._path, len(regions))
-            self._persist_kernel(kernel_name, entry)
+            self._persist_kernel(kernel_name, entry, remote=False)
+        self._write_remote()
 
     def has(self, kernel_name: str) -> bool:
         """True iff a tuning for ``kernel_name`` is present on disk. Reads that kernel's entry only (``_kernel_entry``): a full load scans every kernel directory under the
@@ -411,16 +414,9 @@ class KernelTuningCache(_CachePersistenceMixin, _CacheSweepClaimMixin, _CacheTun
             if present:
                 del loaded["kernels"][kernel_name]
             self._delete_kernel_files(kernel_name)
-            if present:
-                # Refresh the remote object so the eviction propagates (best-effort).
-                if not self._in_memory and self._remote is not None:
-                    try:
-                        self._remote.write(hw_fingerprint(), self._remote_payload(exclude=kernel_name))
-                        self._note_remote_success()
-                    except Exception as e:
-                        self._log_remote_failure("write", e)
-                return True
-            return False
+        if present:
+            self._write_remote(exclude=kernel_name)  # so the eviction propagates (best-effort)
+        return present
 
     # ----- introspection -----
 

@@ -47,6 +47,7 @@ class _CacheState:
     _loaded: Optional[dict]
     _remote: Any  # a remote backend instance (see ..remote.get_remote_backend) or None; duck-typed read/write
     _remote_consecutive_failures: int
+    _remote_lock: Any
     _plan_cache: dict
     _lazy_entries: dict  # per-kernel entries read before the full load
     _lazy_layout: Optional[bool]  # whether the layout allows that read (None: not checked yet)
@@ -64,6 +65,9 @@ class _CacheState:
             """Removes every on-disk tuning file of one kernel (best-effort; no-op for in-memory caches)."""
             ...
 
+        def _write_remote(self, exclude: Optional[str] = ...) -> None:
+            """Merges the local kernels into the shared object and writes it."""
+            ...
         def _remote_payload(self, exclude: Optional[str] = ...) -> dict:
             """Assembles the monolithic all-kernels payload for the remote store, merging in peer-only kernels."""
             ...

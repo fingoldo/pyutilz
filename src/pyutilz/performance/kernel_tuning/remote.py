@@ -8,7 +8,7 @@ tunes writes-through so peers with identical HW reuse the measurement.
 The backend is pluggable (``RemoteBackend`` ABC). ``S3Backend`` is the default,
 selected via ``PYUTILZ_KERNEL_REMOTE=s3://bucket/prefix``; boto3 is imported
 lazily so it is not a hard dependency. Any backend error degrades silently to
-local-only (logged at debug) -- a flaky network never breaks dispatch.
+local-only with a warning -- a flaky network never breaks dispatch.
 """
 from __future__ import annotations
 
@@ -81,17 +81,26 @@ class S3Backend(RemoteBackend):
         return self._client
 
     def read(self, fingerprint: str) -> Optional[dict]:
-        """Fetch and JSON-decode the object for ``fingerprint``; return None on any miss/error (client unavailable, missing key, network, parse failure)."""
+        """Fetch and JSON-decode the object for ``fingerprint``; None when there is none (no client, no such key, not JSON).
+
+        Any other failure raises: a caller that took it for "no object" would overwrite what the other machines stored.
+        """
         client = self._get_client()
         if client is None:
             return None
-        try:
-            from pyutilz.core import jsonlib
+        from pyutilz.core import jsonlib
 
+        try:
             obj = client.get_object(Bucket=self.bucket, Key=self._key(fingerprint))
-            return jsonlib.loads(obj["Body"].read())  # type: ignore[no-any-return]  # loads returns Any by design (arbitrary JSON)
-        except Exception as e:  # NoSuchKey, network, parse -- all degrade to miss
-            logger.warning("S3Backend.read(%s) miss/error: %s", fingerprint, e)
+            body = obj["Body"].read()
+        except Exception as e:
+            if _is_missing_key(e):
+                return None
+            raise
+        try:
+            return jsonlib.loads(body)  # type: ignore[no-any-return]  # loads returns Any by design (arbitrary JSON)
+        except ValueError as e:  # a broken object is as good as none, and the next write replaces it
+            logger.warning("S3Backend.read(%s): the object is not JSON: %s", fingerprint, e)
             return None
 
     def write(self, fingerprint: str, payload: dict) -> bool:
@@ -112,6 +121,13 @@ class S3Backend(RemoteBackend):
         except Exception as e:
             logger.warning("S3Backend.write(%s) error: %s", fingerprint, e)
             return False
+
+
+def _is_missing_key(error: Exception) -> bool:
+    """Whether ``error`` is what boto3 raises for a key that does not exist."""
+    response = getattr(error, "response", None)
+    code = response.get("Error", {}).get("Code") if isinstance(response, dict) else None
+    return code in ("NoSuchKey", "404") or type(error).__name__ == "NoSuchKey"
 
 
 def get_remote_backend(spec: Optional[str] = None) -> Optional[RemoteBackend]:
