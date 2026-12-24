@@ -74,9 +74,9 @@ def read_timezoned_ts(inp: str) -> str:
 
 def datetime_to_unix_ts(dt: datetime) -> int:
     """Converts a naive datetime (treated as UTC) into a whole-second Unix timestamp."""
-    from datetime import datetime
+    from datetime import datetime, timedelta
 
-    return int((dt - datetime(1970, 1, 1)).total_seconds())  # noqa: DTZ001 -- epoch reference must stay naive to match `dt`, which is documented/treated as a naive-UTC datetime
+    return (dt - datetime(1970, 1, 1)) // timedelta(seconds=1)  # floor, so that moments before 1970 are not a second late; noqa keeps the reference naive: DTZ001  # noqa: DTZ001 -- epoch reference must stay naive to match `dt`, which is documented/treated as a naive-UTC datetime
 
 
 def get_utc_unix_ts_seconds() -> int:

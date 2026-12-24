@@ -4,7 +4,7 @@ Jupyter notebook initialization utilities
 import logging
 import os
 import sys
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 import psutil
 
@@ -168,7 +168,9 @@ def load_jupyter_extensions_minimal() -> None:
     except Exception as e:
         print(f"[!] Failed to load autoreload: {e}")
 
-def init_notebook(include_imports: bool = True, inject_globals: bool = False, use_simple_extensions: bool = True) -> Dict[str, Any]:
+def init_notebook(
+    include_imports: bool = True, inject_globals: bool = False, use_simple_extensions: bool = True, namespace: Optional[Dict[str, Any]] = None
+) -> Dict[str, Any]:
     """
     Complete notebook initialization
 
@@ -176,6 +178,7 @@ def init_notebook(include_imports: bool = True, inject_globals: bool = False, us
         include_imports: Whether to import common packages
         inject_globals: Whether to inject packages into global namespace
         use_simple_extensions: Use simple extension loading method
+        namespace: Where ``inject_globals`` puts the packages; by default the globals of the caller
 
     Returns:
         dict: Dictionary of imported packages if include_imports=True
@@ -201,7 +204,7 @@ def init_notebook(include_imports: bool = True, inject_globals: bool = False, us
                 frame = _this_frame.f_back if _this_frame is not None else None
                 if frame is None:
                     raise RuntimeError("no caller frame available")
-                frame.f_globals.update(packages)
+                (frame.f_globals if namespace is None else namespace).update(packages)
                 print("[*] Packages injected into global namespace")
             except Exception as e:
                 # Bind and report the reason, like every other handler in this module: a bare
@@ -218,7 +221,7 @@ def init_notebook(include_imports: bool = True, inject_globals: bool = False, us
 # For %run -m compatibility
 def main() -> Dict[str, Any]:
     """Main function for command-line execution"""
-    packages = init_notebook(include_imports=True, inject_globals=True)
+    packages = init_notebook(include_imports=True, inject_globals=True, namespace=sys._getframe(1).f_globals)  # of whoever called main()
     return packages
 
 if __name__ == "__main__":

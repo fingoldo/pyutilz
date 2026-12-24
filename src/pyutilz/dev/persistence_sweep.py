@@ -95,7 +95,7 @@ def written_files(roots: Iterable[Any], suffixes: Sequence[str] = TEXT_FILE_SUFF
     out: List[Path] = []
     for root in roots:
         path = Path(root)
-        if path.is_file():
+        if path.is_file() and path.suffix.lower() in suffixes:
             out.append(path)
         elif path.is_dir():
             out.extend(p for p in iter_files_pruned(path) if p.suffix.lower() in suffixes)
@@ -134,7 +134,7 @@ def file_sentinel_locations(sentinels: Mapping[str, str], files: Iterable[Any]) 
         if whole is not None:
             haystacks.append(whole)
         else:
-            decoded = [d for d in (_decoded_json(line) for line in raw.splitlines()) if d is not None]
+            decoded = [d for d in (_decoded_json(line) for line in raw.split("\n")) if d is not None]
             if decoded:
                 haystacks.append("\n".join(decoded))
         for name, sentinel in sentinels.items():
@@ -154,7 +154,7 @@ def jsonl_records(path: Any) -> List[Dict[str, Any]]:
     p = Path(path)
     if not p.exists():
         return []
-    return [jsonlib.loads(line) for line in p.read_text(encoding="utf-8").splitlines() if line.strip()]
+    return [jsonlib.loads(line) for line in p.read_text(encoding="utf-8").split("\n") if line.strip()]
 
 
 def _walk_values(obj: Any, field: str) -> List[Any]:

@@ -4,6 +4,7 @@ Split out of the historical flat ``pyutilz.core.pythonlib`` module; re-exported 
 package ``__init__`` to preserve the public import surface.
 """
 
+import re
 from typing import Iterable, List, Optional, Union
 
 from ._common import importlib, logger, subprocess, sys
@@ -48,7 +49,10 @@ def ensure_installed(packages: Union[str, Iterable[str]], sep: str = " ") -> Non
     iterable of names. Known import-name/package-name mismatches (e.g. scikit-learn/sklearn)
     are resolved before checking. Installation failures are logged, not raised.
     """
-    known_abbreviations = {"scikit-learn": "sklearn", "imbalanced-learn": "imblearn"}
+    known_abbreviations = {
+        "scikit-learn": "sklearn", "imbalanced-learn": "imblearn", "pillow": "PIL", "pyyaml": "yaml", "beautifulsoup4": "bs4",
+        "opencv-python": "cv2", "opencv-python-headless": "cv2", "python-dateutil": "dateutil",
+    }
     if packages:
         if isinstance(packages, str):
             if sep in packages:
@@ -58,7 +62,8 @@ def ensure_installed(packages: Union[str, Iterable[str]], sep: str = " ") -> Non
         missing_packages = []
         unchecked_packages: List[str] = []
         for pkg in packages:
-            import_name = known_abbreviations.get(pkg, pkg)
+            name = re.split(r"[<>=!~\[;\s]", pkg.strip(), maxsplit=1)[0]  # without the version and the extras
+            import_name = known_abbreviations.get(name.lower(), name.replace("-", "_"))
             present = _package_present(import_name)
             if present is None:
                 unchecked_packages.append(pkg)

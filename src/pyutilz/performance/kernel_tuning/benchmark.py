@@ -48,7 +48,7 @@ logger = logging.getLogger(__name__)
 # while still deferring under a real concurrent fit. Env-overridable; > 1 disables.
 DEFAULT_HW_BUSY_THRESHOLD = 0.40
 
-_HW_BUSY_CACHE: "Optional[tuple[float, float, bool]]" = None  # (sampled_at, threshold, busy)
+_HW_BUSY_CACHE: "Optional[tuple[float, tuple[float, bool, bool], bool]]" = None  # (sampled_at, (threshold, check_cpu, check_gpu), busy)
 _HW_BUSY_LOCK = threading.Lock()
 _HW_BUSY_TTL = 1.0
 
@@ -75,11 +75,11 @@ def hardware_busy(threshold: Optional[float] = None, *, check_cpu: bool = True, 
     global _HW_BUSY_CACHE
     now = timer()
     cached = _HW_BUSY_CACHE
-    if cached is not None and cached[1] == thr and (now - cached[0]) < _HW_BUSY_TTL:
+    if cached is not None and cached[1] == (thr, check_cpu, check_gpu) and (now - cached[0]) < _HW_BUSY_TTL:
         return cached[2]
     with _HW_BUSY_LOCK:
         cached = _HW_BUSY_CACHE
-        if cached is not None and cached[1] == thr and (timer() - cached[0]) < _HW_BUSY_TTL:
+        if cached is not None and cached[1] == (thr, check_cpu, check_gpu) and (timer() - cached[0]) < _HW_BUSY_TTL:
             return cached[2]
         busy = False
         if check_gpu:
@@ -98,7 +98,7 @@ def hardware_busy(threshold: Optional[float] = None, *, check_cpu: bool = True, 
                 busy = (psutil.cpu_percent(interval=0.1) / 100.0) > thr
             except (ImportError, OSError, RuntimeError, ValueError):
                 pass  # no psutil / poll failed -> cannot tell, don't trip
-        _HW_BUSY_CACHE = (timer(), thr, busy)
+        _HW_BUSY_CACHE = (timer(), (thr, check_cpu, check_gpu), busy)
         return busy
 
 
@@ -253,20 +253,34 @@ def time_backend(
             timed(fn, _prebuild_inputs(make_inputs, n_iters, fresh_inputs_per_call), samples)
             return _median_ms(samples)
 
-        # Pre-build every thread's inputs (host-side) before starting, so the timed region is purely
-        # ``fn`` -- including, for a GPU backend, its own H2D upload of the fresh buffer.
-        per_thread_inputs = [_prebuild_inputs(make_inputs, n_iters, fresh_inputs_per_call) for _ in range(concurrency)]
-        results: list[list[float]] = [[] for _ in range(concurrency)]
-        threads = [threading.Thread(target=timed, args=(fn, per_thread_inputs[i], results[i])) for i in range(concurrency)]
-        for t in threads:
-            t.start()
-        for t in threads:
-            t.join()
-        flat = [s for r in results for s in r]
-        return _median_ms(flat)
+        return _median_ms(_timed_on_threads(timed, fn, make_inputs, concurrency, n_iters, fresh_inputs_per_call))
     except Exception:
         logger.warning("time_backend: %r raised during timed run -- treating as inf (excluded from this sweep).", fn, exc_info=True)
         return float("inf")
+
+
+def _timed_on_threads(timed: Callable, fn: Callable, make_inputs: Callable[[], Sequence], concurrency: int, n_iters: int, fresh_inputs_per_call: bool) -> list[float]:
+    """Time ``fn`` on ``concurrency`` threads at once and pool the samples; the first thread's error is raised."""
+    # Pre-build every thread's inputs (host-side) before starting, so the timed region is purely
+    # ``fn`` -- including, for a GPU backend, its own H2D upload of the fresh buffer.
+    per_thread_inputs = [_prebuild_inputs(make_inputs, n_iters, fresh_inputs_per_call) for _ in range(concurrency)]
+    results: list[list[float]] = [[] for _ in range(concurrency)]
+    errors: list = []
+
+    def run(i: int) -> None:
+        try:
+            timed(fn, per_thread_inputs[i], results[i])
+        except Exception as e:  # raised again below: a backend that fails on some threads must not be ranked on the others
+            errors.append(e)
+
+    threads = [threading.Thread(target=run, args=(i,)) for i in range(concurrency)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    if errors:
+        raise errors[0]
+    return [s for r in results for s in r]
 
 
 def _prebuild_inputs(make_inputs: Callable[[], Sequence], count: int, fresh_inputs_per_call: bool) -> list:

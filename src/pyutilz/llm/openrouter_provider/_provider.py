@@ -201,6 +201,8 @@ class OpenRouterProvider(OpenRouterAccountingMixin, OpenRouterEndpointsMixin, Op
         super().__init__(api_key=resolved_key, model=model, max_concurrent=max_concurrent)
 
         self._provider_order = own["provider_order"]
+        if isinstance(own["provider_ignore"], str):  # one name, not its letters
+            own["provider_ignore"] = (own["provider_ignore"],)
         self._provider_ignore = own["provider_ignore"]
         self._provider_sort = provider_sort
         self._provider_allow_fallbacks = provider_allow_fallbacks

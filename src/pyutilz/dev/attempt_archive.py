@@ -253,7 +253,7 @@ class JsonlAttemptSink:
         """Every attempt written so far, oldest first."""
         if not self.path.exists():
             return []
-        return [jsonlib.loads(line) for line in self.path.read_text(encoding="utf-8").splitlines() if line.strip()]
+        return [jsonlib.loads(line) for line in self.path.read_text(encoding="utf-8").split("\n") if line.strip()]
 
 
 def _json_line(record: Dict[str, Any]) -> str:

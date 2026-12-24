@@ -37,7 +37,7 @@ _DEFAULT_PORTS = {"http": 80, "https": 443}
 _KEY_HEADER_RE = re.compile(r"(?i)(?<!idempotency)(?<!websocket)[-_]key\Z")
 
 
-def require_http_url(url: str, allowed_schemes: FrozenSet[str] = ALLOWED_SCHEMES) -> str:
+def require_http_url(url: str, allowed_schemes: Union[FrozenSet[str], str] = ALLOWED_SCHEMES) -> str:
     """Return ``url`` unchanged when its scheme is in ``allowed_schemes`` (default http/https),
     else raise :class:`UnsafeURLError`.
 
@@ -46,6 +46,8 @@ def require_http_url(url: str, allowed_schemes: FrozenSet[str] = ALLOWED_SCHEMES
     would reject it later with a message naming urllib rather than the caller) all resolve to the
     same verdict here.
     """
+    if isinstance(allowed_schemes, str):  # ("https") is a string: "http" would be found inside it
+        allowed_schemes = frozenset((allowed_schemes,))
     parsed = urllib.parse.urlsplit(url.strip())
     scheme = parsed.scheme.lower()
     if scheme not in allowed_schemes:
