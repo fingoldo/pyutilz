@@ -15,10 +15,8 @@ Mechanism: find every module-level ``name = {}``/``dict()``/``OrderedDict()`` (o
 equivalent). If the same module also contains an INSERT site for that name
 (``name[...] = ...``, ``name.update(``, or ``name.setdefault(``), require evidence of a bound or
 cleanup path scoped to that specific name: a removal site (``name.pop(``, ``del name[``,
-``name.popitem(``) OR a module-wide freshness/size-cap signal (``ttl``/``freshness``/``expir``/
-``max_age``/``_MAX_SIZE``/``MAXSIZE`` -- case-insensitive, deliberately coarse since a size-cap
-constant declared next to the dict, not literally inside the same function, still counts).
-Flag if neither exists.
+``name.popitem(``) or a comparison with ``len(name)``. A time to live does not count: it limits
+the age of an entry, not the number of entries. Flag if neither exists.
 
 FP risk (confirmed by running this against the current codebase before finalizing): pure
 registration registries (``code_audit.registry._SCANNERS``, ``kernel_tuning.registry._REGISTRY``)
@@ -44,14 +42,15 @@ import pyutilz
 _REPO_ROOT = Path(pyutilz.__file__).resolve().parents[2]
 _SRC_DIR = Path(pyutilz.__file__).resolve().parent
 
-_FRESHNESS_RE = re.compile(r"ttl|freshness|expir|max_age|_max_size|maxsize", re.IGNORECASE)
-
 # "path/to/file.py:name" -> reason this dict's insert-only shape is safe (bounded key space by
 # construction, not unbounded runtime/user input).
 _PERMITTED_UNBOUNDED_DICTS: dict[str, str] = {
     "src/pyutilz/performance/kernel_tuning/registry.py:_REGISTRY": "tuner-spec registry "
     "populated by register_tuner_spec() at module discovery time -- key space is 'number of "
     "kernel-tuning modules', not runtime/user-driven input.",
+    "src/pyutilz/llm/_anthropic_request.py:_LEARNED_THINKING_MODE": "one entry per model name that the API has answered about",
+    "src/pyutilz/llm/openrouter_speech.py:_catalogue_cache": "one entry per base URL the program is configured with",
+    "src/pyutilz/performance/gpu_hw_launch.py:_PROPS_BY_ID": "one entry per CUDA device of the machine",
 }
 
 
@@ -91,9 +90,8 @@ def _has_insert_site(src: str, name: str) -> bool:
 def _has_removal_or_bound_evidence(src: str, name: str) -> bool:
     esc = re.escape(name)
     removal = re.compile(rf"\b{esc}\.pop\(|\bdel\s+{esc}\s*\[|\b{esc}\.popitem\(|\b{esc}\.move_to_end\(")
-    if removal.search(src):
-        return True
-    return bool(_FRESHNESS_RE.search(src))
+    size_check = re.compile(rf"\blen\(\s*{esc}\s*\)\s*[<>=]")
+    return bool(removal.search(src) or size_check.search(src))
 
 
 def _find_unbounded_dict_caches(root: Path) -> list[str]:
