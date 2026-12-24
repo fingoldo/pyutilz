@@ -61,7 +61,7 @@ def _remove_stale_mem_map_dirs() -> None:
     for name in os.listdir(root):
         pid = name[len(_MEM_MAP_PREFIX) :].split("_")[0] if name.startswith(_MEM_MAP_PREFIX) else ""
         if pid.isdigit() and not psutil.pid_exists(int(pid)):
-            shutil.rmtree(os.path.join(root, name), ignore_errors=True)
+            shutil.rmtree(os.path.join(root, name), ignore_errors=True)  # tmp-path-ok: a name that os.listdir returned, nothing is created under it
 
 
 @atexit.register
