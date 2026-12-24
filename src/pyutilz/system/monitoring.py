@@ -16,6 +16,7 @@ logger = logging.getLogger(__name__)
 
 
 import time
+import asyncio
 import atexit
 import random
 import functools
@@ -25,6 +26,8 @@ from functools import wraps
 from datetime import datetime
 from timeit import default_timer as timer
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
+
+from pyutilz.core._function_kinds import is_coroutine_function, name_of, refuse_generator
 
 # requests lives under pyutilz's optional [web] extra -- a plain module-level `import requests`
 # forced ANY use of pyutilz.system.monitoring (even functions that never touch job-completion
@@ -441,6 +444,29 @@ def monitored(
 # TIMEOUTS & DURATIONS LOGGING
 # ----------------------------------------------------------------------------------------------------------------------------
 
+def _cancelled_at_timeout(func: Callable[..., Any], timeout: float, report_actual_duration: bool) -> Callable[..., Any]:
+    """:func:`timeout_wrapper` for a coroutine function: the call is cancelled at the timeout."""
+    name = name_of(func)
+
+    @wraps(func)
+    async def wrapper(*args: Any, **kwargs: Any) -> Any:
+        """Await ``func``; None (logged) on timeout or exception."""
+        start_ts = time.time()
+        try:
+            result = await asyncio.wait_for(func(*args, **kwargs), timeout)
+        except asyncio.TimeoutError:
+            logger.error("%s timed out after %ss at %s", name, timeout, datetime.now())  # noqa: DTZ005 -- local wall-clock time, for a person
+            return None
+        except Exception as e:
+            logger.error("%s failed", name, exc_info=(type(e), e, e.__traceback__))
+            return None
+        if report_actual_duration:
+            logger.info("%s took %.2f s.", name, time.time() - start_ts)
+        return result
+
+    return wrapper
+
+
 def timeout_wrapper(timeout: float = API_TIMEOUT_SEC, report_actual_duration: bool = False) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
     """Decorator to enforce a timeout on function execution.
 
@@ -458,6 +484,11 @@ def timeout_wrapper(timeout: float = API_TIMEOUT_SEC, report_actual_duration: bo
     """
     def decorator(func: Callable[..., Any]) -> Callable[..., Any]:
         """Wraps func so each call runs on its own timed daemon thread and is aborted (logged) past the timeout."""
+        refuse_generator(func, "timeout_wrapper")
+        if is_coroutine_function(func):
+            return _cancelled_at_timeout(func, timeout, report_actual_duration)
+        name = name_of(func)
+
         @wraps(func)
         def wrapper(*args: Any, **kwargs: Any) -> Any:
             """Runs func on a dedicated daemon thread, returning its result, or None (logged) on timeout/exception."""
@@ -471,11 +502,11 @@ def timeout_wrapper(timeout: float = API_TIMEOUT_SEC, report_actual_duration: bo
                 except Exception as e:
                     outcome["error"] = e
 
-            thread = threading.Thread(target=_run, name=f"timeout_wrapper-{func.__name__}", daemon=True)
+            thread = threading.Thread(target=_run, name=f"timeout_wrapper-{name}", daemon=True)
             thread.start()
             thread.join(timeout=timeout)
             if thread.is_alive():
-                logger.error("%s timed out after %ss at %s", func.__name__, timeout, datetime.now())  # noqa: DTZ005 -- intentional local wall-clock time for a human-facing log message
+                logger.error("%s timed out after %ss at %s", name, timeout, datetime.now())  # noqa: DTZ005 -- intentional local wall-clock time for a human-facing log message
                 # NOTE: a Python thread cannot be forcibly stopped, so it keeps running until func
                 # returns; being a dedicated per-call thread (not shared pool capacity), it cannot
                 # cause any OTHER call to spuriously time out.
@@ -489,10 +520,10 @@ def timeout_wrapper(timeout: float = API_TIMEOUT_SEC, report_actual_duration: bo
                 # logged traceback is bogus ("NoneType: None") regardless of which real exception
                 # occurred. Passing the actual exception object via exc_info= works regardless of
                 # which thread originally raised it.
-                logger.error("Error in %s: %s", func.__name__, outcome["error"], exc_info=outcome["error"])
+                logger.error("Error in %s: %s", name, outcome["error"], exc_info=outcome["error"])
                 return None
             if report_actual_duration:
-                logger.info("%s completed in %.2fs", func.__name__, time.time() - start_ts)
+                logger.info("%s completed in %.2fs", name, time.time() - start_ts)
             return outcome.get("result")
         return wrapper
     return decorator
@@ -512,12 +543,26 @@ def log_duration(threshold: float = 1.0, logger_name: Optional[str] = None, max_
     """
     def decorator(func: Callable[..., Any]) -> Callable[..., Any]:
         """Wraps func so its execution time (and args/kwargs, if it exceeds threshold) is logged."""
+        refuse_generator(func, "log_duration")
+
         @wraps(func)
         def wrapper(*args: Any, **kwargs: Any) -> Any:
             """Calls func, timing it, and logs a message with args/kwargs if the call exceeds threshold seconds."""
             start = timer()
             result = func(*args, **kwargs)
-            dur = timer() - start
+            report(timer() - start, args, kwargs)
+            return result
+
+        @wraps(func)
+        async def awaiting_wrapper(*args: Any, **kwargs: Any) -> Any:
+            """``wrapper`` for a coroutine function: the time until it has finished."""
+            start = timer()
+            result = await func(*args, **kwargs)
+            report(timer() - start, args, kwargs)
+            return result
+
+        def report(dur: float, args: tuple, kwargs: dict) -> None:
+            """Log the call when it took longer than the threshold."""
             if dur > threshold:
                 logger_msg = logger if logger_name is None else logging.getLogger(logger_name)
 
@@ -537,7 +582,6 @@ def log_duration(threshold: float = 1.0, logger_name: Optional[str] = None, max_
                 kwargs_str = ", ".join(f"{k}={safe_repr(v)}" for k, v in kwargs.items()) if kwargs else ""
                 args_kwargs = f"({args_str}{', ' if args and kwargs else ''}{kwargs_str})"
 
-                logger_msg.info("%s%s took %.2f s.", func.__name__, args_kwargs, dur)
-            return result
-        return wrapper
+                logger_msg.info("%s%s took %.2f s.", name_of(func), args_kwargs, dur)
+        return awaiting_wrapper if is_coroutine_function(func) else wrapper
     return decorator

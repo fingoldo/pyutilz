@@ -309,10 +309,10 @@ def test_f122_clear_wakes_in_flight_waiters():
     cache = SingleFlightCache()
 
     async def _scenario():
-        evt = asyncio.Event()
-        cache._inflight["k"] = evt
+        pending = asyncio.get_running_loop().create_future()
+        cache._inflight["k"] = pending
         cache.clear()
-        return evt.is_set()
+        return pending.done()
 
     assert asyncio.run(_scenario()) is True
 

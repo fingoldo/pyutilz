@@ -20,9 +20,13 @@ def test_a_second_event_loop_is_refused_with_both_loops_named():
     async def use():
         await sfc.get_or_fetch({}, "k", fetcher)
 
-    asyncio.run(use())
-    with pytest.raises(RuntimeError) as info:
-        asyncio.run(use())
+    first = asyncio.new_event_loop()  # still open: a closed one is taken over
+    try:
+        first.run_until_complete(use())
+        with pytest.raises(RuntimeError) as info:
+            asyncio.run(use())
+    finally:
+        first.close()
     message = str(info.value)
     assert message.startswith("SingleFlightCache.get_or_fetch called from event loop ")
     assert ", but this instance is bound to " in message
@@ -98,8 +102,8 @@ async def test_clear_wakes_a_waiter_on_an_in_flight_fetch():
     waiter = asyncio.create_task(sfc.get_or_fetch(cache, "k", slow, default="d"))
     await asyncio.sleep(0)
     sfc.clear()
-    assert await asyncio.wait_for(waiter, timeout=1) == "d"
     release.set()
+    assert await asyncio.wait_for(waiter, timeout=1) == 1, "it is woken and looks again instead of being given the default"
     await fetch
 
 

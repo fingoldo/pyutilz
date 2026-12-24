@@ -530,19 +530,22 @@ class TestGen11SingleFlight:
 
             fetch_task = asyncio.ensure_future(sfc.get_or_fetch(cache, "k", slow))
             await started.wait()
-            waiter = asyncio.ensure_future(sfc.get_or_fetch(cache, "k", slow, default="dflt"))
+
+            async def own() -> str:
+                return "mine"
+
+            waiter = asyncio.ensure_future(sfc.get_or_fetch(cache, "k", own, default="dflt"))
             await asyncio.sleep(0)
             lock = sfc._get_inflight_lock()
-            await lock.acquire()  # the old finally awaited this lock, so it could not reach evt.set()
+            await lock.acquire()  # the old finally awaited this lock, so it could not wake anybody
             fetch_task.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await fetch_task
-            try:
-                return await asyncio.wait_for(waiter, timeout=2.0)
-            finally:
-                lock.release()
+            assert not sfc._inflight
+            lock.release()
+            return await asyncio.wait_for(waiter, timeout=2.0)
 
-        assert asyncio.run(main()) == "dflt"
+        assert asyncio.run(main()) == "mine", "a waiter takes over the fetch of a cancelled caller"
 
 
 # ---------------------------------------------------------------------------------------------------------------------

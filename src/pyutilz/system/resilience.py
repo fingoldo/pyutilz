@@ -8,6 +8,7 @@ reading ``BrokerError.http_code``; genericized here via ``http_code_attr``).
 
 from __future__ import annotations
 
+import asyncio
 import functools
 import logging
 import random
@@ -18,6 +19,8 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from enum import Enum
 from typing import Any, Callable, Deque, Dict, List, Optional, Tuple, TypeVar
+
+from pyutilz.core._function_kinds import is_coroutine_function, name_of, refuse_generator
 
 logger = logging.getLogger(__name__)
 
@@ -36,6 +39,10 @@ class ErrorCategory(Enum):
     NETWORK = "network"  # Connection issue, retry
     VALIDATION = "validation"  # Don't retry (400, 404)
     PERMANENT = "permanent"  # Don't retry (401, 403)
+
+
+#: What is said about a connection that failed. The bare word is also in "connection string", which no new attempt repairs.
+_LOST_CONNECTION = tuple(f"connection {state}" for state in ("refused", "reset", "aborted", "closed", "lost", "error", "failed", "broken"))
 
 
 def classify_error(error: BaseException, http_code_attr: str = "http_code") -> ErrorCategory:
@@ -71,7 +78,7 @@ def classify_error(error: BaseException, http_code_attr: str = "http_code") -> E
     error_msg = str(error).lower()
     if "timeout" in error_msg or "timed out" in error_msg:
         return ErrorCategory.NETWORK
-    if "connection" in error_msg:
+    if any(words in error_msg for words in _LOST_CONNECTION):
         return ErrorCategory.NETWORK
     if "rate limit" in error_msg:
         return ErrorCategory.RATE_LIMIT
@@ -82,6 +89,79 @@ def classify_error(error: BaseException, http_code_attr: str = "http_code") -> E
 # ============================================================================
 # Retry Decorator
 # ============================================================================
+
+
+@dataclass(frozen=True)
+class _RetryPolicy:
+    """The settings of one :func:`retry_with_backoff`, and what they say about an error. The wait grows from the one before it and stops at
+    ``max_backoff``: ``multiplier ** attempt`` overflows after about a thousand attempts."""
+
+    max_retries: int
+    initial_backoff: float
+    max_backoff: float
+    backoff_multiplier: float
+    jitter: float
+    retryable_categories: Tuple[ErrorCategory, ...]
+    classify: Callable[[BaseException], ErrorCategory]
+
+    def first_backoff(self) -> float:
+        """The wait after the first failed attempt, before jitter."""
+        return min(self.initial_backoff, self.max_backoff)
+
+    def next_backoff(self, backoff: float) -> float:
+        """The wait that follows ``backoff``, before jitter."""
+        return min(backoff * self.backoff_multiplier, self.max_backoff)
+
+    def pause_after(self, name: str, error: Exception, attempt: int, backoff: float) -> Optional[float]:
+        """The seconds to wait before the next attempt, None when this was the last one. An error that no attempt repairs is raised."""
+        category = self.classify(error)
+        if category not in self.retryable_categories:
+            logger.error("%s failed with non-retryable error (%s): %s", name, category.value, error)
+            raise error
+        if attempt >= self.max_retries:
+            logger.error("%s failed after %d retries: %s", name, self.max_retries, error)
+            return None
+        if self.jitter > 0:
+            backoff = min(backoff + random.uniform(0, self.jitter * backoff), self.max_backoff)  # nosec B311 - jitter timing, not security-sensitive
+        logger.warning("%s failed (attempt %d/%d), retrying in %.1fs: %s", name, attempt + 1, self.max_retries + 1, backoff, error)
+        return backoff
+
+
+def _retrying(func: _F, policy: _RetryPolicy) -> _F:
+    """``func`` retried under ``policy``; a coroutine function is awaited."""
+    name = name_of(func)
+
+    @functools.wraps(func)
+    def wrapper(*args: Any, **kwargs: Any) -> Any:
+        """Call ``func``, retrying on a retryable error category up to ``max_retries`` times."""
+        backoff = policy.first_backoff()
+        for attempt in range(policy.max_retries + 1):
+            try:
+                return func(*args, **kwargs)
+            except Exception as e:  # noqa: PERF203 -- per-iteration isolation is the point of a retry loop
+                pause = policy.pause_after(name, e, attempt, backoff)
+                if pause is None:
+                    raise
+                time.sleep(pause)
+                backoff = policy.next_backoff(backoff)
+        raise AssertionError("unreachable: the last attempt returns or raises")
+
+    @functools.wraps(func)
+    async def awaiting_wrapper(*args: Any, **kwargs: Any) -> Any:
+        """``wrapper`` for a coroutine function."""
+        backoff = policy.first_backoff()
+        for attempt in range(policy.max_retries + 1):
+            try:
+                return await func(*args, **kwargs)
+            except Exception as e:  # noqa: PERF203 -- per-iteration isolation is the point of a retry loop
+                pause = policy.pause_after(name, e, attempt, backoff)
+                if pause is None:
+                    raise
+                await asyncio.sleep(pause)
+                backoff = policy.next_backoff(backoff)
+        raise AssertionError("unreachable: the last attempt returns or raises")
+
+    return awaiting_wrapper if is_coroutine_function(func) else wrapper  # type: ignore[return-value]
 
 
 def retry_with_backoff(
@@ -111,42 +191,19 @@ def retry_with_backoff(
 
     ``classify`` defaults to :func:`classify_error`; pass a project-specific classifier if the
     default HTTP-code/message heuristics don't fit.
+
+    A coroutine function is awaited and waited for with ``asyncio.sleep``. A generator function raises ``TypeError``, and so does ``max_retries`` below 0 a
+    ``ValueError``: no call would be made.
     """
+    if max_retries < 0:
+        raise ValueError(f"retry_with_backoff: max_retries must be 0 or more, got {max_retries}")
+
+    policy = _RetryPolicy(max_retries, initial_backoff, max_backoff, backoff_multiplier, jitter, retryable_categories, classify)
 
     def decorator(func: _F) -> _F:
         """Wrap ``func`` with the retry loop configured by the enclosing call."""
-
-        @functools.wraps(func)
-        def wrapper(*args: Any, **kwargs: Any) -> Any:
-            """Call ``func``, retrying on a retryable error category up to ``max_retries`` times."""
-            last_exception: Optional[BaseException] = None
-
-            for attempt in range(max_retries + 1):
-                try:
-                    return func(*args, **kwargs)
-                except Exception as e:  # noqa: PERF203 -- per-iteration isolation is the point of a retry loop
-                    last_exception = e
-                    category = classify(e)
-
-                    if category not in retryable_categories:
-                        logger.error("%s failed with non-retryable error (%s): %s", func.__name__, category.value, e)
-                        raise
-
-                    if attempt >= max_retries:
-                        logger.error("%s failed after %d retries: %s", func.__name__, max_retries, e)
-                        break
-
-                    backoff = min(initial_backoff * (backoff_multiplier**attempt), max_backoff)
-                    if jitter > 0:
-                        backoff = min(backoff + random.uniform(0, jitter * backoff), max_backoff)  # nosec B311 - jitter timing, not security-sensitive
-
-                    logger.warning("%s failed (attempt %d/%d), retrying in %.1fs: %s", func.__name__, attempt + 1, max_retries + 1, backoff, e)
-                    time.sleep(backoff)
-
-            assert last_exception is not None  # loop only reaches here after catching an exception
-            raise last_exception
-
-        return wrapper  # type: ignore[return-value]
+        refuse_generator(func, "retry_with_backoff")
+        return _retrying(func, policy)
 
     return decorator
 
@@ -261,60 +318,79 @@ class CircuitBreaker:
         """Decorator: wrap ``func`` so a tripped circuit raises :class:`CircuitOpenError` instead
         of attempting the call."""
 
+        refuse_generator(func, "CircuitBreaker.protect")
+
         @functools.wraps(func)
         def wrapper(*args: Any, **kwargs: Any) -> Any:
             """Call ``func`` unless the circuit is OPEN, tracking success/failure into the circuit's state."""
-            with self._lock:
-                if self._state.is_open:
-                    if self._should_attempt_reset():
-                        logger.info("Circuit %s entering HALF_OPEN state", self.name)
-                        self._state.is_open = False
-                        self._state.is_half_open = True
-                        self._state.half_open_successes = 0
-                    else:
-                        raise CircuitOpenError(f"Circuit {self.name} is OPEN (too many failures). Will retry in {self._time_until_reset():.0f}s")
-
-                self._state.total_calls += 1
-
+            self._admit()
             try:
                 result = func(*args, **kwargs)
-
-                with self._lock:
-                    if self._state.is_half_open:
-                        self._state.half_open_successes += 1
-                        if self._state.half_open_successes >= self.half_open_successes_to_close:
-                            logger.info("Circuit %s CLOSED (recovered)", self.name)
-                            self._state.is_half_open = False
-                            self._state.failure_count = 0
-                            self._state.half_open_successes = 0
-                    else:
-                        # CLOSED: any success breaks the failure run, so the counter really does
-                        # mean "consecutive failures".
-                        self._state.failure_count = 0
-
-                return result
-
             except Exception:
-                with self._lock:
-                    self._state.failure_count += 1
-                    self._state.total_failures += 1
-                    self._state.last_failure_time = datetime.now(timezone.utc)
-                    self._last_failure_at = time.monotonic()
-
-                    if self._state.is_half_open:
-                        # The probe call failed: the service has not recovered, so re-open at once
-                        # rather than letting probes trickle through until the threshold is hit.
-                        self._state.is_half_open = False
-                        self._state.half_open_successes = 0
-                        self._state.is_open = True
-                        logger.error("Circuit %s re-OPEN: probe call failed while HALF_OPEN", self.name)
-                    elif self._state.failure_count >= self.failure_threshold:
-                        self._state.is_open = True
-                        logger.error("Circuit %s OPEN after %d consecutive failures", self.name, self._state.failure_count)
-
+                self._note_failure()
                 raise
+            self._note_success()
+            return result
 
-        return wrapper  # type: ignore[return-value]
+        @functools.wraps(func)
+        async def awaiting_wrapper(*args: Any, **kwargs: Any) -> Any:
+            """``wrapper`` for a coroutine function."""
+            self._admit()
+            try:
+                result = await func(*args, **kwargs)
+            except Exception:
+                self._note_failure()
+                raise
+            self._note_success()
+            return result
+
+        return awaiting_wrapper if is_coroutine_function(func) else wrapper  # type: ignore[return-value]
+
+    def _admit(self) -> None:
+        """Count a call that is about to be made; raise :class:`CircuitOpenError` while the circuit is OPEN."""
+        with self._lock:
+            if self._state.is_open:
+                if self._should_attempt_reset():
+                    logger.info("Circuit %s entering HALF_OPEN state", self.name)
+                    self._state.is_open = False
+                    self._state.is_half_open = True
+                    self._state.half_open_successes = 0
+                else:
+                    raise CircuitOpenError(f"Circuit {self.name} is OPEN (too many failures). Will retry in {self._time_until_reset():.0f}s")
+
+            self._state.total_calls += 1
+
+    def _note_success(self) -> None:
+        """Take a call that succeeded into the state."""
+        with self._lock:
+            if self._state.is_half_open:
+                self._state.half_open_successes += 1
+                if self._state.half_open_successes >= self.half_open_successes_to_close:
+                    logger.info("Circuit %s CLOSED (recovered)", self.name)
+                    self._state.is_half_open = False
+                    self._state.failure_count = 0
+                    self._state.half_open_successes = 0
+            else:
+                # CLOSED: any success breaks the failure run, so the counter really does mean "consecutive failures".
+                self._state.failure_count = 0
+
+    def _note_failure(self) -> None:
+        """Take a call that failed into the state, and open the circuit when it is time."""
+        with self._lock:
+            self._state.failure_count += 1
+            self._state.total_failures += 1
+            self._state.last_failure_time = datetime.now(timezone.utc)
+            self._last_failure_at = time.monotonic()
+
+            if self._state.is_half_open:
+                # The probe call failed: the service has not recovered, so re-open at once rather than letting probes trickle through until the threshold is hit.
+                self._state.is_half_open = False
+                self._state.half_open_successes = 0
+                self._state.is_open = True
+                logger.error("Circuit %s re-OPEN: probe call failed while HALF_OPEN", self.name)
+            elif self._state.failure_count >= self.failure_threshold:
+                self._state.is_open = True
+                logger.error("Circuit %s OPEN after %d consecutive failures", self.name, self._state.failure_count)
 
     def _should_attempt_reset(self) -> bool:
         """True if enough time passed to attempt recovery."""

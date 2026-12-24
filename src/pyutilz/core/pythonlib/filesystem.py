@@ -25,6 +25,7 @@ from ._common import (
     sys,
 )
 import io
+import threading
 from typing import Any, Iterator, Literal
 
 # ----------------------------------------------------------------------------------------------------------------------------
@@ -39,7 +40,7 @@ def get_partitioned_filepath(fname: str, depth: int = 2, replace_char: str = "_"
     """
     from os import sep
 
-    if not fname:
+    if not fname or depth <= 0:
         # ``sep.join([]) + sep`` is a bare separator, i.e. an ABSOLUTE prefix: os.path.join then
         # discards every component before it and the file lands at the filesystem root.
         return ""
@@ -71,9 +72,24 @@ def ensure_valid_filename(name: str, max_length: int = 255) -> str:
     return re.sub(
         r'[/\\:|<>"?*\0-\x1f]|^(AUX|COM[1-9]|CON|LPT[1-9]|NUL|PRN)(?![^.])|^\s|[\s.]$',
         "_",
-        name[:max_length],
+        _cut_to_bytes(name, max_length),
         flags=re.IGNORECASE,
     )
+
+
+#: An ending this short, in bytes, is kept when a name is cut: longer ones are part of a sentence rather than an extension.
+_LONGEST_EXTENSION_BYTES = 16
+
+
+def _cut_to_bytes(name: str, limit: int) -> str:
+    """``name`` in at most ``limit`` bytes of UTF-8 (file systems count bytes), with its extension when that is short."""
+    if len(name.encode("utf-8", "surrogatepass")) <= limit:
+        return name
+    stem, extension = os.path.splitext(name)
+    kept = len(extension.encode("utf-8", "surrogatepass"))
+    if kept > _LONGEST_EXTENSION_BYTES or kept >= limit:
+        stem, extension, kept = name, "", 0
+    return stem.encode("utf-8", "surrogatepass")[: max(limit - kept, 0)].decode("utf-8", "ignore") + extension
 
 
 def _read_verified_pickle(fpath: str, allow_unverified: Optional[bool]) -> bytes:
@@ -94,6 +110,8 @@ def load_file(fpath: str, unpickle_to_pd: bool = True, *, allow_unverified: Opti
     """
     Load plicked object, dataframe, Catboost model, based on file presence and name.
 
+    ``kwargs`` go to the reader of the file type; a type whose reader takes none raises ``TypeError`` for them.
+
     ``.joblib`` and ``.pckl`` files are pickles, so by default their ``.sha256`` sidecar must match before any byte is
     unpickled (audit finding X-05); a missing or mismatched sidecar raises ``PickleVerificationError``. Pass
     ``allow_unverified=True`` (or set the ``PYUTILZ_ALLOW_UNVERIFIED_PICKLE`` environment variable, as ``safe_load`` does)
@@ -107,6 +125,8 @@ def load_file(fpath: str, unpickle_to_pd: bool = True, *, allow_unverified: Opti
         logger.warning("File %s not found!", fpath)
         raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), fpath)
     else:
+        if kwargs and fpath.lower().endswith((".joblib", ".bin")):
+            raise TypeError(f"load_file: {', '.join(sorted(kwargs))} cannot be used with {os.path.splitext(fpath)[1]} files")
         if fpath.lower().endswith(".joblib"):
             return joblib.load(io.BytesIO(_read_verified_pickle(fpath, allow_unverified)))  # nosec B301 - sidecar verified in _read_verified_pickle
         elif fpath.lower().endswith(".pckl"):
@@ -117,7 +137,10 @@ def load_file(fpath: str, unpickle_to_pd: bool = True, *, allow_unverified: Opti
                 # branch below already documents.
                 import pandas as pd
 
-                return pd.read_pickle(io.BytesIO(_read_verified_pickle(fpath, allow_unverified)))  # deserialize-ok: the bytes come from _read_verified_pickle, which checks the sha256 sidecar first  # nosec B301 - sidecar verified in _read_verified_pickles deserializing a named local file
+                payload = _read_verified_pickle(fpath, allow_unverified)
+                if not payload.startswith(b"\x80"):  # no plain pickle: what ObjectsDumper writes is compressed by joblib
+                    return joblib.load(io.BytesIO(payload), **kwargs)  # nosec B301 - sidecar verified in _read_verified_pickle
+                return pd.read_pickle(io.BytesIO(payload), **kwargs)  # deserialize-ok: the bytes come from _read_verified_pickle, which checks the sha256 sidecar first  # nosec B301 - sidecar verified in _read_verified_pickles deserializing a named local file
             from pyutilz.core.safe_pickle import safe_load
 
             return safe_load(fpath, allow_unverified=allow_unverified, **kwargs)
@@ -133,6 +156,15 @@ def load_file(fpath: str, unpickle_to_pd: bool = True, *, allow_unverified: Opti
             # Falling off the end returned None for a file that exists but has an unknown
             # extension, which the caller only discovered far away as AttributeError on None.
             raise ValueError(f"load_file: unsupported extension for {fpath}")
+
+
+def _is_empty(obj: Any) -> bool:
+    """Whether there is nothing to save. An array or a table has no truth value, so their length is asked."""
+    if obj is None or getattr(obj, "ndim", None) == 0:
+        return obj is None
+    if isinstance(obj, SizedABC):
+        return len(obj) == 0
+    return not obj
 
 
 class ObjectsAndFilesProcessor:
@@ -173,7 +205,7 @@ class ObjectsAndFilesProcessor:
 
         # Split names if needed
         if isinstance(objects_names, str):
-            objects_names = objects_names.split(sep=names_sep)
+            objects_names = [name for name in objects_names.split(sep=names_sep) if name]
 
         # Get caller globals is no container specified
         if container is None:
@@ -219,17 +251,31 @@ class ObjectsDumper(ObjectsAndFilesProcessor):
         self.rewrite_existing = rewrite_existing
 
     def _process_object(self, container: dict, obj_name: str, file_name: str, verbose: bool = True) -> bool:  # unused-ok: Interface conformance: ObjectsAndFilesProcessor._process_object declares verbose and process_objects() passes it to ever
-        """Dumps `container[obj_name]` to `file_name` via `process_fcn`, if the object is truthy and (rewrite_existing or the file doesn't already exist).
+        """Dumps `container[obj_name]` to `file_name` via `process_fcn`, if the object is neither None nor empty and (rewrite_existing or the file doesn't already exist).
 
         True when the dump happened, False otherwise -- ``process_objects`` counts the True results.
         """
         # Do not rewrite existing non-empty objects/keys, warn instead.
         obj = container.get(obj_name)
-        if obj:
+        if not _is_empty(obj):
             if self.rewrite_existing or not exists(file_name):
                 self.process_fcn(obj, file_name, **self.process_kwargs)
+                if exists(file_name):  # load_file and ObjectsLoader check the sidecar
+                    from pyutilz.core.safe_pickle import write_sidecar
+
+                    write_sidecar(file_name)
                 return True
         return False
+
+
+def _refuse_a_changed_file(file_name: str) -> None:
+    """Raise when the file has a sha256 sidecar that does not match it. One without a sidecar, saved by an earlier version, is loaded with a warning."""
+    from pyutilz.core.safe_pickle import PickleVerificationError, _verify_sidecar
+
+    if not exists(file_name + ".sha256"):
+        logger.warning("%s has no sha256 sidecar, so it is loaded unverified", file_name)  # audit-exempt: unthrottled_hot_loop_log -- one line per file of one walk
+    elif not _verify_sidecar(file_name, allow_unverified=False):
+        raise PickleVerificationError(f"refusing to load {file_name!r}: it does not match its sha256 sidecar")
 
 
 class ObjectsLoader(ObjectsAndFilesProcessor):
@@ -261,6 +307,7 @@ class ObjectsLoader(ObjectsAndFilesProcessor):
                 proceed = True
 
             if proceed:
+                _refuse_a_changed_file(file_name)
                 container[obj_name] = self.process_fcn(file_name, **self.process_kwargs)
                 return True
         return False
@@ -273,20 +320,20 @@ def get_human_readable_set_size(set_size: int, rounding: int = 1) -> str:
     '100.5K'
 
     """
-    for power, letter in ((9, "B"), (6, "M"), (3, "K")):
-        if set_size >= 10**power:
-            return str(round(set_size / 10**power, rounding)) + letter
-    return str(round(set_size, rounding))
+    letters = {0: "", 3: "K", 6: "M", 9: "B"}
+    power = next((power for power in (9, 6, 3) if set_size >= 10**power), 0)
+    value = round(set_size / 10**power if power else set_size, rounding)
+    while value >= 1000 and power < 9:  # 999999 is 1.0M and not 1000.0K
+        power += 3
+        value = round(set_size / 10**power, rounding)
+    return str(value) + letters[power]
 
 
 class HashableDict(dict):
     """A dict subclass that is hashable, based on its sorted (key, value) items. The dict must not be mutated while used as a hash key."""
 
     def __hash__(self):  # type: ignore[override]  # intentional: dict.__hash__ is None (unhashable); this recipe makes it hashable
-        # Sort by (type name, str) rather than the raw key: sorted() on raw (key, value) tuples
-        # raises TypeError for dicts with mixed-incomparable-type keys (e.g. str and int keys in
-        # the same dict), since Python 3 no longer allows comparing across unrelated types.
-        return hash(tuple(sorted(self.items(), key=lambda kv: (type(kv[0]).__name__, str(kv[0])))))
+        return hash(frozenset(self.items()))  # equal dicts hash alike: 1 and 1.0 are one key, and nothing has to be put in order
 
 
 @contextlib.contextmanager
@@ -315,23 +362,38 @@ def open_safe_shelve(
             os.fsync(fh.fileno())
 
 
+class _Silence:
+    """What all open :func:`suppress_stdout_stderr` blocks share: the streams are one pair for the whole process, so only the last block to leave restores them."""
+
+    lock = threading.Lock()
+    depth = 0
+    devnull: Any = None
+    real_stdout: Any = None
+    real_stderr: Any = None
+
+
 @contextmanager
 def suppress_stdout_stderr() -> Iterator[None]:
-    """Context manager that redirects stdout and stderr to os.devnull for the duration of the block, restoring them afterwards."""
-    with open(os.devnull, "w", encoding="utf-8") as devnull:
-        old_stdout = sys.stdout
-        old_stderr = sys.stderr
-        sys.stdout = devnull
-        sys.stderr = devnull
-        try:
-            yield
-        finally:
-            # Restore ONLY if this block's own devnull is still installed. The snapshot is
-            # per-invocation but sys.stdout is process-global, so with two overlapping blocks
-            # (threads, interleaved generators, ExitStack) the inner block's exit used to install
-            # the outer block's already-CLOSED devnull as sys.stdout permanently -- every later
-            # print raised "I/O operation on closed file".
-            if sys.stdout is devnull:
-                sys.stdout = old_stdout
-            if sys.stderr is devnull:
-                sys.stderr = old_stderr
+    """Context manager that redirects stdout and stderr to os.devnull for the duration of the block, restoring them afterwards.
+
+    Blocks may overlap in any order, also in different threads: output stays hidden until the last one has left. What is hidden is hidden for every thread.
+    """
+    with _Silence.lock:
+        if _Silence.depth == 0:
+            _Silence.devnull = open(os.devnull, "w", encoding="utf-8")  # pylint: disable=consider-using-with  # closed by the last block
+            _Silence.real_stdout, _Silence.real_stderr = sys.stdout, sys.stderr
+            sys.stdout = sys.stderr = _Silence.devnull
+        _Silence.depth += 1
+    try:
+        yield
+    finally:
+        with _Silence.lock:
+            _Silence.depth -= 1
+            if _Silence.depth == 0:
+                # a stream that somebody else has put in the place of ours since is theirs to restore
+                if sys.stdout is _Silence.devnull:
+                    sys.stdout = _Silence.real_stdout
+                if sys.stderr is _Silence.devnull:
+                    sys.stderr = _Silence.real_stderr
+                _Silence.devnull.close()
+                _Silence.devnull = _Silence.real_stdout = _Silence.real_stderr = None

@@ -9,7 +9,7 @@ still run in parallel -- this is per-key deduplication, not a global lock.
 Single-asyncio-event-loop model only (matches the common asyncio server/pipeline shape): every
 :class:`SingleFlightCache` instance's internal state (the in-flight-fetch tracking dict and its
 lock) is only safe when accessed from one event loop. The instance binds itself to the running
-loop on first ``get_or_fetch`` and rejects any other loop afterwards; that loop may live on any
+loop on first ``get_or_fetch`` and rejects any other loop while that one is open; that loop may live on any
 thread. Do not call ``get_or_fetch`` from ``asyncio.to_thread()`` or from a second event loop
 sharing one instance.
 
@@ -32,6 +32,9 @@ _V = TypeVar("_V")
 
 # Sentinel distinguishing "absent" from a legitimately cached None, in ONE mapping lookup.
 _MISSING: Any = object()
+# What a waiter is told when there is no value: the fetcher raised, or the fetch was cancelled or cleared.
+_FAILED: Any = object()
+_ABANDONED: Any = object()
 
 
 class SingleFlightCache(Generic[_K, _V]):
@@ -41,7 +44,7 @@ class SingleFlightCache(Generic[_K, _V]):
     the cache name)."""
 
     def __init__(self) -> None:
-        self._inflight: Dict[Hashable, "asyncio.Event"] = {}
+        self._inflight: Dict[Hashable, "asyncio.Future[Any]"] = {}
         # Lazily created on first async use (see _get_inflight_lock) rather than here: on Python
         # 3.8/3.9, asyncio.Lock()'s constructor eagerly calls get_event_loop(), which raises
         # "There is no current event loop in thread 'MainThread'" when instantiated from sync
@@ -65,6 +68,11 @@ class SingleFlightCache(Generic[_K, _V]):
         loop = asyncio.get_running_loop()
         if self._loop is None:
             self._loop = loop
+        elif self._loop.is_closed():
+            # A closed loop has nothing left in flight: a second asyncio.run() takes the instance over.
+            self._loop = loop
+            self._inflight_lock = None
+            self._inflight = {}
         elif self._loop is not loop:
             raise RuntimeError(
                 f"SingleFlightCache.{caller} called from event loop {loop!r}, but this instance is bound to {self._loop!r} -- this class is single-event-loop only."
@@ -77,9 +85,9 @@ class SingleFlightCache(Generic[_K, _V]):
         return self._inflight_lock
 
     def __getstate__(self) -> Dict[str, Any]:
-        """Drop the unpicklable asyncio.Lock/Event state; __setstate__ rebuilds it fresh.
+        """Drop the unpicklable asyncio.Lock and Future state; __setstate__ rebuilds it fresh.
 
-        asyncio.Lock/Event are event-loop-bound and unpicklable; the in-flight-fetch bookkeeping
+        asyncio.Lock and Future are event-loop-bound and unpicklable; the in-flight-fetch bookkeeping
         is also meaningless across a pickle round-trip (no waiter can be resumed after
         unpickling), so it's cleared too rather than carried over stale.
         """
@@ -134,70 +142,80 @@ class SingleFlightCache(Generic[_K, _V]):
         # Unconditional (not `assert`/`__debug__`-gated): a safety property that disappears under
         # `python -O` is present exactly where it is least needed.
         self._bind_loop("get_or_fetch")
-        # One lookup, not `in` followed by `[]`: on an expiring store (cachetools.TTLCache, the
-        # docstring's own recommendation) a TTL boundary falling between the two raises KeyError
-        # out of a cache-lookup helper.
-        value = cache.get(key, _MISSING)
-        if value is not _MISSING:
-            self.hits += 1
-            return cast("_V", value)
-
-        is_fetcher = False
-        evt: Optional[asyncio.Event] = None
-        async with self._get_inflight_lock():
-            # Re-check after acquiring the lock -- another coroutine may have finished the fetch
-            # while we were waiting for the lock.
+        counted = False
+        while True:
+            # One lookup, not `in` followed by `[]`: on an expiring store (cachetools.TTLCache, the
+            # docstring's own recommendation) a TTL boundary falling between the two raises KeyError
+            # out of a cache-lookup helper.
             value = cache.get(key, _MISSING)
             if value is not _MISSING:
-                # Another coroutine filled it while we waited for the lock: this call is a hit, not a miss.
-                self.hits += 1
+                self.hits += 0 if counted else 1
                 return cast("_V", value)
-            self.misses += 1
-            if key not in self._inflight:
-                self._inflight[key] = asyncio.Event()
-                is_fetcher = True
-            else:
-                # Capture the Event ref while the lock is held -- it stays valid even after the
-                # fetcher pops the key from self._inflight in its finally block.
-                evt = self._inflight[key]
 
-        if not is_fetcher:
-            # Another coroutine is already fetching -- wait for it instead of re-fetching.
-            if evt is not None:
-                await evt.wait()
-            value = cache.get(key, _MISSING)
-            if value is not _MISSING:
-                return cast("_V", value)
-            # The fetcher failed -- it deliberately did not cache anything (see the except branch
-            # below), so there is nothing to read back here.
-            return default
+            async with self._get_inflight_lock():
+                # Re-check after acquiring the lock -- another coroutine may have finished the fetch while we were waiting for the lock.
+                value = cache.get(key, _MISSING)
+                if value is not _MISSING:
+                    self.hits += 0 if counted else 1
+                    return cast("_V", value)
+                self.misses += 0 if counted else 1
+                counted = True
+                pending = self._inflight.get(key)
+                if pending is None:
+                    pending = self._inflight[key] = asyncio.get_running_loop().create_future()
+                    break
 
+            # The result comes through the future and not through the store, which may refuse a value or drop it before it is read.
+            # shield: a waiter that is cancelled must not cancel what the others wait for.
+            outcome = await asyncio.shield(pending)
+            if outcome is _FAILED:
+                return default
+            if outcome is not _ABANDONED:
+                return cast("_V", outcome)
+            # the fetch was cancelled or forgotten: look again, and one of the waiters fetches
+
+        return await self._fetch(cache, key, fetcher, pending, default)
+
+    async def _fetch(
+        self,
+        cache: MutableMapping[_K, _V],
+        key: "_K",
+        fetcher: Callable[[], Awaitable[_V]],
+        pending: "asyncio.Future[Any]",
+        default: Optional[_V],
+    ) -> Optional[_V]:
+        """Fetch for this caller and for those that wait on ``pending``."""
+        outcome = _ABANDONED
         try:
-            value = await fetcher()
-            cache[key] = value
-            return value
-        except Exception:
-            # Do NOT cache the default -- a transient failure must not poison the cache for the
-            # remainder of its lifetime/TTL.
-            logger.debug("SingleFlightCache.get_or_fetch: fetcher for %r raised; returning default (not cached)", key, exc_info=True)
-            return default
+            try:
+                value = await fetcher()
+            except Exception:
+                # Do NOT cache the default -- a transient failure must not poison the cache for the remainder of its lifetime/TTL.
+                logger.debug("SingleFlightCache.get_or_fetch: fetcher for %r raised; returning default (not cached)", key, exc_info=True)
+                outcome = _FAILED
+                return default
+            outcome = value
+            try:
+                cache[key] = value
+            except Exception as exc:  # a store limited by size refuses a large value: the caller has asked for the value, not for the store
+                logger.warning("SingleFlightCache.get_or_fetch: the value for %r cannot be stored: %s: %s", key, type(exc).__name__, exc)
+            return cast("_V", value)
         finally:
-            # No lock and no await here: the class is bound to ONE event loop, so pop + set run atomically with respect
-            # to every other coroutine. Awaiting the lock used to leave a window where a second cancellation (delivered
-            # while waiting for it) skipped ``evt.set()`` and blocked every waiter on this key forever.
-            evt = self._inflight.pop(key, None)
-            if evt is not None:
-                evt.set()
+            # No lock and no await here: the class is bound to ONE event loop, so this runs atomically with respect to every other coroutine.
+            # A fetch that clear() has forgotten leaves the newer one under its key alone.
+            if self._inflight.get(key) is pending:
+                del self._inflight[key]
+            if not pending.done():
+                pending.set_result(outcome)
 
     def clear(self) -> None:
         """Reset in-flight tracking and hit/miss counters.
 
-        Does NOT touch the caller's cache object(s). Any waiter currently blocked on an in-flight
-        fetch is WOKEN before the bookkeeping is dropped: discarding the Events without setting
-        them stranded such a waiter permanently (the fetcher's own ``finally`` then pops nothing).
-        The woken waiter re-checks the cache and simply refetches on a miss.
+        Does NOT touch the caller's cache object(s). A caller that waits for a fetch in flight is woken and looks again: it finds the value in the cache, or
+        fetches it anew.
         """
-        for evt in list(self._inflight.values()):
-            evt.set()
+        for pending in list(self._inflight.values()):
+            if not pending.done() and not pending.get_loop().is_closed():
+                pending.set_result(_ABANDONED)
         self._inflight.clear()
         self.reset_metrics()

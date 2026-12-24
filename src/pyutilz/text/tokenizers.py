@@ -290,11 +290,10 @@ class AdvancedTokenizer:
         nchunks = 0
         nitems = 0
         cur = db.safe_execute(sql, cursor_factory=psycopg2.extras.NamedTupleCursor, cursor_name="test", return_cursor=True)
-        pbar = tqdm(total=exp_length)
-
         if isinstance(cur, list):
             logger.warning("%s", cur)
         else:
+            pbar = tqdm(total=exp_length)
             try:
                 while True:
                     chunk = cur.fetchmany(size=chunk_size)

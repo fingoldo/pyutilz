@@ -377,7 +377,7 @@ class CachedHttpClient:
         data = None
         if answer.body is not None:
             try:
-                data = jsonlib.loads(_decode(answer.body, answer.charset))
+                data = jsonlib.loads(_decode(answer.body, answer.charset).lstrip("\ufeff"))  # a byte order mark is no part of the document
             except (ValueError, RecursionError) as exc:
                 logger.debug("cached_client %s: invalid JSON for %s: %s", tag, _shown(url), exc)
         if data is not None or (cache_failures and answer.final):

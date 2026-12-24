@@ -310,9 +310,13 @@ def test_single_flight_cache_rejects_a_second_event_loop():
 
         return await sfc.get_or_fetch({}, "k", fetch)
 
-    asyncio.run(use())
-    with pytest.raises(RuntimeError):
-        asyncio.run(use())
+    first = asyncio.new_event_loop()  # still open: a closed one is taken over
+    try:
+        first.run_until_complete(use())
+        with pytest.raises(RuntimeError):
+            asyncio.run(use())
+    finally:
+        first.close()
 
 
 class _ExpireBetweenLookups(dict):

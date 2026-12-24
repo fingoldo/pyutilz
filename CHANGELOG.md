@@ -188,6 +188,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Overlapping `suppress_stdout_stderr` blocks restore the real streams; `ObjectsDumper` saves arrays and writes a checksum that the loaders check; file names are cut by bytes.
+- `retry_with_backoff`, `CircuitBreaker.protect`, `timeout_wrapper` and `log_duration` work with coroutine functions and refuse generator functions.
+- `SingleFlightCache` gives every waiting caller the fetched value and works with a second event loop; `TomlLiveConfig` reads "false", nan, scalar sections and a byte order mark as meant.
 - `normalize_sentence` removes abbreviations written with dots, hyphens or lower case, and every copy of one.
 - `sentences_similarity` works without `jellyfish`, scores Thai, Indic and emoji text like the numba path, and finds decomposed stop words.
 - `strip_doubled_characters` no longer hangs on an empty entry; `shorten_path` replaces the prefix only where the path begins with it.

@@ -24,6 +24,7 @@ Features:
 from __future__ import annotations
 
 import logging
+import math
 import threading
 import time
 
@@ -35,6 +36,9 @@ from pathlib import Path
 from typing import Any
 
 _log = logging.getLogger(__name__)
+
+#: What a string may say where a flag is wanted.
+_BOOL_WORDS = {"true": True, "yes": True, "on": True, "1": True, "false": False, "no": False, "off": False, "0": False}
 
 
 class TomlLiveConfig:
@@ -106,7 +110,7 @@ class TomlLiveConfig:
             pre_mtime = None
         try:
             raw = self._path.read_bytes()
-            new_data = tomllib.loads(raw.decode())
+            new_data = tomllib.loads(raw.decode("utf-8-sig"))  # Windows PowerShell 5.1 writes a byte order mark
         except FileNotFoundError:
             if self._data:
                 self._log.warning(
@@ -127,7 +131,7 @@ class TomlLiveConfig:
             return
         except (tomllib.TOMLDecodeError, UnicodeDecodeError) as exc:
             self._log.warning(
-                "Config parse error (keeping previous values): %s", exc,
+                "Config parse error (keeping previous values): %s: %s", self._path, exc,
             )
             if pre_mtime is not None:
                 self._mtime = pre_mtime
@@ -181,6 +185,10 @@ class TomlLiveConfig:
         # Read the reference under the lock (audit C-08); the section dict itself is only read below.
         with self._lock:
             section_data = self._data.get(section)
+        if section_data is not None and not isinstance(section_data, dict):
+            # `limits = 5` or `[[limits]]` where `[limits]` was meant
+            self._log.warning("config [%s] is %s and not a table; its keys are taken as missing", section, type(section_data).__name__)
+            section_data = None
         val = section_data.get(key) if section_data is not None else None
         if val is not None:
             if isinstance(val, (list, dict)):
@@ -194,7 +202,7 @@ class TomlLiveConfig:
             # was requested.
             bool_int_alias = isinstance(val, bool) and type_ is not bool
             if bool_int_alias or (type_ is not type(val) and not isinstance(val, type_)):
-                if type_ is int and isinstance(val, float) and not isinstance(val, bool) and val != int(val):
+                if type_ is int and isinstance(val, float) and math.isfinite(val) and val != int(val):
                     # A successful-but-lossy cast used to be completely silent: timeout_sec = 0.5
                     # read with the type_=int default became 0, i.e. no timeout at all.
                     self._log.warning(
@@ -202,8 +210,10 @@ class TomlLiveConfig:
                         section, key, val, int(val),
                     )
                 try:
+                    if type_ is bool and isinstance(val, str):
+                        return _BOOL_WORDS[val.strip().lower()]  # bool("false") is True
                     return type_(val)
-                except (TypeError, ValueError) as exc:
+                except (TypeError, ValueError, OverflowError, KeyError) as exc:
                     # Regression fix: when the caller passed no `default` and `self._defaults`
                     # has no matching entry, this used to fall back to a hardcoded `0` --
                     # regardless of `type_` (even for type_=str/float) and regardless of what
@@ -239,7 +249,7 @@ class TomlLiveConfig:
             # `in` rather than `or`, so a legitimately-empty [section] in the file is honoured
             # instead of silently falling through to the defaults, and a COPY, so a caller's
             # local override cannot rewrite the running config (or, worse, the shared defaults).
-            if section in self._data:
+            if isinstance(self._data.get(section), dict):
                 return dict(self._data[section])
             return dict(self._defaults.get(section) or {})
 
