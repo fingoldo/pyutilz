@@ -22,7 +22,6 @@ reachable via ``cudaFuncSetAttribute(...,
 cudaFuncAttributeMaxDynamicSharedMemorySize, ...)``; callers must actually
 set that attribute on their kernel to use the larger budget.
 """
-
 from __future__ import annotations
 
 import logging
@@ -91,7 +90,6 @@ _SAFE_DEFAULT_SMEM = 49152  # 48 KB fallback for unknown / forward-compat
 # ---------------------------------------------------------------------------
 # Device selection
 # ---------------------------------------------------------------------------
-
 
 def _format_uuid(raw: object) -> Optional[str]:
     """nvidia-smi style ``GPU-xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`` (lowercase) from a CUDA uuid given as bytes (cupy's
@@ -232,9 +230,7 @@ def _no_gpus_listed() -> None:
 
 @_ask_again_after_failure
 @lru_cache(maxsize=16)
-def _select_best_gpu_cached(
-    strategy: str, pid: int
-) -> Optional[int]:  # unused-ok: Cache-key-only argument, documented in the docstring: pid is in the lru_cache key so a fork resets the memoised device s
+def _select_best_gpu_cached(strategy: str, pid: int) -> Optional[int]:  # unused-ok: Cache-key-only argument, documented in the docstring: pid is in the lru_cache key so a fork resets the memoised device s
     """Inner cached worker. ``pid`` is part of the key so a fork resets it."""
     if not is_cuda_available():
         return None
@@ -264,13 +260,11 @@ def _select_best_gpu_cached(
     elif strategy == "compute":
         best = max(gpus, key=lambda g: _cc_tuple(int(g["id"])))
     elif strategy == "auto":
-
         def _score(g: dict) -> float:
             """Scores a GPU info dict as free VRAM (bytes) times compute capability (major.minor)."""
             cc_major, cc_minor = _cc_tuple(int(g["id"]))
             cc = cc_major + cc_minor / 10.0
             return float(g.get("memoryFree", 0.0)) * cc
-
         best = max(gpus, key=_score)
     else:
         raise ValueError(f"Unknown strategy {strategy!r}. " "Expected one of: 'auto', 'vram', 'compute', 'idle'.")
@@ -322,7 +316,6 @@ def reset_cache() -> None:
 # Shared-memory budget
 # ---------------------------------------------------------------------------
 
-
 def get_shared_mem_budget_per_block(
     cc_major: int,
     cc_minor: int,
@@ -349,9 +342,8 @@ def get_shared_mem_budget_per_block(
             entry = CC_SHARED_MEM_BUDGET[max(same_major)]
         else:
             logger.debug(
-                "get_shared_mem_budget_per_block: unknown cc %s, " "falling back to %d bytes",
-                key,
-                _SAFE_DEFAULT_SMEM,
+                "get_shared_mem_budget_per_block: unknown cc %s, "
+                "falling back to %d bytes", key, _SAFE_DEFAULT_SMEM,
             )
             return _SAFE_DEFAULT_SMEM
 
@@ -362,7 +354,6 @@ def get_shared_mem_budget_per_block(
 # ---------------------------------------------------------------------------
 # Threads-per-block heuristic
 # ---------------------------------------------------------------------------
-
 
 def optimal_threads_per_block(
     cc_major: int,
@@ -680,26 +671,12 @@ def query_cuda_device_attribute(name_or_code: "str | int", device_id: int = 0) -
 # Maximum RESIDENT BLOCKS per SM, by compute capability - a FALLBACK only, for a driver that refuses the
 # live query above. Values are from the CUDA C Programming Guide's own occupancy table.
 CC_MAX_BLOCKS_PER_SM: dict[tuple[int, int], int] = {
-    (3, 0): 16,
-    (3, 2): 16,
-    (3, 5): 16,
-    (3, 7): 16,
-    (5, 0): 32,
-    (5, 2): 32,
-    (5, 3): 32,
-    (6, 0): 32,
-    (6, 1): 32,
-    (6, 2): 32,
-    (7, 0): 32,
-    (7, 2): 32,
-    (7, 5): 16,
-    (8, 0): 32,
-    (8, 6): 16,
-    (8, 7): 16,
-    (8, 9): 24,
-    (9, 0): 32,
-    (10, 0): 32,
-    (12, 0): 32,
+    (3, 0): 16, (3, 2): 16, (3, 5): 16, (3, 7): 16,
+    (5, 0): 32, (5, 2): 32, (5, 3): 32,
+    (6, 0): 32, (6, 1): 32, (6, 2): 32,
+    (7, 0): 32, (7, 2): 32, (7, 5): 16,
+    (8, 0): 32, (8, 6): 16, (8, 7): 16, (8, 9): 24,
+    (9, 0): 32, (10, 0): 32, (12, 0): 32,
 }
 
 
@@ -972,7 +949,6 @@ def gpu_capability_summary(device_id: int = 0) -> Optional[dict]:
 # ---------------------------------------------------------------------------
 # CPU vs GPU dispatcher
 # ---------------------------------------------------------------------------
-
 
 def dispatch_cpu_vs_gpu(
     n_work: int,

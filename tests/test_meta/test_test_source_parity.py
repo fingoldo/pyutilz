@@ -83,6 +83,7 @@ _TEST_EXEMPT_MODULES: dict[str, str] = {
 # Test files (by stem — no .py) that don't have a 1:1 source counterpart
 # but cover a real concern. Reverse-direction whitelist.
 _TEST_FILES_WITHOUT_SOURCE: dict[str, str] = {
+    "test_similarity_coverage": "second part of test_similarity (the coverage gate and text forms), split by size",
     "test_core_only_install": "every module of the package imported with no extra installed; cross-cutting",
     "test_core_values_and_pickles": "regressions over several core modules (values, named tuples, keys of lists, pickle sources); no single production module",
     "test_dev_logged_partial": "regression for dev.logginglib.logged around a callable without __name__",
