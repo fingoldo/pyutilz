@@ -204,7 +204,14 @@ def test_no_stale_todos():
     # the shallow legs. The skip needs BOTH the variable and a genuinely shallow clone, so a full clone, or a
     # local shallow clone without the opt-in, still fails loudly in py_ci_shared rather than passing vacuously.
     if os.environ.get("PYUTILZ_CI_SHALLOW_CLONE") == "1":
-        shallow = subprocess.run(["git", "rev-parse", "--is-shallow-repository"], cwd=REPO_ROOT, capture_output=True, text=True, check=False, env={k: v for k, v in os.environ.items() if not k.startswith("GIT_")}).stdout.strip()
+        shallow = subprocess.run(
+            ["git", "rev-parse", "--is-shallow-repository"],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+            env={k: v for k, v in os.environ.items() if not k.startswith("GIT_")},
+        ).stdout.strip()
         if shallow == "true":
             pytest.skip("shallow CI clone; the stale-TODO age check runs on ci.yml's full-history ubuntu 3.11 leg")
 
@@ -253,6 +260,7 @@ def test_optional_numbers_are_tested_for_none():
         baseline=_TRUTHINESS_BASELINE,
         min_subjects=50,
     )
+
 
 # `__dir__` and `__getattr__` are the PEP 562 lazy-module pattern, which every package __init__ in
 # this repo implements. The five `__getattr__` variants were read side by side: they differ in what
@@ -303,3 +311,28 @@ def test_no_bare_double_reaches_the_attempt_archive():
 
     files = sorted(p for p in (REPO_ROOT / "tests").rglob("test_*.py") if "__pycache__" not in p.parts)
     assert_doubles_are_spec_bound(files=files, entry_points={"archive_provider", "metadata_from_provider"}, name_hints=(), repo_root=REPO_ROOT, min_subjects=1)
+
+
+@pytest.mark.parametrize("workflow_name", sorted(p.name for p in WORKFLOWS_DIR.glob("*.yml")))
+def test_the_continue_on_error_gate_sees_every_step(workflow_name: str, tmp_path: Path):
+    """The flag planted under each ``run:`` is found: a list layout that the gate cannot read would make it pass for any step."""
+    from py_ci_shared.ci_workflow_gate import find_continue_on_error_steps
+
+    lines = (WORKFLOWS_DIR / workflow_name).read_text(encoding="utf-8").splitlines()
+    planted = tmp_path / workflow_name
+    unseen = []
+    for number, line in enumerate(lines):
+        body = line.lstrip()
+        key = body[2:] if body.startswith("- ") else body
+        if not key.startswith(("run:", "uses:")):
+            continue
+        column = len(line) - len(key)
+        if len(line) - len(body) < 6:  # a job that calls a reusable workflow has no step
+            continue
+        flag = " " * column + "continue-on-error: true"
+        # Before a block scalar, after a one-line value.
+        at = number if key.rstrip().endswith(("|", ">", "|-", ">-")) and not body.startswith("- ") else number + 1
+        planted.write_text("\n".join([*lines[:at], flag, *lines[at:]]) + "\n", encoding="utf-8")
+        if not find_continue_on_error_steps(planted):
+            unseen.append(f"line {number + 1}: {key.strip()}")
+    assert not unseen, unseen
