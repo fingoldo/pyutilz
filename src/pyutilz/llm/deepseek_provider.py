@@ -19,6 +19,7 @@ from pyutilz.core._log_throttle import ONCE, log_throttle
 from pyutilz.llm._openai_compat_http import reason_excerpt
 from pyutilz.llm.exceptions import LLMProviderError
 from pyutilz.llm.openai_compat import OpenAICompatibleProvider, Pricing
+from pyutilz.core.env_number import finite_float
 
 logger = logging.getLogger(__name__)
 
@@ -206,13 +207,10 @@ class DeepSeekProvider(OpenAICompatibleProvider):
 
         def _to_float(v) -> float | None:
             """Coerce ``v`` to float, returning None if it's missing or not coercible."""
-            if v is None:
-                return None
-            try:
-                return float(v)
-            except (TypeError, ValueError) as exc:
-                logger.debug("DeepSeek balance field %r not coercible to float: %s", v, exc)
-                return None
+            number = finite_float(v)
+            if number is None and v is not None:
+                logger.debug("DeepSeek balance field %r is not a finite number", v)
+            return number
 
         return {
             "balance_usd": _to_float(primary.get("total_balance")),

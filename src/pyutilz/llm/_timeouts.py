@@ -17,6 +17,7 @@ except ImportError:  # optional extra 'llm': absent in a core-only install
     httpx = None
 
 from pyutilz.llm._client_errors import section
+from pyutilz.core.env_number import finite_float
 
 logger = logging.getLogger(__name__)
 
@@ -126,10 +127,9 @@ class DerivedTimeoutMixin:
             if thinking_only:
                 return max(base, min(thinking_only * self._seconds_per_output_token, self._max_derived_timeout_s))
             return base
-        try:
-            tokens = float(requested)
-        except (TypeError, ValueError) as exc:
-            logger.warning("_timeout_for: requested timeout is not a number, base timeout used: %s: %s", type(exc).__name__, exc)
+        tokens = finite_float(requested)
+        if tokens is None:
+            logger.warning("_timeout_for: the requested token count %r is not a finite number, base timeout used", requested)
             return base
         if tokens <= 0:
             ceiling = getattr(self, "max_output_tokens", None)

@@ -406,7 +406,7 @@ def _ensure_browser() -> None:
         else:
             try:
                 browser.refresh()
-                browser.execute_cdp_cmd(
+                browser.execute_cdp_cmd(  # retry-safe: registering the same page script again changes nothing
                     "Page.addScriptToEvaluateOnNewDocument",
                     {"source": """
                     Object.defineProperty(navigator, 'webdriver', {
@@ -603,7 +603,7 @@ def LoginAndGetCookies(
         _ensure_browser()
         if not _navigate_home(home_page) or not _check_login_state(Keys):
             return False
-        cookies_vals = fixed_cookies.copy()
+        cookies_vals = fixed_cookies.copy()  # loop-invariant-ok: each attempt fills its own copy
         missing = _collect_required_cookies(cookies_vals)
         if missing is None:
             _publish_cookies(cookies_vals, default_headers)

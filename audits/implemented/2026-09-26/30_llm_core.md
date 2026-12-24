@@ -105,7 +105,7 @@ Fix: document the rule "one tracked stream per block", or reset `_CURRENT` to No
 
 ### CORE-10 (Low) -- `repetition_loop` misses loops until the stream ends on a unit boundary
 
-**Disposition:** NOT A DEFECT -- measured: a tail that ends mid-unit is still periodic, so `_LOOP_AT_END` matches with the rotated unit. For example, `"Hmm. "*400 + "Hm"` gives `'m. Hm'`, and the same holds for every cut. Test pinning this: `TestRepetitionLoopMidUnit` (5 cut points).
+**Disposition:** NOT A DEFECT -- measured: a tail that ends mid-unit is still periodic, so `_LOOP_AT_END` matches with the rotated unit. For example, `"Hmm. "*400 + "Hm"` gives `'m. Hm'`, and the same holds for every cut. Test pinning this: `test_a_loop_is_found_when_the_stream_ends_inside_a_unit` (tests/test_llm_degeneracy.py).
 Evidence: `degeneracy.py:110` anchors the regex with `\Z`, and the whitespace normalisation plus `strip()` (`:121`) helps only for
 whitespace. A tail in the middle of a unit ("Hmm. Hmm. Hm") does not match.
 Impact: a watcher polling mid-delta gets intermittent `None`, which delays detection by one or more polls. This is not a correctness

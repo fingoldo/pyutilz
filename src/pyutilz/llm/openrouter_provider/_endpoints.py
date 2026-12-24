@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any
 
 from pyutilz.llm.openrouter_provider._health import _summarize_endpoints, reaches_uptime
 from pyutilz.llm.openrouter_provider._request import catalogue_id
+from pyutilz.core.env_number import finite_float
 
 # The logger name the methods used before the split, so existing log filters and handlers keep matching.
 logger = logging.getLogger("pyutilz.llm.openrouter_provider._provider")
@@ -191,13 +192,10 @@ class OpenRouterEndpointsMixin:
 
         def _to_float(v: Any) -> float | None:
             """Coerce ``v`` to float, returning None for None or unconvertible values."""
-            if v is None:
-                return None
-            try:
-                return float(v)
-            except (TypeError, ValueError) as exc:
-                logger.debug("_to_float: credits value is not numeric: %s: %s", type(exc).__name__, exc)
-                return None
+            number = finite_float(v)
+            if number is None and v is not None:
+                logger.debug("_to_float: credits value is not numeric: %r", v)
+            return number
 
         granted = _to_float(data.get("total_credits"))
         used = _to_float(data.get("total_usage"))

@@ -188,6 +188,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- nan and inf in settings and provider answers are refused; several failures that were silent are now logged; llm token and price caches no longer overwrite a newer answer.
 - `debugged` refuses coroutine and generator functions, whose errors it never saw.
 - The host route key no longer depends on which BLAS libraries were imported first.
 - Large JSON integers stay exact with orjson, and only jit decorator arguments change a kernel's code version.

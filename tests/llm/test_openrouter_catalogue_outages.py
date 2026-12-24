@@ -197,7 +197,7 @@ class TestAClaudeModelThatTheTableLacks:
         async def heart() -> None:
             while True:
                 beats.append(1)
-                await asyncio.sleep(0.01)
+                await asyncio.sleep(0.01)  # wallclock-ok: a heartbeat that shows the loop goes on
 
         async def look_up() -> Any:
             beating = asyncio.ensure_future(heart())

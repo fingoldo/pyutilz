@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import base64
 import shutil
+import os
 import subprocess
 import sys
 
@@ -15,6 +16,11 @@ import pytest
 from tests.ci_script_support import SCRIPTS, ci_script
 
 pytestmark = pytest.mark.skipif(shutil.which("git") is None, reason="git is not on PATH")
+
+
+def _git_env():
+    """The environment without the GIT_* variables of a hook, which would point git at another repository."""
+    return {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
 
 
 @pytest.fixture
@@ -27,7 +33,7 @@ def script(monkeypatch):
 @pytest.fixture
 def remote(tmp_path):
     folder = tmp_path / "remote.git"
-    subprocess.run(["git", "init", "--quiet", "--bare", str(folder)], check=True)
+    subprocess.run(["git", "init", "--quiet", "--bare", str(folder)], check=True, env=_git_env())
     return folder
 
 
@@ -41,7 +47,7 @@ def _branch(remote):
     """The files on the branch with their text, and the messages of its commits, the newest first."""
 
     def git(*arguments):
-        return subprocess.run(["git", *arguments], cwd=remote, check=True, capture_output=True, text=True, encoding="utf-8").stdout
+        return subprocess.run(["git", *arguments], cwd=remote, check=True, capture_output=True, text=True, encoding="utf-8", env=_git_env()).stdout
 
     files = git("ls-tree", "--name-only", "badges").split()
     return {name: git("show", f"badges:{name}") for name in files}, git("log", "--format=%s", "badges").splitlines()

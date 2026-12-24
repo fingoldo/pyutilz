@@ -166,7 +166,7 @@ def post_filemaker_record(filemaker_url: str, layout: str, data: dict, num_attem
     connection broke after the insert had been sent, the message says that the record may have been created: look for it before you insert it again.
     """
     last_error: Any = None
-    for _ in range(num_attempts):
+    for _ in range(num_attempts):  # retry-safe: sent again only after the server refused the token or could not be reached
         try:
             res = web.get_url(filemaker_url + f"/layouts/{quote(str(layout), safe='')}/records/", verb="post", json=data, idempotent=False)
         except Exception as e:

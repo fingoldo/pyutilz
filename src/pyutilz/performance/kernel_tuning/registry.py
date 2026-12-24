@@ -358,7 +358,7 @@ def _wants_grid_placements(kwargs: dict) -> bool:
 
 def _defining_module(spec: "TunerSpec") -> str:
     """The module of the first variant of ``spec`` (of its tuner when it lists none)."""
-    functions = tuple(spec.variant_fns or ()) or (spec.tuner,)
+    functions = tuple(spec.variant_fns) if spec.variant_fns else (spec.tuner,)
     return str(getattr(functions[0], "__module__", None))
 
 

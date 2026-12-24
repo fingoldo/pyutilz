@@ -318,7 +318,7 @@ def log_excerpt(text: object, limit: int = 200) -> str:
     'xxxxx... (5000 characters)'
     """
     whole = text if isinstance(text, str) else str(text)
-    shown = " ".join(redact_secrets(whole[: limit + _EXCERPT_OVERLAP]).split())
+    shown = " ".join(redact_secrets(whole[: limit + _EXCERPT_OVERLAP], limit=None).split())
     if len(shown) <= limit and len(whole) <= limit + _EXCERPT_OVERLAP:
         return shown
     return f"{shown[:limit]}... ({len(whole)} characters)"

@@ -145,7 +145,7 @@ class TestAnAnswer:
             with guard:
                 under_way.append(1)
                 most.append(len(under_way))
-            time.sleep(0.05)
+            time.sleep(0.05)  # wallclock-ok: keeps requests in flight together, the overlap is what is counted
             with guard:
                 under_way.pop()
             return says("ok")(body)
@@ -376,7 +376,7 @@ class TestAnAnswerThatBreaksOff:
             with track_stream_progress() as progress:
                 call = asyncio.ensure_future(provider.generate("q"))
                 while not progress.answer_tail and not call.done():
-                    await asyncio.sleep(0.01)
+                    await asyncio.sleep(0.01)  # wallclock-ok: polls for a flag that another thread sets, under a bound
                 call.cancel()
                 with pytest.raises(asyncio.CancelledError):
                     await call

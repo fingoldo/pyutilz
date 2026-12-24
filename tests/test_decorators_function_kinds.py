@@ -52,7 +52,7 @@ def test_the_breaker_counts_the_failures_of_a_coroutine():
 def test_a_coroutine_is_stopped_at_the_timeout():
     @timeout_wrapper(timeout=0.05)
     async def ask() -> str:
-        await asyncio.sleep(30)
+        await asyncio.Event().wait()  # never set: the call ends only by being stopped
         return "late"
 
     assert asyncio.run(ask()) is None
@@ -63,7 +63,7 @@ def test_the_duration_of_a_coroutine_is_that_of_its_work(caplog):
 
     @log_duration(threshold=0.01)
     async def ask() -> int:
-        await asyncio.sleep(0.05)
+        await asyncio.sleep(0.05)  # wallclock-ok: a measured duration is the subject, only its lower bound is asserted
         return 1
 
     assert asyncio.run(ask()) == 1

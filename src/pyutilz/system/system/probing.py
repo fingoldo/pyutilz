@@ -146,16 +146,15 @@ def get_linux_board_info() -> dict:
     """
     board_info = {}
     try:
-        # Linux sysfs files are ASCII-only by spec, but explicit encoding
-        # avoids the locale-dependent default that crashes on Windows
-        # (cp1251) if this code path is ever exercised under WSL.
-        with open("/sys/devices/virtual/dmi/id/board_vendor", encoding="utf-8") as f:
+        # Linux sysfs files are ASCII by spec; the explicit encoding avoids the locale-dependent default, and a vendor that
+        # writes another byte into them must not take the whole answer away.
+        with open("/sys/devices/virtual/dmi/id/board_vendor", encoding="utf-8", errors="replace") as f:
             board_info["Vendor"] = f.read().strip()
-        with open("/sys/devices/virtual/dmi/id/board_name", encoding="utf-8") as f:
+        with open("/sys/devices/virtual/dmi/id/board_name", encoding="utf-8", errors="replace") as f:
             board_info["Name"] = f.read().strip()
-        with open("/sys/devices/virtual/dmi/id/board_version", encoding="utf-8") as f:
+        with open("/sys/devices/virtual/dmi/id/board_version", encoding="utf-8", errors="replace") as f:
             board_info["Version"] = f.read().strip()
-    except FileNotFoundError as e:
+    except OSError as e:
         logger.error("Error reading board information: %s", e)
     return board_info
 

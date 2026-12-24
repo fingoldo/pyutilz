@@ -38,6 +38,7 @@ from pyutilz.system.system import (
     get_gpu_cuda_capabilities,
     get_gpuutil_gpu_info,
 )
+from pyutilz.core.env_number import finite_float
 
 logger = logging.getLogger(__name__)
 
@@ -685,7 +686,7 @@ def _current_device_id() -> int:
         rt = cuda_runtime_api()
         return int(rt.getDevice()) if rt is not None else 0
     except Exception as e:  # swallow-ok: no device to ask about
-        logger.debug("current CUDA device unknown: %s: %s", type(e).__name__, e)
+        logger.warning("current CUDA device unknown, device 0 is assumed: %s: %s", type(e).__name__, e)
         return 0
 
 
@@ -889,8 +890,8 @@ def _static_gpu_caps(device_id: int = 0) -> Optional[dict]:
             if int(g["id"]) == int(device_id):
                 # Recorded here only as the STARTING value; ``gpu_capability_summary`` overwrites it
                 # with a live reading, since free VRAM is the one field that genuinely moves.
-                summary["free_vram_gb"] = float(g.get("memoryFree", 0.0))
-                summary["total_vram_gb"] = float(g.get("memoryTotal", 0.0))
+                summary["free_vram_gb"] = finite_float(g.get("memoryFree", 0.0))
+                summary["total_vram_gb"] = finite_float(g.get("memoryTotal", 0.0))
                 summary["name"] = g.get("name")
                 break
         except (KeyError, TypeError, ValueError):
@@ -912,7 +913,7 @@ def free_vram_gb(device_id: int = 0) -> Optional[float]:
     for g in _gputil_to_cuda_ids(get_gpuutil_gpu_info(attrs="id,memoryFree,uuid") or []):
         try:
             if int(g["id"]) == int(device_id):
-                return float(g.get("memoryFree", 0.0))
+                return finite_float(g.get("memoryFree", 0.0))
         except (KeyError, TypeError, ValueError):  # noqa: PERF203 -- a malformed GPUtil row must be skipped, not abort the scan
             continue
     return None

@@ -21,6 +21,7 @@ from functools import lru_cache
 from typing import Any, Callable, Dict, Generic, List, Optional, TypeVar
 
 from pyutilz.system.gpu_dispatch import cuda_runtime_api, gpu_capability_summary
+from pyutilz.core.env_number import finite_float
 
 logger = logging.getLogger(__name__)
 
@@ -305,10 +306,9 @@ def _numba_threads() -> int:
 
 def _vram_class(total_vram: object) -> str:
     """Total VRAM rounded up to a power-of-two GiB class (``vram8g``); GPUtil reports MiB, the summary key says GB, so both scales are accepted."""
-    try:
-        value = float(total_vram)  # type: ignore[arg-type]  # object from a loosely-typed summary dict; the except covers a non-numeric value
-    except (TypeError, ValueError) as exc:
-        logger.warning("_vram_class: total VRAM is not numeric, class reported as unknown: %s: %s", type(exc).__name__, exc)
+    value = finite_float(total_vram)
+    if value is None:
+        logger.warning("_vram_class: total VRAM is not numeric, class reported as unknown: %r", total_vram)
         return "vramx"
     if value <= 0:
         return "vramx"
@@ -357,10 +357,9 @@ def _legacy_gpu_identity_suffix() -> str:
 
 def _vram_gib(total_vram: object) -> str:
     """Total VRAM rounded to the nearest GiB (``vram12g``); GPUtil reports MiB, the summary key says GB, so both scales are accepted. ``vramx`` when it cannot be read."""
-    try:
-        value = float(total_vram)  # type: ignore[arg-type]  # object from a loosely-typed summary dict; the except covers a non-numeric value
-    except (TypeError, ValueError) as exc:
-        logger.warning("_vram_gib: total VRAM is not numeric, reported as unknown: %s: %s", type(exc).__name__, exc)
+    value = finite_float(total_vram)
+    if value is None:
+        logger.warning("_vram_gib: total VRAM is not numeric, reported as unknown: %r", total_vram)
         return "vramx"
     if value <= 0:
         return "vramx"
@@ -370,11 +369,9 @@ def _vram_gib(total_vram: object) -> str:
 
 def _rounded_clock(clock_khz: object) -> str:
     """The rated maximum SM clock rounded to 100 MHz as a key fragment (``f16``: 1.6 GHz); ``fx`` when it is not reported."""
-    try:
-        khz = float(clock_khz)  # type: ignore[arg-type]  # object from a loosely-typed summary dict; the except covers a non-numeric value
-    except (TypeError, ValueError):  # best-effort: the rated clock is optional in the summary, ``fx`` is the key fragment of a host that does not report it (not an error to warn about on every key)
-        return "fx"
-    return f"f{round(khz / 1e5)}" if khz > 0 else "fx"
+    # best-effort: the rated clock is optional in the summary, ``fx`` is the key fragment of a host that does not report it (not an error to warn about on every key)
+    khz = finite_float(clock_khz)
+    return f"f{round(khz / 1e5)}" if khz is not None and khz > 0 else "fx"
 
 
 _HW_FP_DISK_FILENAME = ".hw_fingerprint.json"

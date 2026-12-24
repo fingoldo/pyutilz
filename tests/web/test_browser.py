@@ -268,7 +268,7 @@ def _is_open(port: int) -> bool:
 def _closes(port: int) -> bool:
     end = time.monotonic() + 20
     while _is_open(port) and time.monotonic() < end:
-        time.sleep(0.02)
+        time.sleep(0.02)  # wallclock-ok: polls a port of another process, under a deadline
     return not _is_open(port)
 
 

@@ -12,7 +12,6 @@ consecutive read timeouts (``PYUTILZ_LLM_MAX_CONSECUTIVE_TIMEOUTS``, default 3, 
 
 from __future__ import annotations  # PEP 604 in a runtime-evaluated annotation below; the floor is 3.8
 
-import functools
 import inspect
 import logging
 import time
@@ -51,9 +50,8 @@ def log_retry(retry_state: Any) -> None:
 # actually produce 5, 5, 8, 16, 32, 64, 128, 256, 300 -- the first two attempts both floor at 5s
 # before the doubling pattern becomes visible, not a clean 5/10/20/... sequence), capped at 300s
 # (5 min), plus random jitter to avoid thundering herd.
-@functools.lru_cache(maxsize=1)
 def retry_wait() -> Any:
-    """The shared wait strategy, built on first use so tenacity is imported lazily (the llm modules import without it)."""
+    """The shared wait strategy. tenacity is imported here, not at the top: the llm modules import without it."""
     from tenacity import wait_exponential, wait_random
 
     return wait_exponential(multiplier=2, min=5, max=300) + wait_random(0, 5)

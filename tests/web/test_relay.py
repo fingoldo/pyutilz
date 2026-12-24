@@ -107,7 +107,7 @@ def _tunnel(port: int) -> socket.socket:
 def _wait_until(true) -> bool:
     end = time.monotonic() + _SECONDS
     while not true() and time.monotonic() < end:
-        time.sleep(0.02)
+        time.sleep(0.02)  # wallclock-ok: polls a relay thread, under a deadline
     return true()
 
 

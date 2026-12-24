@@ -187,15 +187,15 @@ class DecisionAnswer:
 class DecisionResult:
     """A parsed decisions response. ``missing`` lists asked ids with no usable answer (treat as abstain)."""
 
-    answers: Dict[str, DecisionAnswer]
+    answers: Dict[str, DecisionAnswer]  # audit-exempt: unread_declared_field -- part of the result, read by the caller
     missing: List[str]
     model: str
     generation_id: str
     provider: str
     input_tokens: int
-    output_tokens: int
+    output_tokens: int  # audit-exempt: unread_declared_field -- part of the result, read by the caller
     cost_usd: Optional[float]
-    latency_s: float
+    latency_s: float  # audit-exempt: unread_declared_field -- part of the result, read by the caller
     raw: Dict[str, Any] = field(default_factory=dict)
 
     @property

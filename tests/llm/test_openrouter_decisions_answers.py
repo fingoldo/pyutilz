@@ -175,7 +175,7 @@ class TestAnAttemptWhoseAnswerIsLost:
 
         async def never(_request: Any) -> Any:
             arrived[0].set()
-            await asyncio.sleep(3600)
+            await asyncio.Event().wait()  # never set: the call ends only by being stopped
 
         client = OpenRouterDecisionsClient("key", async_transport=httpx.MockTransport(never))
 

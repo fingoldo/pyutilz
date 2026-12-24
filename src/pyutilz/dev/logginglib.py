@@ -645,7 +645,7 @@ def debugged(max_retries: int = 3) -> Callable[[Callable[..., Any]], Callable[..
             attempts = 0
             while True:
                 try:
-                    return func(*args, **kwargs)
+                    return func(*args, **kwargs)  # retry-safe: only in an interactive debugging session, on the person's own command
                 except Exception as e:  # noqa: PERF203 -- per-attempt retry loop; the try/except IS the retry mechanism
                     if logger is not None:
                         logger.exception(e)

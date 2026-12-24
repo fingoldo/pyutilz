@@ -43,6 +43,7 @@ from pyutilz.core import jsonlib
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, AsyncIterator, Awaitable, Callable, Dict, Iterable, List, Optional, Union
+import math
 
 logger = logging.getLogger(__name__)
 
@@ -277,10 +278,11 @@ def _int_or_none(value: Any) -> Optional[int]:
 def _float_or_none(value: Any) -> Optional[float]:
     """``value`` as a float, or ``None`` when it is missing or not a number."""
     try:
-        return None if value is None else float(value)
+        number = None if value is None else float(value)
     except (TypeError, ValueError) as exc:
         logger.debug("_float_or_none: value is not a float: %s: %s", type(exc).__name__, exc)
         return None
+    return number if number is None or math.isfinite(number) else None
 
 
 def _str_or_none(value: Any) -> Optional[str]:

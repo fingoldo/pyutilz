@@ -142,7 +142,7 @@ class TestCoroutines:
         @ll.logged(include_node_ip=False)
         async def load(n, password, **_):
             """Take a while."""
-            await asyncio.sleep(0.05)
+            await asyncio.sleep(0.05)  # wallclock-ok: a measured duration is the subject, only its lower bound is asserted
             return n * 2
 
         assert inspect.iscoroutinefunction(load)
@@ -157,7 +157,7 @@ class TestCoroutines:
         @ll.logged(include_node_ip=False)
         async def load(**_):
             """Fail after a while."""
-            await asyncio.sleep(0.02)
+            await asyncio.sleep(0.02)  # wallclock-ok: a measured duration is the subject, only its lower bound is asserted
             raise RuntimeError("late failure")
 
         with pytest.raises(RuntimeError, match="late failure"):
@@ -179,7 +179,7 @@ class TestCoroutines:
         @ll.logged(include_node_ip=False)
         async def load(**_):
             """Longer than the caller waits."""
-            await asyncio.sleep(30)
+            await asyncio.Event().wait()  # never set: the call ends only by being stopped
 
         async def main():
             """Give up on it."""
@@ -251,7 +251,7 @@ class TestActivitiesRunTwice:
         durations = []
         for pause in (0.03, 0.06):
             ll.log_activity(log, "load", verbose=False)
-            time.sleep(pause)
+            time.sleep(pause)  # wallclock-ok: a measured duration is the subject, only its lower bound is asserted
             durations.append(ll.log_activity(log, "process", verbose=False))
         ll.log_activity(log, "", verbose=False)
 
@@ -345,7 +345,7 @@ class TestNodeIp:
         def slow_lookup():
             """Long enough for the other callers to arrive."""
             lookups.append(1)
-            time.sleep(0.2)
+            time.sleep(0.2)  # wallclock-ok: holds the first caller while the other threads arrive
             return "9.9.9.9"
 
         monkeypatch.setattr(pyutilz.web, "get_external_ip", slow_lookup)

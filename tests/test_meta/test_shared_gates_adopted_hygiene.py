@@ -74,6 +74,8 @@ from py_ci_shared.disposition_test_references import assert_disposition_tests_ex
 from py_ci_shared.workflow_runner_labels import assert_workflow_runner_labels_pinned
 from py_ci_shared.wrapper_protocol_parity import assert_wrapper_protocol_parity
 
+from pyutilz.database._keepalives import TCP_KEEPALIVES
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SRC = REPO_ROOT / "src" / "pyutilz"
 TESTS = REPO_ROOT / "tests"
@@ -91,7 +93,6 @@ def _py_files(root: Path) -> list[Path]:
 _SRC_GATES = [
     assert_cancellation_prone_moments,
     assert_no_connect_error_echo,
-    assert_every_connection_has_liveness_kwargs,
     assert_constant_fallback_cache_key,
     assert_cuda_kernel_integer_width,
     assert_hardcoded_seed_in_library,
@@ -113,6 +114,11 @@ _SRC_GATES = [
     assert_no_vendored_internal_imports,
     assert_wrapper_protocol_parity,
 ]
+
+
+def test_every_connection_is_told_to_keep_itself_alive():
+    trusted = {"pyutilz.database._keepalives.TCP_KEEPALIVES": tuple(TCP_KEEPALIVES)}
+    assert assert_every_connection_has_liveness_kwargs(SRC, trusted_mappings=trusted, min_files=FLOOR) is None
 
 
 @pytest.mark.parametrize("gate", _SRC_GATES, ids=lambda g: g.__module__.rsplit(".", 1)[-1])

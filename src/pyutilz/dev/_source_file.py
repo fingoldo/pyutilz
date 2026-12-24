@@ -13,6 +13,7 @@ from __future__ import annotations
 import contextlib
 import difflib
 import io
+import logging
 import os
 import re
 import tokenize
@@ -22,6 +23,8 @@ from pathlib import Path
 from typing import Iterable, List, Sequence, Set, Tuple, Union
 
 from pyutilz.core.atomic_write import replace_content
+
+logger = logging.getLogger(__name__)
 
 _LINE_END = re.compile(r"\r\n|\r|\n")
 #: A comment that means something only in the first two lines of a file: the interpreter to start and the encoding.
@@ -164,9 +167,11 @@ def write_two(target: Path, target_data: bytes, source: Path, source_data: bytes
     try:
         replace_content(source, source_data)
     except BaseException:
-        with contextlib.suppress(OSError):
+        try:
             if before is None:
                 os.remove(target)
             else:
                 replace_content(target, before)
+        except OSError as e:
+            logger.error("%s cannot be put back after the write of %s failed, the moved code is now in both: %s", target, source, e)
         raise

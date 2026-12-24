@@ -161,7 +161,9 @@ def test_anthropic(model: str, thinking: Any, max_tokens: int, expected: dict[st
 )
 def test_claude_code_gets_both(thinking: Any, effort: str | None, tokens: int) -> None:
     """The command line takes an effort, for the models that think adaptively, and its environment a number, for the others."""
-    for same in [thinking, np.int64(thinking)] if type(thinking) is int else [thinking]:
+    spellings = [thinking, np.int64(thinking)] if type(thinking) is int else [thinking]
+    assert spellings
+    for same in spellings:
         assert claude_code_effort(same) == effort
         assert claude_code_thinking_tokens(same) == tokens
 

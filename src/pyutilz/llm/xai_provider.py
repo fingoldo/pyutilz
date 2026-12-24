@@ -277,7 +277,9 @@ class XAIProvider(OpenAICompatibleProvider):
         if extra_body:
             body = merge_extra_body(body, extra_body)
         async with self.semaphore:
-            resp = await self._client.post("/responses", json=body, timeout=self._request_timeout({**body, "max_tokens": budget}))
+            resp = await self._client.post(  # retry-safe: a completion changes nothing on the server; a repeat costs tokens only
+                "/responses", json=body, timeout=self._request_timeout({**body, "max_tokens": budget})
+            )
             self._capture_rate_limit_headers(resp.headers)
             self._handle_special_status(resp)
             if resp.status_code >= 300 and not status_is_transient(resp.status_code):

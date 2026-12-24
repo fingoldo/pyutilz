@@ -28,4 +28,5 @@ def refuse_generator(func: Callable[..., Any], decorator: str) -> None:
 
 def name_of(func: Callable[..., Any]) -> str:
     """The name for a log message; a ``partial`` or an object with ``__call__`` has no ``__name__``."""
-    return getattr(func, "__name__", None) or repr(func)
+    name = getattr(func, "__name__", None)
+    return name if name else repr(func)

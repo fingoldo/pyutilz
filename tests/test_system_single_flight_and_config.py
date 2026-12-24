@@ -11,6 +11,12 @@ from pyutilz.system.single_flight_cache import SingleFlightCache
 from pyutilz.web.cached_client import CachedHttpClient, _Answer
 
 
+async def _let_others_run() -> None:
+    """Give every task that is ready a few turns of the loop; none of them waits for time."""
+    for _ in range(10):
+        await asyncio.sleep(0)
+
+
 class _Refusing(dict):
     def __setitem__(self, key, value):
         raise ValueError("value too large")
@@ -30,10 +36,10 @@ async def _shared(flight, store, interrupt=None):
     first = asyncio.ensure_future(flight.get_or_fetch(store, "k", fetch, default=-1))
     await started.wait()
     second = asyncio.ensure_future(flight.get_or_fetch(store, "k", fetch, default=-1))
-    await asyncio.sleep(0.01)
+    await _let_others_run()
     if interrupt:
         interrupt(flight, first)
-        await asyncio.sleep(0.01)
+        await _let_others_run()
     release.set()
     results = await asyncio.gather(first, second, return_exceptions=True)
     return results, len(calls)

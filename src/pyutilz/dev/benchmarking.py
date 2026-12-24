@@ -99,7 +99,7 @@ def _preserve_axis_value(value):
     emitted ``<dim>_max`` bounds indistinguishable to the kernel_tuning_cache matcher.
     """
     try:
-        if float(value) == int(value):
+        if float(value) == int(value):  # non-finite-ok: int() raises for nan and inf, and the value is kept
             return int(value)
     except (TypeError, ValueError, OverflowError) as exc:
         logger.debug("_preserve_axis_value: axis value is not an int, keeping it unchanged: %s: %s", type(exc).__name__, exc)

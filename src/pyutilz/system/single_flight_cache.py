@@ -191,7 +191,7 @@ class SingleFlightCache(Generic[_K, _V]):
                 value = await fetcher()
             except Exception:
                 # Do NOT cache the default -- a transient failure must not poison the cache for the remainder of its lifetime/TTL.
-                logger.debug("SingleFlightCache.get_or_fetch: fetcher for %r raised; returning default (not cached)", key, exc_info=True)
+                logger.warning("SingleFlightCache.get_or_fetch: fetcher for %r raised; returning default (not cached)", key, exc_info=True)
                 outcome = _FAILED
                 return default
             outcome = value

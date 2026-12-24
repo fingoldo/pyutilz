@@ -75,7 +75,7 @@ def _linux_machine_id() -> str:
     """The id that D-Bus or systemd gave the installation, blank when neither did."""
     for path in _LINUX_MACHINE_ID_FILES:
         try:
-            with open(path, encoding="utf-8") as f:
+            with open(path, encoding="utf-8", errors="replace") as f:
                 machine_id = f.read().strip()
         except OSError as e:
             logger.debug("No machine id in %s: %s", path, e)

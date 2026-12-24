@@ -67,7 +67,7 @@ into an outer `StreamProgress`. The one-stream-per-block rule is documented on `
 ### CORE-10
 **Disposition:** NOT A DEFECT -- measured: a tail that ends mid-unit is still periodic, so `_LOOP_AT_END` matches with the rotated unit.
 For example, `"Hmm. "*400 + "Hm"` gives `'m. Hm'`, and the same holds for every cut. Test pinning this:
-`TestRepetitionLoopMidUnit` (5 cut points).
+`test_a_loop_is_found_when_the_stream_ends_inside_a_unit` (tests/test_llm_degeneracy.py).
 
 ### CORE-11
 **Disposition:** RESOLVED -- `_longest_prefix_pricing` and `longest_prefix_lookup` now share one `_longest_prefix_match` (`base.py:307`). The

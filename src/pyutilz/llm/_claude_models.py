@@ -272,8 +272,8 @@ def _openrouter_claude_spec(name: str) -> tuple[str, ClaudeModelSpec] | None:
             found = (listing_id, spec)
             break
     with _openrouter_specs_lock:
-        if _openrouter_specs_source is catalogue:
-            if len(_openrouter_specs) >= _OPENROUTER_LOOKUPS_MAX_SIZE and name not in _openrouter_specs:
+        if _openrouter_specs_source is catalogue and name not in _openrouter_specs:
+            if len(_openrouter_specs) >= _OPENROUTER_LOOKUPS_MAX_SIZE:
                 # bounded FIFO: evict the oldest name, which costs at most one re-lookup
                 _openrouter_specs.pop(next(iter(_openrouter_specs)), None)
             _openrouter_specs[name] = found

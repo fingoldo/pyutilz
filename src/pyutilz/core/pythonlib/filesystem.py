@@ -129,7 +129,7 @@ def load_file(fpath: str, unpickle_to_pd: bool = True, *, allow_unverified: Opti
         if fpath.lower().endswith(".joblib"):
             import joblib
 
-            return joblib.load(io.BytesIO(_read_verified_pickle(fpath, allow_unverified)))  # nosec B301 - sidecar verified in _read_verified_pickle
+            return joblib.load(io.BytesIO(_read_verified_pickle(fpath, allow_unverified)))  # deserialize-ok: verified by _read_verified_pickle  # nosec B301 - sidecar verified in _read_verified_pickle
         elif fpath.lower().endswith(".pckl"):
             if unpickle_to_pd:
                 # Imported here, not at function entry: only this branch needs pandas, and a
@@ -142,7 +142,7 @@ def load_file(fpath: str, unpickle_to_pd: bool = True, *, allow_unverified: Opti
                 if not payload.startswith(b"\x80"):  # no plain pickle: what ObjectsDumper writes is compressed by joblib
                     import joblib
 
-                    return joblib.load(io.BytesIO(payload), **kwargs)  # nosec B301 - sidecar verified in _read_verified_pickle
+                    return joblib.load(io.BytesIO(payload), **kwargs)  # deserialize-ok: verified above  # nosec B301 - sidecar verified in _read_verified_pickle
                 return pd.read_pickle(io.BytesIO(payload), **kwargs)  # deserialize-ok: the bytes come from _read_verified_pickle, which checks the sha256 sidecar first  # nosec B301 - sidecar verified in _read_verified_pickles deserializing a named local file
             from pyutilz.core.safe_pickle import safe_load
 
@@ -391,7 +391,7 @@ def suppress_stdout_stderr() -> Iterator[None]:
     """
     with _Silence.lock:
         if _Silence.depth == 0:
-            _Silence.devnull = open(os.devnull, "w", encoding="utf-8")  # pylint: disable=consider-using-with  # closed by the last block
+            _Silence.devnull = open(os.devnull, "w", encoding="utf-8")  # pylint: disable=consider-using-with  # lock-io-ok: opening os.devnull does not block  # audit-exempt: resource_handle_safety -- closed by the last block
             _Silence.real_stdout, _Silence.real_stderr = sys.stdout, sys.stderr
             sys.stdout = sys.stderr = _Silence.devnull
         _Silence.depth += 1

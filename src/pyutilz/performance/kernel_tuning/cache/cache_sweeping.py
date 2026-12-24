@@ -186,12 +186,15 @@ class _CacheSweepClaimMixin(_CacheState):
         aside = f"{marker}.stale.{os.getpid()}.{threading.get_ident()}.{time.time_ns()}"
         try:
             os.replace(marker, aside)
-        except OSError:
+        except OSError as e:
+            logger.warning("kernel_tuning_cache: the stale sweep marker %s cannot be taken: %s: %s", marker, type(e).__name__, e)
             return False
         stale = self._decide_steal(aside)[0]
         if not stale:  # another stealer was faster and this is its new marker: give it back
-            with contextlib.suppress(OSError):
+            try:
                 os.link(aside, marker)
+            except OSError as e:
+                logger.warning("kernel_tuning_cache: the sweep marker %s of another process cannot be put back: %s: %s", marker, type(e).__name__, e)
         with contextlib.suppress(OSError):
             os.remove(aside)
         if not stale:

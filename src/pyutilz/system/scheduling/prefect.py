@@ -176,7 +176,8 @@ def wait_for_absense_of_tasks(
         except PrefectUnavailableError:
             raise
         except Exception as e:  # a failed query says nothing: ask again, never take it for "nothing is running"
-            (logger or logging.getLogger(__name__)).warning("could not ask Prefect about running tasks: %s: %s", type(e).__name__, e)
+            log = logger if logger is not None else logging.getLogger(__name__)
+            log.warning("could not ask Prefect about running tasks: %s: %s", type(e).__name__, e)
             busy = True
         if busy:
             n += 1

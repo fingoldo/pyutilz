@@ -143,7 +143,7 @@ def may_have_been_served(exc: BaseException) -> bool:
     return not isinstance(exc, Exception) or any(cls.__name__ in _LOST_ANSWERS for cls in type(exc).__mro__)
 
 
-@functools.lru_cache(maxsize=None)  # one entry per class of a client that was ever raised
+@functools.lru_cache(maxsize=256)  # one entry per class of a client that was raised; far more than the SDKs have
 def _joint_class(cls: type) -> type:
     """The class that is an ``LLMProviderError`` and a ``cls``. It keeps the name of ``cls``, which logs show and some callers compare."""
     names = {

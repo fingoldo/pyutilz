@@ -191,7 +191,7 @@ def rexecute(method_name: str, *args, max_retries: Any = None, replay: bool = Fa
     attempt = 0
     while True:
         try:
-            res = method(*args, **kwargs)
+            res = method(*args, **kwargs)  # retry-safe: the handler below sends again only what reads, what leaves the same data, or with replay=True
         except RedisAuthenticationError:  # noqa: PERF203 -- per-attempt retry loop; the try/except IS the retry mechanism
             # Regression fix: AuthenticationError (wrong password) is a SUBCLASS of
             # ConnectionError in redis-py -- a permanent, non-transient failure was previously

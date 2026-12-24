@@ -19,12 +19,14 @@ class TestSetAllocatorDefaults:
         monkeypatch.setenv(NAME, "placeholder")  # so that the variable is removed again after the test
         monkeypatch.delenv(NAME)
         _polars_env.set_allocator_defaults()
-        assert os.environ[NAME] == "muzzy_decay_ms:0"
+        given_back = os.environ[NAME] == "muzzy_decay_ms:0"
+        assert given_back
 
     def test_a_setting_of_the_user_is_kept(self, monkeypatch):
         monkeypatch.setenv(NAME, "background_thread:true")
         _polars_env.set_allocator_defaults()
-        assert os.environ[NAME] == "background_thread:true"
+        kept = os.environ[NAME] == "background_thread:true"
+        assert kept
 
 
 class TestImport:

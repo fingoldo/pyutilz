@@ -166,7 +166,7 @@ def _run_statement(call: Call, data: Any) -> Any:
     """Send the statement, again where that is safe, and return its cursor; None when it creates a table that exists already."""
     attempts = _DEFAULT_ATTEMPTS if call.max_retries is None else call.max_retries
     attempt = 0
-    while True:
+    while True:  # retry-safe: may_repeat() allows it only where the statement cannot have been applied or repeating it changes nothing
         attempt += 1
         conn = _facade.conn
         inside_transaction = in_transaction(conn)
@@ -834,8 +834,8 @@ def execute_alchemy(sql: str, max_retries: int = 3) -> None:
                 connected = True
                 # SQLAlchemy 1.4 has no Connection.commit(); there the transaction that begin() returns is committed.
                 transaction = connection if hasattr(connection, "commit") else connection.begin()
-                connection.execute(sqlalchemy.text(sql))
-                transaction.commit()
+                connection.execute(sqlalchemy.text(sql))  # retry-safe: repeated only before a connection came about or after the server rolled it back
+                transaction.commit()  # retry-safe: repeated only before a connection came about or after the server rolled it back
             return
         except Exception as e:
             logger.exception(e)

@@ -208,7 +208,7 @@ def _wait_until(done, seconds: float = 30.0) -> None:
     deadline = time.monotonic() + seconds
     while not done():
         assert time.monotonic() < deadline, "it did not happen"
-        time.sleep(0.005)
+        time.sleep(0.005)  # wallclock-ok: polls a sampling thread, under a deadline
 
 
 def test_a_reading_is_the_number_in_front_of_its_unit():

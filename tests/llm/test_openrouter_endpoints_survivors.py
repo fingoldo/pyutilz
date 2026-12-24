@@ -233,7 +233,7 @@ class TestGetAccountCredits:
         out = _run(host.get_account_credits())
         assert out["total_granted"] is None
         assert out["balance_usd"] is None
-        assert "_to_float: credits value is not numeric: ValueError" in caplog.text
+        assert "_to_float: credits value is not numeric: 'abc'" in caplog.text
 
     def test_a_failed_key_lookup_leaves_the_free_tier_flag_unknown_and_is_logged(self, caplog):
         host = self._host({"total_credits": 0, "total_usage": 0}, key_fails=True)

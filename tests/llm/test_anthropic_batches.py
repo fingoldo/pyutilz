@@ -517,7 +517,7 @@ class TestAFailureOnTheWay:
         async def give_up(provider: Any) -> None:
             call = asyncio.ensure_future(provider.generate_message_batch(TWO))
             while not asked.is_set() and not call.done():
-                await asyncio.sleep(0.01)
+                await asyncio.sleep(0.01)  # wallclock-ok: polls for a flag that another thread sets, under a bound
             call.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await call

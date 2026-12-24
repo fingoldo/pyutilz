@@ -481,7 +481,7 @@ class OpenAICompatibleProvider(RequestBodyMixin, _reasoning.ReasoningCaptureMixi
         async with self.semaphore:
             body = self._request_body(prompt, system, temperature, budget, rf, thinking, images, tools, tool_choice, extra_body)
             try:
-                content = await self._post_and_unwrap(body)
+                content = await self._post_and_unwrap(body)  # retry-safe: a completion changes nothing on the server; a repeat costs tokens only
             except LLMTruncationError as truncation:
                 # A length-capped EMPTY answer under response_format is the same failure the
                 # re-issue below exists for, wearing a different finish_reason: the model burned
@@ -498,7 +498,9 @@ class OpenAICompatibleProvider(RequestBodyMixin, _reasoning.ReasoningCaptureMixi
                     "- re-issuing once without it before reporting truncation",
                     self._provider_name, self.model_name,
                 )
-                content = await self._post_and_unwrap({k: v for k, v in body.items() if k != "response_format"})
+                content = await self._post_and_unwrap(  # retry-safe: a completion changes nothing on the server; a repeat costs tokens only
+                    {k: v for k, v in body.items() if k != "response_format"}
+                )
                 if not content:
                     raise
             if content is None and rf is not None:
@@ -513,7 +515,9 @@ class OpenAICompatibleProvider(RequestBodyMixin, _reasoning.ReasoningCaptureMixi
                     "%s/%s returned an empty completion under response_format - re-issuing once without it",
                     self._provider_name, self.model_name,
                 )
-                content = await self._post_and_unwrap({k: v for k, v in body.items() if k != "response_format"})
+                content = await self._post_and_unwrap(  # retry-safe: a completion changes nothing on the server; a repeat costs tokens only
+                    {k: v for k, v in body.items() if k != "response_format"}
+                )
             if content is None:
                 # This completion's own count, not the call's sum across POSTs (see `_record_usage`).
                 reasoning = self._last_post_reasoning_tokens

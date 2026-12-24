@@ -875,6 +875,7 @@ class Reach:
 
     def __init__(self, flow: Flow, at_start: Iterable[str] = (), perhaps: Iterable[str] = ()) -> None:
         self.flow = flow
+        at_start, perhaps = tuple(at_start), tuple(perhaps)  # both are read more than once
         self._bit: Dict[str, int] = {}
         for name in [*flow.params, *at_start, *perhaps, *flow.names]:
             if name:

@@ -37,7 +37,7 @@ def is_float(string: Any) -> bool:
     place, so such a value reports ``False`` rather than being silently read as ``15.0``.
     """
     try:
-        float(_strip_thousands_separators(str(string)))
+        float(_strip_thousands_separators(str(string)))  # non-finite-ok: "nan" and "inf" are float literals, which is what is asked
         return True
     except ValueError as exc:
         logger.debug("is_float: value is not a float literal: %s: %s", type(exc).__name__, exc)

@@ -452,7 +452,7 @@ def monitored(  # sync-only: a coroutine result is neither None nor a dict, so t
             if log_data:
                 logger.info(data)
 
-            local_job_id: str = job_id or name_of(func)
+            local_job_id: str = job_id if job_id else name_of(func)
             job_completed(job_id=local_job_id, status=status, data=data, provider=provider, api_key=api_key)
 
             return data
@@ -478,7 +478,7 @@ def _cancelled_at_timeout(func: Callable[..., Any], timeout: float, report_actua
         except asyncio.TimeoutError:
             logger.error("%s timed out after %ss at %s", name, timeout, datetime.now())  # noqa: DTZ005 -- local wall-clock time, for a person
             return None
-        except Exception as e:
+        except Exception as e:  # audit-exempt: log_only_except -- the wrapper's contract is to log a failure and return None
             logger.error("%s failed", name, exc_info=(type(e), e, e.__traceback__))
             return None
         if report_actual_duration:
@@ -520,7 +520,7 @@ def timeout_wrapper(timeout: float = API_TIMEOUT_SEC, report_actual_duration: bo
                 """Executes func in the dedicated thread, stashing its result or exception for the caller to collect."""
                 try:
                     outcome["result"] = func(*args, **kwargs)
-                except BaseException as e:  # sys.exit() in the thread ended it in silence, and the caller read None as a result
+                except BaseException as e:  # sys.exit() in the thread ended it in silence, and the caller read None as a result  # audit-exempt: bare_except -- the error is stored and re-raised in the caller's thread
                     outcome["error"] = e
 
             thread = threading.Thread(target=_run, name=f"timeout_wrapper-{name}", daemon=True)
@@ -622,7 +622,7 @@ def log_duration(threshold: float = 1.0, logger_name: Optional[str] = None, max_
             return result
 
         @wraps(func)
-        async def awaiting_wrapper(*args: Any, **kwargs: Any) -> Any:
+        async def awaiting_wrapper(*args: Any, **kwargs: Any) -> Any:  # audit-exempt: near_duplicate_function_body -- the sync and async twins differ in the await
             """``wrapper`` for a coroutine function: the time until it has finished."""
             start = timer()
             try:

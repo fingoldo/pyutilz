@@ -72,7 +72,7 @@ class BackupTarget:
 
     label: str
     path: Path
-    why: str = ""
+    why: str = ""  # audit-exempt: unread_declared_field -- documents the target where the list of targets is written
     files: Optional[Callable[[Path], Iterable[Path]]] = None
 
 
@@ -166,7 +166,7 @@ def _read_only_uri(absolute: str) -> str:
 
     `C:/x` needs a slash in front, and `//host/share/x` keeps both of its own, because a URI authority other than `localhost` is refused."""
     root = "" if absolute.startswith("/") else "/"
-    return f"file://{root}{quote(os.fsencode(absolute), safe='/:')}?mode=ro"
+    return f"file://{root}{quote(os.fsencode(absolute), safe='/:')}?mode=ro"  # url-part-ok: a slash or nothing
 
 
 def _open_read_only(path: Path, timeout: float) -> sqlite3.Connection:

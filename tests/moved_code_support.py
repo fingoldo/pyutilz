@@ -42,11 +42,14 @@ class Sample(NamedTuple):
 def outcome(func: Any, args: Sequence[Any]) -> str:
     """What a call does as far as its caller can see: the value or the exception, and what it prints."""
     out = io.StringIO()
-    with contextlib.redirect_stdout(out):
-        try:
-            result = repr(func(*args))
-        except Exception as exc:
-            result = f"{type(exc).__name__}: {exc}"
+    previous, sys.stdout = sys.stdout, out
+    try:
+        result = repr(func(*args))
+    except Exception as exc:
+        result = f"{type(exc).__name__}: {exc}"
+    finally:
+        if sys.stdout is out:  # a redirect made meanwhile by someone else stays
+            sys.stdout = previous
     return f"{result} | {out.getvalue()}"
 
 

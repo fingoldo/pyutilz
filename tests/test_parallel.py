@@ -11,6 +11,14 @@ import os
 import numpy as np
 
 
+@pytest.fixture(autouse=True)
+def _own_list_of_maps(monkeypatch):
+    """Each test gets its own list of the maps handed out, so the exit handler does not collect those of every test."""
+    from pyutilz.system import parallel
+
+    monkeypatch.setattr(parallel, "_MEM_MAPS", [])
+
+
 class TestMemMapArray:
     """Test mem_map_array function - temp directory leak fix"""
 

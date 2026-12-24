@@ -291,9 +291,9 @@ class SpeechResult:
     request: SpeechRequest
     chars: int
     cost_usd: Optional[float]  # None when the model has no catalogue price: unknown, never silently zero
-    latency_s: float
+    latency_s: float  # audit-exempt: unread_declared_field -- part of the result, read by the caller
     generation_id: Optional[str] = None
-    content_type: Optional[str] = None
+    content_type: Optional[str] = None  # audit-exempt: unread_declared_field -- part of the result, read by the caller
 
     @property
     def nbytes(self) -> int:

@@ -90,7 +90,9 @@ def _encoding_for_model(model: Optional[str]) -> Any:
     # a race is harmless (the second write simply replaces an equivalent object).
     encoding, settled = _load(model)
     with _encoding_cache_lock:
-        _encoding_cache[model] = encoding, math.inf if settled else time.monotonic() + _RETRY_AFTER_S
+        known = _encoding_cache.get(model)
+        if known is None or known[1] < math.inf:  # a settled answer of another thread stays
+            _encoding_cache[model] = encoding, math.inf if settled else time.monotonic() + _RETRY_AFTER_S
         _encoding_cache.move_to_end(model)
         if len(_encoding_cache) > _ENCODING_CACHE_MAX_SIZE:
             _encoding_cache.popitem(last=False)

@@ -34,6 +34,7 @@ from urllib.parse import quote
 from .base import PortHealthTracker, ProxyConfig, ProxyProvider
 from pyutilz.text.secrets_scrub import redact_secrets
 from pyutilz.web.exceptions import ProxyConfigurationError, ProxyFetchError
+from pyutilz.core.env_number import finite_float
 
 _log = logging.getLogger(__name__)
 
@@ -86,8 +87,8 @@ class DecodoSubscription:
     traffic_used_gb: Optional[float]
     valid_from: str
     valid_until: str
-    users_limit: int
-    ip_address_limit: int
+    users_limit: int  # audit-exempt: unread_declared_field -- part of the subscription, read by the caller
+    ip_address_limit: int  # audit-exempt: unread_declared_field -- part of the subscription, read by the caller
     raw: Dict[str, Any]
 
     @property
@@ -191,11 +192,11 @@ class DecodoTrafficReport:
 
 def _safe_float(val: Any) -> float:
     """Coerce ``val`` to float, returning 0.0 on any conversion failure."""
-    try:
-        return float(val)
-    except (TypeError, ValueError) as exc:
-        _log.debug("_safe_float: value is not numeric, 0.0 used: %s: %s", type(exc).__name__, exc)
+    number = finite_float(val)
+    if number is None:
+        _log.debug("_safe_float: %r is not a finite number, 0.0 used", val)
         return 0.0
+    return number
 
 
 def _finite_or_none(val: Any) -> Optional[float]:
@@ -332,7 +333,7 @@ class DecodoProvider(ProxyProvider):
             try:
                 r = requests.get(f"{API_BASE}{endpoint}", headers=headers, timeout=15)
                 r.raise_for_status()
-                data = r.json()
+                data = r.json()  # handler-ok: requests raises its own JSONDecodeError, a RequestException
                 items = data if isinstance(data, list) else [data]
                 return [DecodoSubscription.from_api(item) for item in items]
             except requests.RequestException as e:  # noqa: PERF203 -- per-iteration fault isolation is intentional (try the next endpoint)

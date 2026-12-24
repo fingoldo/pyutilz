@@ -39,7 +39,7 @@ COMPATIBLE_PROVIDERS = ("OpenAI", "DeepSeek", "xAI", "OpenRouter")
 
 async def _sleep_by_name(seconds: float) -> None:
     """``asyncio.sleep`` as it is when the pause begins, so that :class:`VirtualTime` can replace it."""
-    await asyncio.sleep(seconds)
+    await asyncio.sleep(seconds)  # wallclock-ok: the real pause under the virtual clock's name
 
 
 def _let_tenacity_sleep_by_name() -> None:
@@ -322,7 +322,7 @@ class _AnswersAsTold(http.server.BaseHTTPRequestHandler):
         asked = Asked(self.path, {name.lower(): value for name, value in self.headers.items()}, body)
         self.server.asked.append(asked)
         reply = self.server.answer(asked) if refusal is None else refusal
-        time.sleep(reply.delay)
+        time.sleep(reply.delay)  # wallclock-ok: a server that answers late is what the tests ask for
         self.close_connection = not reply.whole or reply.held or reply.status == 0
         if reply.status == 0:
             return

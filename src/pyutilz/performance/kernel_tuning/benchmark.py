@@ -254,7 +254,7 @@ def time_backend(
             return _median_ms(samples)
 
         return _median_ms(_timed_on_threads(timed, fn, make_inputs, concurrency, n_iters, fresh_inputs_per_call))
-    except Exception:
+    except Exception:  # audit-exempt: log_only_except -- inf is the failure: the sweep excludes the variant
         logger.warning("time_backend: %r raised during timed run -- treating as inf (excluded from this sweep).", fn, exc_info=True)
         return float("inf")
 

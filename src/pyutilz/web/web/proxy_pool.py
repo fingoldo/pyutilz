@@ -93,7 +93,8 @@ def make_proxies_dict(proxy_user: Optional[str], proxy_pass: Optional[str], prox
     address = f"{proxy_server}:{proxy_port}"
     if proxy_user and proxy_pass:
         address = f"{quote(str(proxy_user), safe='')}:{quote(str(proxy_pass), safe='')}@{address}"
-    return {"http": f"{proxy_type}://{address}", "https": f"{proxy_type}://{address}"}
+    url = f"{proxy_type}://{address}"  # url-part-ok: the credentials are quoted above; server and port come from the caller as they are meant
+    return {"http": url, "https": url}
 
 
 def get_new_smartproxy(

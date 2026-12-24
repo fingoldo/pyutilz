@@ -99,7 +99,8 @@ class RequestBodyMixin:
         that a subclass or test double may still define as ``(self, prompt, system)``, so a text-only
         call must reach it with two arguments and an unchanged body.
         """
-        return self._build_messages(prompt, system, images) if images else self._build_messages(prompt, system)
+        arguments: tuple[Any, ...] = (prompt, system, images) if images else (prompt, system)
+        return self._build_messages(*arguments)
 
     def _build_messages(
         self,

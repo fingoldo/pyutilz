@@ -137,7 +137,7 @@ def _retrying(func: _F, policy: _RetryPolicy) -> _F:
         backoff = policy.first_backoff()
         for attempt in range(policy.max_retries + 1):
             try:
-                return func(*args, **kwargs)
+                return func(*args, **kwargs)  # retry-safe: whoever applies the decorator chooses a function that may run again
             except Exception as e:  # noqa: PERF203 -- per-iteration isolation is the point of a retry loop
                 pause = policy.pause_after(name, e, attempt, backoff)
                 if pause is None:
@@ -152,7 +152,7 @@ def _retrying(func: _F, policy: _RetryPolicy) -> _F:
         backoff = policy.first_backoff()
         for attempt in range(policy.max_retries + 1):
             try:
-                return await func(*args, **kwargs)
+                return await func(*args, **kwargs)  # retry-safe: whoever applies the decorator chooses a function that may run again
             except Exception as e:  # noqa: PERF203 -- per-iteration isolation is the point of a retry loop
                 pause = policy.pause_after(name, e, attempt, backoff)
                 if pause is None:
