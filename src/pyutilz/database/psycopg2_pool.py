@@ -46,6 +46,7 @@ try:
 except ImportError:
     register_vector = None  # type: ignore[assignment]
 
+from pyutilz.core._optional import require
 from pyutilz.text.secrets_scrub import sanitize_dsn
 
 logger = logging.getLogger(__name__)
@@ -284,6 +285,7 @@ def get_connection(dsn: str, pool_max: int = 8, max_retries: int = 3) -> Any:
     in use, ``psycopg2.pool.PoolError`` is raised at once.
     Thread-safe: ``ThreadedConnectionPool.getconn()`` handles its own locking.
     """
+    require(psycopg2, "psycopg2", "database")  # before the try below, whose except clause names psycopg2
     if max_retries < 1:
         raise ValueError(f"max_retries must be >= 1, got {max_retries}")
     for attempt in range(max_retries):
@@ -332,6 +334,7 @@ def get_connection_from_pool(dsn: str, pool_max: int = 8, _recovering: bool = Fa
     probed first, and replaced when it is dead; a new connection that does not answer either is replaced once before the error
     is raised. Thread-safe: ``ThreadedConnectionPool`` handles its own locking.
     """
+    require(psycopg2, "psycopg2", "database")  # before the try below, whose except clause names psycopg2
     while True:  # audit-exempt: busy_retry_loop -- every turn takes a dead connection out of the pool, and the second new one that fails ends it
         with _pool_lock:
             pool = _existing_pool(dsn, pool_max)

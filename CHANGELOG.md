@@ -188,6 +188,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `get_url` keeps API keys from other hosts on a redirect and names a missing package; Prefect waiting no longer passes on a failed query; sweeps handle complex and namedtuple outputs.
 - Attempt archives number concurrent calls correctly and survive surrogates and early stops; sparse builders take a shape; a read error no longer drops a cached pickle.
 - A failed GPU probe is repeated, `occupancy_aware_block_size` uses the current device and respects its limits, and attribute queries keep the selected device.
 - Forced retunes keep the old tuning until a new one is measured; a kernel's environment override and in-process evictions take effect; GPU grouping uses CUDA ordinals and full names.

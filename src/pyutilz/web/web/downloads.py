@@ -18,6 +18,7 @@ from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
 from typing import Any, Callable, Deque, Dict, List, NamedTuple, Optional, Sequence, Tuple
 
+from pyutilz.core._optional import require
 from pyutilz.core.atomic_write import can_be_replaced, put_in_place
 from pyutilz.text.secrets_scrub import redact_secrets
 
@@ -105,6 +106,20 @@ def _headers_after(response: Any, hop: _Hop) -> dict:
         replaced = {part.partition("=")[0].strip() for part in fresh.split(";")}
         given[own] = "; ".join([part.strip() for part in given[own].split(";") if part.partition("=")[0].strip() not in replaced] + [fresh])
     return given
+
+
+def follow_redirects(sender: Any, response: Any, url: str, headers: Optional[dict], proxies: Optional[dict], timeout: float) -> Any:
+    """The answer at the end of the redirects that ``response`` to ``url`` starts, sent with the credentials only where they may be seen.
+
+    Refuses the same hops as a download does (see :func:`_hop_after`)."""
+    hop = _Hop(url, headers)
+    while _redirect_of(response) is not None:
+        following = response.next
+        hop = _hop_after(response, hop, url)
+        sent = {name: value for name, value in (hop.headers or {}).items() if following.body or str(name).lower() not in ("content-type", "content-length")}
+        send = getattr(sender, following.method.lower())
+        response = send(hop.url, headers=sent, data=following.body, cookies=hop.cookies, proxies=proxies, timeout=timeout, allow_redirects=False)
+    return response
 
 
 def download_in_parallel(
@@ -225,6 +240,7 @@ def download_to_file(
     Returns:
         True when ``filename`` holds the requested content, False otherwise.
     """
+    require(_facade.requests, "requests", "web")
     # X-16: only http/https are fetched. A file:// or ftp:// URL built from external data must not be read or
     # fetched. Raises UnsafeURLError before any request is made. The targets of redirects are checked the same way, see _hop_after.
     require_http_url(url)

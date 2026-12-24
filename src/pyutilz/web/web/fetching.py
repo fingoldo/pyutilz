@@ -12,6 +12,9 @@ from typing import TYPE_CHECKING, Any, Iterator, NamedTuple as _NamedTuple, Opti
 if TYPE_CHECKING:  # runtime calls go through _facade.requests
     import requests
 
+from ..url_guard import is_credential_header
+from .downloads import follow_redirects
+from pyutilz.core._optional import require
 from pyutilz.text.secrets_scrub import log_excerpt, redact_secrets
 
 from ..exceptions import NoFreeProxyError, OutcomeUnknownError, WebError
@@ -349,6 +352,7 @@ def _send_request(
 
     # requests treats timeout=None as "wait forever", which would hang the retry loop; the
     # urlopen call sites in this module apply the same 10s floor for exactly this reason.
+    guarded = any(is_credential_header(str(name)) for name in headers_to_use or {})
     try:
         res = method(
             url,
@@ -358,7 +362,10 @@ def _send_request(
             json=json,
             proxies=snap.proxies,
             timeout=_facade.timeout if _facade.timeout is not None else 10,
+            **({"allow_redirects": False} if guarded else {}),
         )
+        if guarded:  # requests takes only Authorization off on the way to another host; an API key would travel on
+            res = follow_redirects(obj, res, url, headers_to_use, snap.proxies, _facade.timeout if _facade.timeout is not None else 10)
         missing = _missing_bytes(res)
         if missing:
             raise WebError(f"connection broken: the last {missing} bytes of the answer did not arrive")
@@ -429,6 +436,7 @@ def get_url(
     If the target API supports an idempotency key, a header with one that you generate, given in
     ``inject_headers``/``custom_headers``, makes every repetition safe.
     """
+    require(_facade.requests, "requests", "web")  # here, not in the loop: a missing package is no network error
     n_attempts = max(1, max_retries)
     res = None
     failed = True

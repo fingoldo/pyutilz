@@ -27,6 +27,10 @@ from typing import Any, Optional, Union
 client = None
 
 
+class PrefectUnavailableError(RuntimeError):
+    """There is no client to ask, so whether a task is running is unknown."""
+
+
 def connect(prefect_key: Optional[str] = None) -> None:
     """Create the module-level Prefect ``client`` from ``prefect_key`` (or from ``settings.ini``'s ``[PREFECT] prefect_key`` if not given) and hook it into the graphql helper; sets ``client`` to None if no key is available."""
     import prefect
@@ -66,10 +70,14 @@ def get_schema() -> dict:
     return {}
 
 def get_flows_and_runs(flow_fields:str="id,name",run_fields:str="id,state,labels,start_time",status:Optional[str]=None) -> list:
-    """Query Prefect for flows and their flow runs, optionally filtered by run ``status``; when ``status`` is given, drops flows left with no matching runs. Returns ``[]`` if no client is connected."""
+    """Query Prefect for flows and their flow runs, optionally filtered by run ``status``; when ``status`` is given, drops flows left with no matching runs.
+
+    Raises :class:`PrefectUnavailableError` without a client, and ``RuntimeError`` for an answer without data: an empty list means that nothing was found."""
     variables={}
     if status: variables["status"]=status
-    if client:
+    if not client:
+        raise PrefectUnavailableError("Prefect is not connected: call connect() first")
+    else:
         query = """
 
                         query ($status: String) {
@@ -86,11 +94,13 @@ def get_flows_and_runs(flow_fields:str="id,name",run_fields:str="id,state,labels
         query = query.replace("FLOW_FIELDS", flow_fields).replace("RUN_FIELDS", run_fields)
         from pyutilz.web import graphql
 
-        flows = graphql.execute(query=query, variables=variables).get("data", {}).get("flow", [])
+        data = graphql.execute(query=query, variables=variables).get("data")
+        if data is None:
+            raise RuntimeError("the Prefect query returned no data")
+        flows = data.get("flow", [])
         if status:
             flows = [flow for flow in flows if len(flow.get("flow_runs", [])) > 0]
         return flows  # type: ignore[no-any-return]  # prefect GraphQL response: nested .get() chain over an untyped dict
-    return []
 
 def _flow_selected(cur_flow_id: Any, flow_id: Optional[str], except_flow_id: Optional[str]) -> bool:
     """True when a flow passes the ``flow_id`` (must match) and ``except_flow_id`` (must not match) filters."""
@@ -161,7 +171,14 @@ def wait_for_absense_of_tasks(
         labels = {"ml", "gpu"}
     n = 0
     while True:
-        if get_running_flows(flow_id=flow_id, except_flowrun_id=except_flowrun_id, allof_labels=labels):
+        try:
+            busy = bool(get_running_flows(flow_id=flow_id, except_flowrun_id=except_flowrun_id, allof_labels=labels))
+        except PrefectUnavailableError:
+            raise
+        except Exception as e:  # a failed query says nothing: ask again, never take it for "nothing is running"
+            (logger or logging.getLogger(__name__)).warning("could not ask Prefect about running tasks: %s: %s", type(e).__name__, e)
+            busy = True
+        if busy:
             n += 1
             if n > max_retries:
                 return False

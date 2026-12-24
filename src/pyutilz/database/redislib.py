@@ -38,6 +38,7 @@ except ImportError:  # optional extra 'database': absent in a core-only install
     RedisNoBackoff = None
     RedisRetry = None
 
+from pyutilz.core._optional import require
 from pyutilz.database.exceptions import DatabaseConnectionError
 
 # Annotated: an unannotated `rc = None` makes mypy infer the type as exactly `None`, which types
@@ -81,6 +82,7 @@ def rconnect(redis_host: str, redis_port: int, redis_db_name: Union[int, str], r
     default), so the value must be an int or a string of digits. Anything else raises ValueError
     before any state is touched.
     """
+    require(redis, "redis", "database")
     global rc
     # Regression fix: int(redis_db_name) used to happen inside the redis.Redis(...) call, i.e. AFTER
     # old_rc had been read but BEFORE the new rc was bound -- a config value like "sessions" raised a

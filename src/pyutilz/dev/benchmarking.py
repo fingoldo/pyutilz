@@ -21,6 +21,7 @@ from typing import Any, Callable, Optional
 import numpy as np
 from timeit import default_timer as timer
 
+from pyutilz.core._function_kinds import name_of
 from pyutilz.system.system import tqdmu
 
 # ----------------------------------------------------------------------------------------------------------------------------
@@ -148,7 +149,7 @@ def benchmark_algos_by_runtime(
         if verbose > 1:
             # Report the same min-over-reps estimator that is sorted and returned; the loop
             # variable `duration` holds only the LAST repetition and is unbound when n_reps == 0.
-            mes_parts.append(f"{algo.__name__}: {min_duration:.3f} sec.")
+            mes_parts.append(f"{name_of(algo)}: {min_duration:.3f} sec.")
 
     if verbose > 1:
         logger.info("Benchmark timings: %s", ", ".join(mes_parts))
@@ -162,6 +163,19 @@ def benchmark_algos_by_runtime(
     return sorted_implementations, sorted_durations
 
 
+def _real_vector(x: Any) -> np.ndarray:
+    """``x`` as flat float64; of complex numbers both parts, so that a wrong imaginary part is a difference."""
+    arr = np.asarray(x)
+    if np.iscomplexobj(arr):
+        arr = np.ascontiguousarray(arr.astype(np.complex128)).view(np.float64)
+    return np.asarray(arr, dtype=np.float64).ravel()
+
+
+def _rebuild(container: Any, items: Any) -> Any:
+    """A tuple or list of the type of ``container`` holding ``items``; a named tuple takes them one by one."""
+    return type(container)(*items) if hasattr(container, "_fields") else type(container)(items)
+
+
 def _output_vector(x: Any) -> np.ndarray:
     """One flat float64 vector for a backend output: cupy arrays are pulled to host, and tuple / list / dict outputs
     (possibly ragged, e.g. a tuple of arrays with different shapes) are flattened part by part (dicts in sorted key
@@ -171,13 +185,13 @@ def _output_vector(x: Any) -> np.ndarray:
         return np.concatenate([_output_vector(v) for v in parts]) if parts else np.zeros(0, dtype=np.float64)
     if isinstance(x, (tuple, list)):
         try:
-            return np.asarray(x, dtype=np.float64).ravel()
+            return _real_vector(x)
         except (TypeError, ValueError):  # swallow-ok: ragged / nested -> flatten each part below
             pass
         return np.concatenate([_output_vector(v) for v in x]) if x else np.zeros(0, dtype=np.float64)
     if hasattr(x, "get") and callable(x.get) and not isinstance(x, np.ndarray):
         x = x.get()
-    return np.asarray(x, dtype=np.float64).ravel()
+    return _real_vector(x)
 
 
 def _output_scale(x: Any) -> float:
@@ -317,7 +331,7 @@ def sweep_backend_crossover(
             best_name, best_diff = ref, 0.0
         per_size_winner.append((size, best_name, best_diff))
         if verbose:
-            logger.info("sweep %s=%d -> %s (%.3f ms)", primary_axis, size, best_name, best_ms)
+            logger.info("sweep %s=%s -> %s (%.3f ms)", primary_axis, size, best_name, best_ms)
 
     return _collapse_winner_bands(per_size_winner, primary_axis, decision_key, extra)
 
@@ -353,11 +367,11 @@ def _gate_size_survivors(
             # equivalence gate: a faster-but-divergent variant is a bug, not a winner
             if name != ref and not (diff <= equiv_atol + equiv_rtol * ref_scale):
                 if verbose:
-                    logger.info("sweep %s=%d: %s DIVERGES (maxdiff=%.2e) -> skip", primary_axis, size, name, diff)
+                    logger.info("sweep %s=%s: %s DIVERGES (maxdiff=%.2e) -> skip", primary_axis, size, name, diff)
                 continue
         except Exception as e:
             if verbose:
-                logger.info("sweep %s=%d: %s failed warmup (%s) -> skip", primary_axis, size, name, e)
+                logger.info("sweep %s=%s: %s failed warmup (%s) -> skip", primary_axis, size, name, e)
             continue
         diffs[name] = diff
         survivors[name] = lambda _fn=fn, _a=args: _fn(*_a)
@@ -393,7 +407,7 @@ def _to_host(x: Any) -> Any:
     if isinstance(x, dict):
         return {k: _to_host(v) for k, v in x.items()}
     if isinstance(x, (tuple, list)):
-        return type(x)(_to_host(v) for v in x)
+        return _rebuild(x, [_to_host(v) for v in x])
     return x.get() if hasattr(x, "get") and not isinstance(x, np.ndarray) else x
 
 
@@ -739,7 +753,7 @@ GRID_PLACEMENT: "contextvars.ContextVar[Optional[dict]]" = contextvars.ContextVa
 def _tree_to_host(value: Any) -> Any:
     """``value`` with every device array replaced by its host copy (tuples, lists and dicts are walked)."""
     if isinstance(value, (tuple, list)):
-        return type(value)(_tree_to_host(v) for v in value)
+        return _rebuild(value, [_tree_to_host(v) for v in value])
     if isinstance(value, dict):
         return {k: _tree_to_host(v) for k, v in value.items()}
     if hasattr(value, "__cuda_array_interface__") and hasattr(value, "get"):

@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from random import shuffle
 from typing import Any, Callable, Optional, Sequence
 
+from pyutilz.core._optional import require
 from pyutilz.text.secrets_scrub import log_excerpt, redact_secrets
 
 from ..exceptions import WebError
@@ -181,6 +182,8 @@ def get_ipinfo(use_urllib: bool = False, url: str = "https://api.ipify.org?forma
 
     Returns None, after a warning, whatever it is that went wrong: no connection, another status than 200 (with ``urllib``), a body that is not JSON.
     """
+    if not use_urllib:
+        require(_facade.requests, "requests", "web")
     try:
         if use_urllib:
             return jsonlib.loads(_read_text(_direct_urlopen, url))
