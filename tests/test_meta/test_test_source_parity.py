@@ -83,6 +83,41 @@ _TEST_EXEMPT_MODULES: dict[str, str] = {
 # Test files (by stem — no .py) that don't have a 1:1 source counterpart
 # but cover a real concern. Reverse-direction whitelist.
 _TEST_FILES_WITHOUT_SOURCE: dict[str, str] = {
+    "test_audit_20261015_silent_io_ops": "regressions of silent failures in data.pandaslib file input and output",
+    "test_audit_20261015_sql": "Regression tests for audit finding X-08: alternate values in the insert builder are bound, not spliced",
+    "test_audit_20261015_web_security": "Regression tests for the 2026-10-15 audit security/resource findings (X-01, X-02, R-05, X-06, X-12,",
+    "test_ci_extras_alone": "scripts/ci_extras_alone.py: a module that needs a package of another extra is found, although it works where",
+    "test_ci_publish_badge": "scripts/ci_publish_badge.py: the badge of one matrix reaches the branch even when the other matrix has just",
+    "test_ci_tool_variables": "A variable that a tool's configuration reads is set in every CI job that runs the tool",
+    "test_ci_workflows": "The workflows, the hooks and the metadata of the package agree where they repeat each other",
+    "test_cli_audit_20260721_regressions": "The CLI test split out of test_audit_20260721_regressions.py: the CLI stays in pyutilz, the rest of that file",
+    "test_facade_and_exception_root_integrity": "Meta-test: package facades and exception hierarchies stay consistent with what ships",
+    "test_feature_values": "Values of the features that ``pyutilz.data.polarslib`` builds: the same numbers give the same features in",
+    "test_generated_sql_property": "Property test: every SQL string the query builders can emit is parsed and checked, offline",
+    "test_gpu_conditions_without_gputil": "Without GPUtil, neither a requested GPU nor its free RAM can be verified, so the check refuses them",
+    "test_gpu_occupancy": "`occupancy_aware_block_size` must maximise resident threads from stated device limits, not guess",
+    "test_gpu_probe_and_width": "A failed GPU probe is repeated, the current device stays selected, and block widths respect the limits",
+    "test_gpu_timing_synchronize": "Meta-test: no wall-clock measurement in pyutilz times GPU work without synchronizing the device",
+    "test_hook_setup": "The hooks, the tools they start and MANIFEST.in agree with what they describe",
+    "test_io_ops_files": "What ``pyutilz.data.pandaslib.io_ops`` does to the files on disk: which ones it merges and in what order,",
+    "test_io_ops_survivors": "Resave-decision pins for data.pandaslib.io_ops._optimize_and_maybe_resave (mutation survivors, first group)",
+    "test_llm_no_artificial_output_cap": "No LLM call may carry a numeric output cap we chose. The ratchet itself lives in py_ci_shared.llm_output_caps",
+    "test_message_images": "One table of images for every way to send them: as a chat message, as an Anthropic block, as a Gemini part,",
+    "test_no_import_time_env_mutation": "Neither a test module nor the library must write ``os.environ`` at import time",
+    "test_no_nonempty_only_asserts": "A test whose only assertion says that a result is not empty passes whatever the result holds",
+    "test_per_call_state_on_shared_instance_warn": "Meta-test (WARN-ONLY): per-call state stored on a shared provider instance",
+    "test_per_loop_clients": "An async HTTP or SDK client belongs to the event loop that opened its connections, so nothing may keep one",
+    "test_printed_advice_coverage_meta": "meta-test that every advice the package prints has a test",
+    "test_pyutilz_bound_audit_20260903_scanner_fixes_a_l": "The tests split out of test_audit_20260903_scanner_fixes_a_l.py that touch pyutilz-only code",
+    "test_reexport_package_idiom": "One idiom for a re-export package's submodule reaching back into its own package",
+    "test_shared_gates_no_debt": "Shared gates that hold with no baseline: what they report is fixed, or the line says why it is right",
+    "test_shared_pin_covers_what_we_import": "Meta-test: py-ci-shared is pinned to one full commit SHA everywhere, and that commit carries every module",
+    "test_typing_lint_hygiene_audit_20260903_meta": "meta-tests over the lint and typing configuration",
+    "test_web": "Test suite for web.py",
+    "test_web_concurrency": "Regression test for module-level scraping-state races in pyutilz.web.web",
+    "test_web_extra": "Extended tests for pyutilz/web/web.py — covers uncovered lines with mocked network calls",
+    "test_web_extra_part2": "Continuation of test_web_extra: split out to keep each test module under the 1k-LOC gate",
+    "test_web_package": "``pyutilz.web`` and ``pyutilz.web.web`` show one and the same scraping state: what is set through one of them",
     "test_similarity_coverage": "second part of test_similarity (the coverage gate and text forms), split by size",
     "test_core_only_install": "every module of the package imported with no extra installed; cross-cutting",
     "test_core_values_and_pickles": "regressions over several core modules (values, named tuples, keys of lists, pickle sources); no single production module",
@@ -109,7 +144,6 @@ _TEST_FILES_WITHOUT_SOURCE: dict[str, str] = {
     "test_llm_factory": "covers pyutilz.llm.factory",
     "test_llm_base": "covers pyutilz.llm.base",
     "test_llm_providers": "cross-cutting — covers ALL provider modules together",
-    "test_llm_openai_compat": "covers pyutilz.llm.openai_compat",
     "test_llm_retry": "covers pyutilz.llm._retry (private module)",
     "test_llm_live": "live LLM-provider smoke tests (opt-in via --run-live, cross-cutting)",
     "test_sibling_api_parity": "cross-cutting — covers pyutilz.data.pandaslib and pyutilz.data.polarslib API/mutation-contract parity together",
@@ -126,7 +160,6 @@ _TEST_FILES_WITHOUT_SOURCE: dict[str, str] = {
     "test_database_extra2": "cross-cutting — 2026-07-21 audit regression tests spanning database/db/sql_helpers, database/db/upsert, database/db/sqlite, database/redislib",
     "test_llm_domain_extra": "cross-cutting — 2026-07-21 audit regression tests spanning llm/gemini_provider, llm/anthropic_provider, llm/openai_provider, llm/base, llm/token_counter",
     "test_system_domain_extra": "cross-cutting — 2026-07-21 audit regression tests spanning system/parallel, system/system/fsutils, system/system/misc, system/config, performance/kernel_tuning/benchmark",
-    "test_complexity_ratchet": "cross-cutting - ratchets ruff C901 complexity findings over src/, tests/ and scripts/",
     # system.py was split into the system/system/ subpackage; test_system*.py cover it jointly.
     "test_system": "covers pyutilz.system.system/* sub-package",
     "test_system_extra": "covers pyutilz.system.system/* sub-package",
@@ -278,41 +311,33 @@ def test_every_production_module_has_a_test_file():
         )
 
 
+def _names_a_module(stem: str) -> bool:
+    """True when the test file ``stem`` is named after a module, a package or an alias: the whole name, or a part of four letters or more that
+    equals a part of such a name. A test may be named for a private module (``_retry`` -> ``test_retry``)."""
+    private = [py for py in PYUTILZ_DIR.rglob("*.py") if py.name.startswith("_") and py.name != "__init__.py" and "__pycache__" not in py.parts]
+    modules = {p.stem.lstrip("_") for p in [*_production_modules(), *private]}
+    packages = {p.name for p in PYUTILZ_DIR.rglob("*") if p.is_dir() and p.name != "__pycache__"}
+    aliases = set(pyutilz._MODULE_ALIASES)
+    words = {word for name in modules | packages | aliases for word in name.strip("_").split("_") if len(word) >= 4}
+    name = stem[len("test_") :]
+    for suffix in ("_extra2", "_extra"):
+        if name.endswith(suffix):
+            name = name[: -len(suffix)]
+    return name in modules or name in aliases or any(len(part) >= 4 and part in words for part in name.split("_"))
+
+
+@pytest.mark.parametrize("stem", ["test_no_such_thing", "test_old_thing", "test_is_gone", "test_a_thing_removed_long_ago"])
+def test_an_invented_name_has_no_target(stem: str):
+    assert not _names_a_module(stem)
+
+
 def test_every_test_file_has_a_target():
     """Reverse direction — flag test files whose name doesn't correspond
     to a real production module. Looser test (warning-only at present —
     intentional, covered cases are real)."""
-    # A test may be named for a private module (``_retry`` -> ``test_retry``): private modules are matched here, not required.
-    private = [py for py in PYUTILZ_DIR.rglob("*.py") if py.name.startswith("_") and py.name != "__init__.py" and "__pycache__" not in py.parts]
-    sources_by_stem = {p.stem.lstrip("_"): p for p in [*_production_modules(), *private]}
-    aliases = set(pyutilz._MODULE_ALIASES.keys())
-    orphan: list[str] = []
-    for stem in sorted(_test_basenames()):
-        if stem in _TEST_FILES_WITHOUT_SOURCE:
-            continue
-        if not stem.startswith("test_"):
-            continue
-        # Strip the leading "test_" and any "_extra" / "_extra2" suffix.
-        name = stem[len("test_") :]
-        for suffix in ("_extra2", "_extra"):
-            if name.endswith(suffix):
-                name = name[: -len(suffix)]
-        if name in sources_by_stem:
-            continue
-        if name in aliases:
-            continue
-        # Sub-prefix collapse: ``test_pyutilz_pythonlib`` → ``pythonlib``;
-        # also try the LAST segment after the last underscore to catch
-        # ``test_llm_factory`` → ``factory``.
-        parts = name.split("_")
-        if any(p in sources_by_stem for p in parts):
-            continue
-        # Try suffix-style match: source ``deepseek_provider``,
-        # test ``test_llm_deepseek`` — match if any source has a
-        # name containing one of the parts.
-        if any(p and any(p in s for s in sources_by_stem) for p in parts):
-            continue
-        orphan.append(f"tests/{stem}.py")
+    stale = sorted(set(_TEST_FILES_WITHOUT_SOURCE) - _test_basenames())
+    assert not stale, f"_TEST_FILES_WITHOUT_SOURCE lists test files that do not exist: {stale}"
+    orphan = [f"tests/{stem}.py" for stem in sorted(_test_basenames()) if stem.startswith("test_") and stem not in _TEST_FILES_WITHOUT_SOURCE and not _names_a_module(stem)]
 
     if orphan:
         pytest.fail(
