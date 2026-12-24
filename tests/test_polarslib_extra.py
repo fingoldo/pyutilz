@@ -523,7 +523,8 @@ class TestBuildAggregateFeatures:
     def test_boolean_fields(self):
         df = pl.DataFrame({"a": [1.0, 2.0], "b": [True, False]})
         exprs, _, _ = build_aggregate_features_polars(df, engine="cpu")
-        assert len(exprs) > 0
+        columns = df.select(exprs).columns
+        assert {name.split("_")[0] for name in columns} == {"a", "b", "nrecs"}
 
     def test_exclude_fields(self):
         df = pl.DataFrame({"a": [1.0, 2.0], "b": [3.0, 4.0]})
@@ -534,12 +535,14 @@ class TestBuildAggregateFeatures:
     def test_categorical_fields(self):
         df = pl.DataFrame({"a": [1.0, 2.0], "c": ["x", "y"]})
         exprs, _, _ = build_aggregate_features_polars(df, engine="cpu")
-        assert len(exprs) > 0
+        assert "c_top3" in df.select(exprs).columns
 
     def test_fields_remap(self):
         df = pl.DataFrame({"a": [1.0, 2.0]})
         exprs, _, _ = build_aggregate_features_polars(df, fields_remap={"a": "alpha"}, engine="cpu")
-        assert len(exprs) > 0
+        columns = df.select(exprs).columns
+        assert "alpha_first" in columns
+        assert not [name for name in columns if name.startswith("a_")]
 
     def test_custom_expressions_included(self):
         df = pl.DataFrame({"a": [1.0, 2.0]})

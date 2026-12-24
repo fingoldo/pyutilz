@@ -207,4 +207,4 @@ class TestRemoteFailureEscalationIntegration:
         with caplog.at_level("DEBUG"):
             cache.update("k", axes=["dtype"], regions=[{"backend": "b"}])
         warnings = [r for r in caplog.records if r.levelname == "WARNING" and "remote" in r.getMessage()]
-        assert len(warnings) >= 1
+        assert any("push" in r.getMessage() or "remote" in r.getMessage() for r in warnings), [r.getMessage() for r in warnings]

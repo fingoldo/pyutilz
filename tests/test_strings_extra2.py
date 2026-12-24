@@ -426,7 +426,7 @@ def test_tokenize_to_chars_file():
         fname = f.name
     try:
         result = list(tokenize_to_chars(fname, is_file=True))
-        assert len(result) > 0
+        assert result == ["a", "b", "c", " "]
     finally:
         os.unlink(fname)
 
