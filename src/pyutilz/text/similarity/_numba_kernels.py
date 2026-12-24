@@ -49,20 +49,13 @@ if HAS_NUMBA:
         return prev[b_len]
 
     @nb.njit(cache=True)
-    def _sentences_similarity_core(buf, offsets, N_a, N_b, cMinLenTHreshold):
+    def _fill_sim_matrix_candidate(buf, offsets, query_n, cand_word_start, cn, cMinLenTHreshold):
+        """Similarity of every word of the query (words ``0..query_n-1``) to every word of the candidate that starts at word ``cand_word_start``.
+
+        ``buf`` holds the codepoints of all words and ``offsets`` where each begins. The one matrix fill of all kernels here.
         """
-        Core sentences_similarity in numba.
-
-        buf: flat int32 array of all codepoints (words of A, then words of B)
-        offsets: int32 array of length (N_a + N_b) — start index of each word in buf
-                 Word i has codepoints buf[offsets[i]:offsets[i+1]] (offsets has N_a+N_b+1 entries)
-        """
-        if N_a < 1 or N_b < 1:
-            return -1.0
-
-        w_min = min(N_a, N_b)
-        w_max = max(N_a, N_b)
-
+        N_a = query_n
+        N_b = cn
         sim_res = np.zeros((N_a, N_b), dtype=np.float64)
 
         for i in range(N_a):
@@ -70,9 +63,8 @@ if HAS_NUMBA:
             cur_a_len = offsets[i + 1] - a_start
             if cur_a_len == 0:
                 continue
-
             for j in range(N_b):
-                bj = N_a + j
+                bj = cand_word_start + j
                 b_start = offsets[bj]
                 cur_b_len = offsets[bj + 1] - b_start
                 if cur_b_len == 0:
@@ -81,11 +73,10 @@ if HAS_NUMBA:
                 t = max(cur_a_len, cur_b_len)
                 lmin_len = min(cur_a_len, cur_b_len)
 
-                # Exact match
                 if cur_a_len == cur_b_len:
                     match = True
-                    for c in range(cur_a_len):
-                        if buf[a_start + c] != buf[b_start + c]:
+                    for cc in range(cur_a_len):
+                        if buf[a_start + cc] != buf[b_start + cc]:
                             match = False
                             break
                     if match:
@@ -98,20 +89,18 @@ if HAS_NUMBA:
                 # Prefix match. Requires a 2-character common prefix: a single shared character
                 # otherwise earned the 0.9 floor, outscoring a correct suffix match.
                 prefix_match = lmin_len >= 2
-                for c in range(lmin_len):
-                    if buf[a_start + c] != buf[b_start + c]:
+                for cc in range(lmin_len):
+                    if buf[a_start + cc] != buf[b_start + cc]:
                         prefix_match = False
                         break
                 if prefix_match:
                     sim_res[i, j] = 0.9 + 0.1 * lmin_len / t
                     continue
 
-                # Full Levenshtein
                 sim_min = 1.0 - _lev_dist_flat(buf, a_start, cur_a_len, b_start, cur_b_len) / t
                 if cur_a_len == cur_b_len:
                     sim_res[i, j] = sim_min
                 else:
-                    # Sliding window
                     if cur_a_len < cur_b_len:
                         s_start, s_len = a_start, cur_a_len
                         l_start, l_len = b_start, cur_b_len
@@ -126,15 +115,22 @@ if HAS_NUMBA:
                             best_gliding = d
                             if d == 0:
                                 break
-
                     sim_max = 1.0 - best_gliding / s_len
                     sim_res[i, j] = 0.5 * (sim_max + sim_min)
 
-        # Greedy best-pair matching
+        return sim_res
+
+    @nb.njit(cache=True)
+    def _fill_sim_matrix(buf, offsets, N_a, N_b, cMinLenTHreshold):
+        """:func:`_fill_sim_matrix_candidate` for one pair: the words of B follow the words of A."""
+        return _fill_sim_matrix_candidate(buf, offsets, N_a, N_a, N_b, cMinLenTHreshold)
+
+    @nb.njit(cache=True)
+    def _greedy_match_scan(sim_res, N_a, N_b, w_min):
+        """The summed similarity of the ``w_min`` best pairs, taken greedily by rescanning the matrix; among equal cells the last one wins."""
         excluded_a = np.zeros(N_a, dtype=np.bool_)
         excluded_b = np.zeros(N_b, dtype=np.bool_)
         res = 0.0
-
         for _ in range(w_min):
             best_perf = 0.0
             best_i = 0
@@ -150,6 +146,25 @@ if HAS_NUMBA:
             res += sim_res[best_i, best_j]
             excluded_a[best_i] = True
             excluded_b[best_j] = True
+        return res
+
+    @nb.njit(cache=True)
+    def _sentences_similarity_core(buf, offsets, N_a, N_b, cMinLenTHreshold):
+        """
+        Core sentences_similarity in numba.
+
+        buf: flat int32 array of all codepoints (words of A, then words of B)
+        offsets: int32 array of length (N_a + N_b) — start index of each word in buf
+                 Word i has codepoints buf[offsets[i]:offsets[i+1]] (offsets has N_a+N_b+1 entries)
+        """
+        if N_a < 1 or N_b < 1:
+            return -1.0
+
+        w_min = min(N_a, N_b)
+        w_max = max(N_a, N_b)
+
+        sim_res = _fill_sim_matrix(buf, offsets, N_a, N_b, cMinLenTHreshold)
+        res = _greedy_match_scan(sim_res, N_a, N_b, w_min)
 
         # Normalized by w_max, not w_min - see sentences_similarity()'s own comment on this same
         # line for why (short candidates otherwise out-score longer, more specific ones).
@@ -240,79 +255,6 @@ if HAS_NUMBA:
             res += sim_res[i, j]
             picked += 1
         return res
-
-    @nb.njit(cache=True)
-    def _fill_sim_matrix(buf, offsets, N_a, N_b, cMinLenTHreshold):
-        """Shared similarity-matrix fill, factored out of _sentences_similarity_core so both
-        the plain-scan and sort-based greedy matchers can reuse it (used by _sentences_similarity_core_sorted)."""
-        sim_res = np.zeros((N_a, N_b), dtype=np.float64)
-
-        for i in range(N_a):
-            a_start = offsets[i]
-            cur_a_len = offsets[i + 1] - a_start
-            if cur_a_len == 0:
-                continue
-
-            for j in range(N_b):
-                bj = N_a + j
-                b_start = offsets[bj]
-                cur_b_len = offsets[bj + 1] - b_start
-                if cur_b_len == 0:
-                    continue
-
-                t = max(cur_a_len, cur_b_len)
-                lmin_len = min(cur_a_len, cur_b_len)
-
-                # Exact match
-                if cur_a_len == cur_b_len:
-                    match = True
-                    for c in range(cur_a_len):
-                        if buf[a_start + c] != buf[b_start + c]:
-                            match = False
-                            break
-                    if match:
-                        sim_res[i, j] = 1.0
-                        continue
-
-                if lmin_len < cMinLenTHreshold:
-                    continue
-
-                # Prefix match. Requires a 2-character common prefix: a single shared character
-                # otherwise earned the 0.9 floor, outscoring a correct suffix match.
-                prefix_match = lmin_len >= 2
-                for c in range(lmin_len):
-                    if buf[a_start + c] != buf[b_start + c]:
-                        prefix_match = False
-                        break
-                if prefix_match:
-                    sim_res[i, j] = 0.9 + 0.1 * lmin_len / t
-                    continue
-
-                # Full Levenshtein
-                sim_min = 1.0 - _lev_dist_flat(buf, a_start, cur_a_len, b_start, cur_b_len) / t
-                if cur_a_len == cur_b_len:
-                    sim_res[i, j] = sim_min
-                else:
-                    # Sliding window
-                    if cur_a_len < cur_b_len:
-                        s_start, s_len = a_start, cur_a_len
-                        l_start, l_len = b_start, cur_b_len
-                    else:
-                        s_start, s_len = b_start, cur_b_len
-                        l_start, l_len = a_start, cur_a_len
-
-                    best_gliding = s_len
-                    for k in range(l_len - s_len + 1):
-                        d = _lev_dist_flat(buf, s_start, s_len, l_start + k, s_len)
-                        if d < best_gliding:
-                            best_gliding = d
-                            if d == 0:
-                                break
-
-                    sim_max = 1.0 - best_gliding / s_len
-                    sim_res[i, j] = 0.5 * (sim_max + sim_min)
-
-        return sim_res
 
     @nb.njit(cache=True)
     def _sentences_similarity_core_sorted(buf, offsets, N_a, N_b, cMinLenTHreshold):
@@ -428,168 +370,14 @@ if HAS_NUMBA:
     @nb.njit(cache=True)
     def _compare_one_candidate(buf, offsets, query_n, cand_word_start, cn, cMinLenTHreshold):
         """Compare query (words 0..query_n-1) against one candidate starting at cand_word_start."""
-        N_a = query_n
-        N_b = cn
-        w_min = min(N_a, N_b)
-        w_max = max(N_a, N_b)
-
-        sim_res = np.zeros((N_a, N_b), dtype=np.float64)
-
-        for i in range(N_a):
-            a_start = offsets[i]
-            cur_a_len = offsets[i + 1] - a_start
-            if cur_a_len == 0:
-                continue
-            for j in range(N_b):
-                bj = cand_word_start + j
-                b_start = offsets[bj]
-                cur_b_len = offsets[bj + 1] - b_start
-                if cur_b_len == 0:
-                    continue
-
-                t = max(cur_a_len, cur_b_len)
-                lmin_len = min(cur_a_len, cur_b_len)
-
-                if cur_a_len == cur_b_len:
-                    match = True
-                    for cc in range(cur_a_len):
-                        if buf[a_start + cc] != buf[b_start + cc]:
-                            match = False
-                            break
-                    if match:
-                        sim_res[i, j] = 1.0
-                        continue
-
-                if lmin_len < cMinLenTHreshold:
-                    continue
-
-                # Prefix match. Requires a 2-character common prefix: a single shared character
-                # otherwise earned the 0.9 floor, outscoring a correct suffix match.
-                prefix_match = lmin_len >= 2
-                for cc in range(lmin_len):
-                    if buf[a_start + cc] != buf[b_start + cc]:
-                        prefix_match = False
-                        break
-                if prefix_match:
-                    sim_res[i, j] = 0.9 + 0.1 * lmin_len / t
-                    continue
-
-                sim_min = 1.0 - _lev_dist_flat(buf, a_start, cur_a_len, b_start, cur_b_len) / t
-                if cur_a_len == cur_b_len:
-                    sim_res[i, j] = sim_min
-                else:
-                    if cur_a_len < cur_b_len:
-                        s_start, s_len = a_start, cur_a_len
-                        l_start, l_len = b_start, cur_b_len
-                    else:
-                        s_start, s_len = b_start, cur_b_len
-                        l_start, l_len = a_start, cur_a_len
-
-                    best_gliding = s_len
-                    for k in range(l_len - s_len + 1):
-                        d = _lev_dist_flat(buf, s_start, s_len, l_start + k, s_len)
-                        if d < best_gliding:
-                            best_gliding = d
-                            if d == 0:
-                                break
-                    sim_max = 1.0 - best_gliding / s_len
-                    sim_res[i, j] = 0.5 * (sim_max + sim_min)
-
-        excluded_a = np.zeros(N_a, dtype=np.bool_)
-        excluded_b = np.zeros(N_b, dtype=np.bool_)
-        res = 0.0
-        for _ in range(w_min):
-            best_perf = 0.0
-            best_i = 0
-            best_j = 0
-            for i in range(N_a):
-                if excluded_a[i]:
-                    continue
-                for j in range(N_b):
-                    if not excluded_b[j] and sim_res[i, j] >= best_perf:
-                        best_perf = sim_res[i, j]
-                        best_i = i
-                        best_j = j
-            res += sim_res[best_i, best_j]
-            excluded_a[best_i] = True
-            excluded_b[best_j] = True
-
+        w_max = max(query_n, cn)
+        sim_res = _fill_sim_matrix_candidate(buf, offsets, query_n, cand_word_start, cn, cMinLenTHreshold)
+        res = _greedy_match_scan(sim_res, query_n, cn, min(query_n, cn))
         # Normalized by w_max, not w_min - see sentences_similarity()'s own comment on this same
         # line for why (short candidates otherwise out-score longer, more specific ones).
         if w_max > 0:
             res = res / w_max
         return res
-
-    @nb.njit(cache=True)
-    def _fill_sim_matrix_candidate(buf, offsets, query_n, cand_word_start, cn, cMinLenTHreshold):
-        """Same matrix fill as `_compare_one_candidate`'s own inline loop, factored out so the
-        coverage-tracking variant below can reuse it without duplicating/risking drift on the
-        already-tested `_compare_one_candidate` itself."""
-        N_a = query_n
-        N_b = cn
-        sim_res = np.zeros((N_a, N_b), dtype=np.float64)
-
-        for i in range(N_a):
-            a_start = offsets[i]
-            cur_a_len = offsets[i + 1] - a_start
-            if cur_a_len == 0:
-                continue
-            for j in range(N_b):
-                bj = cand_word_start + j
-                b_start = offsets[bj]
-                cur_b_len = offsets[bj + 1] - b_start
-                if cur_b_len == 0:
-                    continue
-
-                t = max(cur_a_len, cur_b_len)
-                lmin_len = min(cur_a_len, cur_b_len)
-
-                if cur_a_len == cur_b_len:
-                    match = True
-                    for cc in range(cur_a_len):
-                        if buf[a_start + cc] != buf[b_start + cc]:
-                            match = False
-                            break
-                    if match:
-                        sim_res[i, j] = 1.0
-                        continue
-
-                if lmin_len < cMinLenTHreshold:
-                    continue
-
-                # Prefix match. Requires a 2-character common prefix: a single shared character
-                # otherwise earned the 0.9 floor, outscoring a correct suffix match.
-                prefix_match = lmin_len >= 2
-                for cc in range(lmin_len):
-                    if buf[a_start + cc] != buf[b_start + cc]:
-                        prefix_match = False
-                        break
-                if prefix_match:
-                    sim_res[i, j] = 0.9 + 0.1 * lmin_len / t
-                    continue
-
-                sim_min = 1.0 - _lev_dist_flat(buf, a_start, cur_a_len, b_start, cur_b_len) / t
-                if cur_a_len == cur_b_len:
-                    sim_res[i, j] = sim_min
-                else:
-                    if cur_a_len < cur_b_len:
-                        s_start, s_len = a_start, cur_a_len
-                        l_start, l_len = b_start, cur_b_len
-                    else:
-                        s_start, s_len = b_start, cur_b_len
-                        l_start, l_len = a_start, cur_a_len
-
-                    best_gliding = s_len
-                    for k in range(l_len - s_len + 1):
-                        d = _lev_dist_flat(buf, s_start, s_len, l_start + k, s_len)
-                        if d < best_gliding:
-                            best_gliding = d
-                            if d == 0:
-                                break
-                    sim_max = 1.0 - best_gliding / s_len
-                    sim_res[i, j] = 0.5 * (sim_max + sim_min)
-
-        return sim_res
 
     @nb.njit(cache=True)
     def _compare_one_candidate_with_matches(buf, offsets, query_n, cand_word_start, cn, cMinLenTHreshold):
