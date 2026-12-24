@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Behaviour change
 
+- `basic_db_execute`: `max_retries` defaults to None (5 attempts; reconnecting is not counted against them).
+- `fix_broken_sentences`: `token` defaults to None, which repairs every kind of whitespace break.
 - `compute_entropy_stats` with order 0 returns the entropy of the characters as the raw value (it was always 0.0).
 - `tokenize_to_words` keeps the letters of every alphabet; Russian words were dropped and accented ones split.
 - `create_tabs` of `dev.dashlib` draws no tab that is hidden from the user's role; the first tab was drawn for everybody.

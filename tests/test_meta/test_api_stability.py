@@ -23,8 +23,10 @@ from __future__ import annotations
 import importlib
 import importlib.util
 from pyutilz.core import jsonlib
+import re
 import sys
 from pathlib import Path
+from typing import Dict, List, Tuple
 
 import pytest
 
@@ -192,3 +194,65 @@ def test_public_api_matches_snapshot():
             f"tests/test_meta/test_api_stability.py "
             f"--refresh-api-snapshot`` and commit:\n  " + "\n  ".join(diffs[:20]) + (f"\n  ... and {len(diffs) - 20} more" if len(diffs) > 20 else "")
         )
+
+
+# The surface of the last release (no release has a tag, so the file is kept here; replace it with ``_api_snapshot.json`` when a version is released).
+_RELEASE_PATH = Path(__file__).resolve().parent / "_api_snapshot_release.json"
+_CHANGELOG_PATH = Path(__file__).resolve().parents[2] / "CHANGELOG.md"
+_PARAMETER_START = re.compile(r", (?=\w+:(?:any|kw|\*kw|\*\*kw|pos):)")
+
+
+def _parameters(kind: str) -> Dict[str, str]:
+    """``name -> default`` (empty for a required one) of a captured ``callable(...)`` kind."""
+    out: Dict[str, str] = {}
+    if not kind.startswith("callable(") or kind == "callable()":
+        return out
+    for entry in _PARAMETER_START.split(kind[len("callable(") : -1]):
+        parts = entry.split(":", 3)
+        out[parts[0]] = parts[3] if len(parts) > 3 else ""
+    return out
+
+
+def breaking_changes(released: dict, current: dict) -> List[Tuple[str, str]]:
+    """``(name, what)`` for every name that left the surface, parameter that was removed and default that changed since ``released``."""
+    found: List[Tuple[str, str]] = []
+    for alias, old_surface in released.items():
+        new_surface = current.get(alias, {})
+        if any(key in surface for surface in (old_surface, new_surface) for key in ("_excluded", "_import_error")):
+            continue
+        for name, old_kind in old_surface.items():
+            if name.startswith("_") or name == "annotations":
+                continue
+            new_kind = new_surface.get(name)
+            if new_kind is None:
+                found.append((name, f"pyutilz.{alias}.{name} is gone"))
+                continue
+            before, after = _parameters(str(old_kind)), _parameters(str(new_kind))
+            for parameter, default in before.items():
+                if parameter.startswith("_"):
+                    continue
+                if parameter not in after:
+                    found.append((name, f"pyutilz.{alias}.{name} no longer takes {parameter}"))
+                elif after[parameter] != default:
+                    found.append((name, f"pyutilz.{alias}.{name}: {parameter} defaults to {after[parameter] or 'nothing'}, was {default or 'nothing'}"))
+    return found
+
+
+def not_in_changelog(changes: List[Tuple[str, str]], section: str) -> List[str]:
+    return [what for name, what in changes if not re.search(rf"(?<![A-Za-z0-9_]){re.escape(name)}(?![A-Za-z0-9_])", section)]
+
+
+def test_breaking_changes_since_the_release_are_in_the_changelog():
+    released = jsonlib.loads(_RELEASE_PATH.read_text(encoding="utf-8"))["alias_surfaces"]
+    current = jsonlib.loads(_SNAPSHOT_PATH.read_text(encoding="utf-8"))["alias_surfaces"]
+    section = _CHANGELOG_PATH.read_text(encoding="utf-8").split("## [Unreleased]", 1)[1].split("\n## [", 1)[0]
+    missing = not_in_changelog(breaking_changes(released, current), section)
+    assert not missing, "the section Unreleased of CHANGELOG.md does not name:\n  " + "\n  ".join(missing)
+
+
+def test_a_changed_default_needs_a_changelog_line():
+    released = {"x": {"load": "callable(path:any:0:, verify:any:1:False, modes:any:1:('a', 'b'))"}}
+    current = {"x": {"load": "callable(path:any:0:, verify:any:1:True, modes:any:1:('a', 'b'))"}}
+    changes = breaking_changes(released, current)
+    assert not_in_changelog(changes, "- Added: loader.") == ["pyutilz.x.load: verify defaults to True, was False"]
+    assert not_in_changelog(changes, "- Changed: `load` verifies by default.") == []

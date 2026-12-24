@@ -40,7 +40,7 @@ repos:
         # symbol NAMES (e.g. ``password_input_name``, ``pwd``) not values, which
         # trip the keyword heuristic as false positives. It can't carry a real
         # secret (defaults live in source, scanned there), so exclude it.
-        exclude: '\.secrets\.baseline$|tests/test_meta/_api_snapshot\.json$'
+        exclude: '\.secrets\.baseline$|tests/test_meta/_api_snapshot(_release)?\.json$'
 
   # Actionlint: lints .github/workflows/*.yml for syntax AND semantic bugs
   # (undefined contexts, bad expressions, unknown runner labels, duplicate keys,

@@ -77,7 +77,7 @@ _DECLARED_NARROWINGS = {
     "pre-commit::bandit-blocking::-ll=": "Bandit at medium severity and up; its low-severity class is mostly assert and subprocess-import notices that the blocking gate would turn into noise.",
     "pyproject::[tool.mypy]::ignore_missing_imports": "Several optional extras ship without type stubs; a missing stub is not a type error in pyutilz, and the whole-tree mypy gate still checks every pyutilz call site against the stubs that do exist.",
     "pre-commit::vulture-blocking::--min-confidence=80": "Vulture below 80% confidence is dominated by false positives on dynamically-referenced names; 80 is the value CI's lint-blocking job uses too.",
-    "pre-commit::detect-secrets::exclude=\\.secrets\\.baseline$|tests/test_meta/_api_snapshot\\.json$": (
+    "pre-commit::detect-secrets::exclude=\\.secrets\\.baseline$|tests/test_meta/_api_snapshot(_release)?\\.json$": (
         "The API snapshot holds symbol NAMES, not values, and trips the keyword heuristic; the " "baseline file is the scanner's own state."
     ),
     "pre-commit::yamllint-blocking::files=^(\\.github/workflows/.*\\.ya?ml|\\.pre-commit-config\\.yaml)$": "yamllint is scoped to the YAML this repo authors; it is not a general-purpose YAML gate.",
