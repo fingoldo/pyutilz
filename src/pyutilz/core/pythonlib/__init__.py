@@ -148,15 +148,17 @@ from . import _common, packages, objects, numerics, datetimes, stackutils, files
 _SUBMODULE_NAMES = frozenset({"_common", "packages", "objects", "numerics", "datetimes", "stackutils", "filesystem", "hardware"})
 
 
-_LAZY_NAMES = frozenset({"njit", "integer_digits"})
+_LAZY_NAMES = frozenset({"njit", "integer_digits", "joblib", "portalocker"})
 
 
 def __getattr__(name: str) -> Any:
-    """``njit`` and ``integer_digits`` need numba, which costs about 1.8 s of CPU to import; they are bound on first use."""
-    if name == "njit":
+    """``njit`` and ``integer_digits`` need numba, which costs about 1.8 s of CPU to import; they are bound on first use, as ``joblib`` and ``portalocker`` are."""
+    if name in ("joblib", "portalocker"):
+        bound: Any = getattr(_common, name)
+    elif name == "njit":
         from ._common import njit as _njit
 
-        bound: Any = _njit
+        bound = _njit
     elif name == "integer_digits":
         from .numerics import integer_digits as _integer_digits
 
