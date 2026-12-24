@@ -54,7 +54,7 @@ def test_verbose_parameter_is_annotated_bool_not_int():
         if param is None:
             mismatches.append(f"{module.__name__}.{func_name} no longer has a 'verbose' parameter at all")
             continue
-        if param.annotation is not bool:
+        if param.annotation not in (bool, "bool"):
             mismatches.append(f"{module.__name__}.{func_name}(verbose: {param.annotation!r} = {param.default!r}) -- expected `verbose: bool`")
     assert not mismatches, (
         "verbose parameter drifted away from `bool` on a function that only ever checks it via "

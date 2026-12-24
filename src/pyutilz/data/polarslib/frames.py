@@ -47,6 +47,13 @@ def drop_constant_columns(df: pl.DataFrame, max_log_text_width: int = 300, verbo
         cs.float().is_nan().sum().name.suffix("_nans"),
     ]
 
+    # A column of nothing but nulls that polars could not give a type is as empty as a numeric one.
+    untyped = [name for name, dtype in df.lazy().collect_schema().items() if dtype == pl.Null]
+    if untyped and df.lazy().select(pl.len()).collect().item() > 1:
+        if verbose:
+            logger.warning("Dropping %s columns without any value: %s", len(untyped), textwrap.shorten(", ".join(untyped), width=max_log_text_width))
+        df = df.drop(untyped)
+
     stats_df = df.lazy().select(stats_expr).collect()
     if stats_df.width == 0:
         # No numeric column at all (an all-string/categorical staging frame is an ordinary input): the

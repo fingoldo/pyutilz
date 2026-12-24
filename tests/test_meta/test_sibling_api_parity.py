@@ -17,7 +17,13 @@ pandaslib/polarslib operation is introduced.
 from __future__ import annotations
 
 import inspect
+import math
 
+import numpy as np
+import pandas as pd
+import polars as pl
+import pytest
+import pyutilz.data.numpylib as numpylib
 import pyutilz.data.pandaslib as pandaslib
 import pyutilz.data.polarslib as polarslib
 
@@ -55,8 +61,8 @@ def test_sibling_pairs_mutation_contract_matches_pin():
         pl_fn = getattr(polarslib, pl_name)
         pd_sig = inspect.signature(pd_fn)
         pl_sig = inspect.signature(pl_fn)
-        pd_actual_inplace = pd_sig.return_annotation is None
-        pl_actual_inplace = pl_sig.return_annotation is None
+        pd_actual_inplace = pd_sig.return_annotation in (None, "None")
+        pl_actual_inplace = pl_sig.return_annotation in (None, "None")
         if pd_actual_inplace != pd_expected_inplace:
             mismatches.append(f"pandaslib.{pd_name}: pinned mutates_in_place={pd_expected_inplace}, " f"actual return annotation={pd_sig.return_annotation!r}")
         if pl_actual_inplace != pl_expected_inplace:
@@ -83,3 +89,81 @@ def test_sibling_pairs_functional_side_actually_returns_a_frame():
             if sig.return_annotation is inspect.Signature.empty:
                 unclear.append(f"polarslib.{pl_name} has no return annotation at all")
     assert not unclear, f"functional sibling(s) with no return annotation to verify the contract against: {unclear}"
+
+
+# What the siblings do with frames that are hard to judge. The expectation is absolute: two siblings can be wrong together.
+_CONSTANCY_CASES = {
+    "no rows": ({"a": [], "b": []}, ["a", "b"]),
+    "one row": ({"a": [1.0], "b": ["x"]}, ["a", "b"]),
+    "one value among nulls is a rare event": ({"a": [1.0, None, None], "b": [1, 2, 3]}, ["a", "b"]),
+    "text among nulls": ({"a": ["x", None, None], "b": [1, 2, 3]}, ["a", "b"]),
+    "all null": ({"a": [None, None, None], "b": [1, 2, 3]}, ["b"]),
+    "all NaN": ({"a": [np.nan, np.nan, np.nan], "b": [1, 2, 3]}, ["b"]),
+    "constant": ({"a": [7, 7, 7], "b": [1, 2, 3]}, ["b"]),
+}
+
+
+def _kept_by_pandas(data) -> list:
+    frame = pd.DataFrame(data)
+    pandaslib.remove_constant_columns(frame)
+    return list(frame.columns)
+
+
+def _kept_by_polars(data) -> list:
+    return polarslib.drop_constant_columns(pl.DataFrame(data, nan_to_null=False)).columns
+
+
+@pytest.mark.parametrize("keep", [_kept_by_pandas, _kept_by_polars], ids=["pandas", "polars"])
+@pytest.mark.parametrize("case", sorted(_CONSTANCY_CASES))
+def test_constant_columns(keep, case):
+    data, expected = _CONSTANCY_CASES[case]
+    assert keep(data) == expected
+
+
+@pytest.mark.parametrize(
+    "frame, expected",
+    [
+        (pd.DataFrame({0: [7, 7], 1: [1, 2]}), [1]),
+        (pd.DataFrame([[1, 7], [2, 7]], columns=["a", "a"]), ["a"]),
+        (pd.DataFrame({"a": [[1], [1]], "b": [1, 2]}), ["a", "b"]),  # cannot be counted, so it stays, with a warning
+    ],
+    ids=["integer labels", "a label twice", "unhashable values"],
+)
+def test_constant_columns_of_frames_that_only_pandas_can_hold(frame, expected):
+    pandaslib.remove_constant_columns(frame)
+    assert list(frame.columns) == expected
+
+
+_INTEGER_TYPES = [np.int8, np.int16, np.int32, np.int64, np.uint8, np.uint16, np.uint32, np.uint64]
+
+
+@pytest.mark.parametrize("dtype", _INTEGER_TYPES, ids=lambda t: t.__name__)
+def test_a_ratio_does_not_depend_on_the_integer_type(dtype):
+    assert numpylib.smart_ratios(np.array([1, 4], dtype=dtype), np.array([2, 2], dtype=dtype)).tolist() == [-0.5, 1.0]
+
+
+def _bins(dtype) -> list:
+    frame = pl.DataFrame({"x": np.array([0, 30, 60, 90, 120], dtype=dtype)})
+    binned = polarslib.bin_numerical_columns(frame, target_columns=[], num_bins=4, clean_features=False, clean_targets=False)
+    return [column.to_list() for column in binned[0].get_columns()]
+
+
+@pytest.mark.parametrize("dtype", _INTEGER_TYPES, ids=lambda t: t.__name__)
+def test_bins_do_not_depend_on_the_integer_type(dtype):
+    assert _bins(dtype) == _bins(np.int64)
+
+
+@pytest.mark.parametrize(
+    "values",
+    [[20240115.0, np.nan], [99999999.0, 12345678.0], ["1.9", "1.10"], ["007", "7"], ["1e5", "100000"], [pd.Interval(0, 1), pd.Interval(1, 2)], []],
+    ids=["dates beside a missing value", "eight digits", "versions", "codes with zeros", "two spellings of a number", "intervals", "empty text"],
+)
+def test_optimize_dtypes_keeps_every_value(values):
+    frame = pd.DataFrame({"x": pd.Series(values, dtype=object if not values else None)})
+    before = frame["x"].tolist()
+    after = pandaslib.optimize_dtypes(frame.copy(), inplace=False)["x"]
+    assert len(after) == len(before)
+    for old, new in zip(before, after.tolist()):
+        assert new == old or (isinstance(old, float) and math.isnan(old) and pd.isna(new))
+    if not values:
+        assert not pd.api.types.is_numeric_dtype(after)
