@@ -163,7 +163,13 @@ def dumps_bytes(
             option |= _orjson.OPT_SORT_KEYS
         if non_str_keys:
             option |= _orjson.OPT_NON_STR_KEYS
-        dumped: bytes = _orjson.dumps(obj, default=default, option=option)
+        try:
+            dumped: bytes = _orjson.dumps(obj, default=default, option=option)
+        except TypeError as e:
+            if "64-bit" not in str(e):
+                raise
+            # An integer beyond 64 bits, which ``loads`` returns exactly: the stdlib writes it, as msgspec does.
+            return _stdlib_dumps(obj, default, sort_keys, indent).encode("utf-8")
         return dumped
     if _msgspec is not None:
         # msgspec coerces int/float/bool/None mapping keys to strings, as the stdlib does; ``non_str_keys`` is implied.

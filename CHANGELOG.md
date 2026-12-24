@@ -190,6 +190,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `jsonlib.dumps` writes integers beyond 64 bits instead of raising with orjson.
 - polars `drop_constant_columns` also drops a column of nulls that has no type.
 - The id cache of `get_id_by_key_field_and_insert_if_needed` is read once, so another thread emptying it cannot raise.
 - CPU probe and cupy version read are cached; the repeated-probe check now fails on new findings.
