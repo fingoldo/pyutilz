@@ -355,7 +355,9 @@ def _collection_source(value: Any) -> Optional[str]:
     if type(value) is tuple:  # exact-type-ok: the source must give the same type, a subclass would come back as its base
         return f"({', '.join(map(str, parts))}{',' if len(parts) == 1 else ''})"
     inner = "{" + ", ".join(sorted(map(str, parts))) + "}" if parts else ""
-    return f"frozenset({inner})" if type(value) is frozenset else inner or "set()"  # exact-type-ok: the source must give the same type, a subclass would come back as its base
+    return (
+        f"frozenset({inner})" if type(value) is frozenset else inner or "set()"
+    )  # exact-type-ok: the source must give the same type, a subclass would come back as its base
 
 
 def render_model_source(
@@ -483,7 +485,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             sys.stdout.write(f"{path} is out of date; regenerate it without --check\n")
             return 1
         return 0
-    path.parent.mkdir(parents=True, exist_ok=True)
+    path.parent.mkdir(parents=True, exist_ok=True)  # audit-exempt: uncached_constant_cost_probe -- command line entry, runs once
     replace_content(path, render_model_source(target, name, exclude=args.exclude, regenerate_hint=hint).encode("utf-8"))
     return 0
 

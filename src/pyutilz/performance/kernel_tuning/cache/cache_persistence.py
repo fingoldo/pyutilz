@@ -4,6 +4,7 @@ remote read-through / write-through, and per-kernel directory garbage collection
 Split out of ``cache_class.py``; mixed into the class there, so every method keeps its original
 ``self.<attr>`` semantics and stays reachable as ``KernelTuningCache._<name>``.
 """
+
 from __future__ import annotations
 
 import contextlib
@@ -128,7 +129,7 @@ class _CachePersistenceMixin(_CacheState):
         if not os.path.isfile(legacy):
             return
         claim = os.path.join(self._path, ".migrate.INPROGRESS")
-        os.makedirs(self._path, exist_ok=True)
+        os.makedirs(self._path, exist_ok=True)  # audit-exempt: uncached_constant_cost_probe -- runs once, behind the _migrated flag
         owns = self._try_create_marker(claim)
         if not owns:
             owns = self._maybe_steal_migration_claim(claim)
@@ -456,11 +457,15 @@ class _CachePersistenceMixin(_CacheState):
             if self._loaded is not None:
                 return self._loaded
             loaded_state = self._load()
-            self._loaded = loaded_state if loaded_state is not None else {
-                "schema_version": SCHEMA_VERSION,
-                "hw_fingerprint": "in_memory" if self._in_memory else hw_fingerprint(),
-                "kernels": {},
-            }
+            self._loaded = (
+                loaded_state
+                if loaded_state is not None
+                else {
+                    "schema_version": SCHEMA_VERSION,
+                    "hw_fingerprint": "in_memory" if self._in_memory else hw_fingerprint(),
+                    "kernels": {},
+                }
+            )
             return self._loaded
 
     def _delete_kernel_files(self, kernel_name: str) -> None:

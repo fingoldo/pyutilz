@@ -1,4 +1,5 @@
 """Core on-disk kernel-tuning cache: hardware fingerprinting, cache-dir resolution, and provenance tracking."""
+
 from __future__ import annotations
 
 import contextlib
@@ -47,6 +48,7 @@ _DEFAULT_SWEEP_BUDGET_SECONDS = 1800.0
 # may be called without one). A real code_version is a SHA-256 hex string.
 _NO_CODE_VERSION = "nocv"
 
+
 def _slug(s: str, maxlen: int = 40) -> str:
     """Filename-safe lowercase + truncated form of an arbitrary string."""
     s = re.sub(r"\(R\)|\(TM\)|\bCPU\b|\bGPU\b|@.*", "", s, flags=re.IGNORECASE)
@@ -65,6 +67,7 @@ def _cpu_model_slug() -> str:
     # often the fingerprint lru or the cache-dir is reset.
     try:
         import cpuinfo
+
         info = cpuinfo.get_cpu_info()
         return _slug(info.get("brand_raw", "unknown"))
     except Exception as e:
@@ -149,6 +152,16 @@ def _cupy_version() -> Optional[str]:
     if mod is not None and getattr(mod, "__version__", None) is not None:
         return str(mod.__version__)
     try:
+        return _cupy_version_on_disk()
+    except Exception as e:
+        logger.debug("cupy version not readable: %s", e)
+        return None
+
+
+@lru_cache(maxsize=None)
+def _cupy_version_on_disk() -> Optional[str]:
+    """Version of the installed cupy, read from its files so cupy is not imported; the installation does not change within a process."""
+    try:
         import importlib.util
 
         spec = importlib.util.find_spec("cupy")
@@ -176,6 +189,7 @@ def _gpu_summary_cached(device_id: int):
     # package (as the HW-fingerprint tests do) is honored; falls back to the real
     # import when unpatched.
     import sys as _sys
+
     _facade = _sys.modules.get("pyutilz.performance.kernel_tuning.cache")
     _probe = getattr(_facade, "gpu_capability_summary", gpu_capability_summary)
     return _probe(device_id)
@@ -441,7 +455,8 @@ def _write_hw_fingerprint_to_disk(fingerprint: str, selector: Optional[str] = No
     permissions, etc.) so the in-memory cache still works.
 
     Two processes that write different selectors at the same moment can lose one entry: the file is replaced whole, without a lock. The loser probes the
-    hardware again at its next start (about 2 s), and no wrong key results, which is why there is no lock. Callers must not pass a fingerprint derived from a failed or opted-out probe."""
+    hardware again at its next start (about 2 s), and no wrong key results, which is why there is no lock. Callers must not pass a fingerprint derived from a failed or opted-out probe.
+    """
     tmp: Optional[str] = None
     try:
         path = _hw_fp_path()
@@ -509,6 +524,7 @@ def hw_fingerprint() -> str:
     # real functions from this module by default; late attribute lookup means a patch
     # applied to the package is seen, while an unpatched run calls the originals.
     import sys as _sys
+
     _facade = _sys.modules.get("pyutilz.performance.kernel_tuning.cache")
     _cpu_probe = getattr(_facade, "_cpu_model_slug", _cpu_model_slug)
     _gpu_probe = getattr(_facade, "_gpu_slug_and_cc", _gpu_slug_and_cc)
@@ -642,14 +658,18 @@ def _adopt_legacy_entries(new_dir: str) -> int:
             f.write(jsonlib.dumps({"adopted_from": legacy_fp, "files": adopted, "ts_utc": _dt.datetime.now(_dt.timezone.utc).isoformat(timespec="seconds")}))
         return adopted
     except Exception as e:
-        logger.warning("adopting the entries of the legacy key directory failed (%s: %s); the kernels are tuned again where they are missing", type(e).__name__, e)
+        logger.warning(
+            "adopting the entries of the legacy key directory failed (%s: %s); the kernels are tuned again where they are missing", type(e).__name__, e
+        )
         return 0
 
 
 def _copy_entries_adopting(legacy_dir: str, new_dir: str, legacy_fp: str, new_fp: str) -> int:
     """Copy every ``.json`` file under ``legacy_dir`` to the same relative path under ``new_dir`` (an existing target is kept), rewriting the fingerprint of the records that carry the legacy one."""
     adopted = 0
-    for root, _dirs, files in os.walk(legacy_dir):  # walk-ok: the per-host kernel-tuning cache directory holds only its own json records, no source tree or worktree
+    for root, _dirs, files in os.walk(
+        legacy_dir
+    ):  # walk-ok: the per-host kernel-tuning cache directory holds only its own json records, no source tree or worktree
         for name in files:
             if not name.endswith(".json"):
                 continue
@@ -735,6 +755,7 @@ def _pid_alive(pid: int) -> bool:
             # No os.kill(pid, 0) signal semantics on Windows; query the OS task list, through the
             # shared use_last_error=True handle (see ``_kernel32``).
             import ctypes
+
             PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
             kernel32 = _kernel32()
             handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
@@ -766,6 +787,7 @@ def _pid_alive(pid: int) -> bool:
 # ---------------------------------------------------------------------------
 # Provenance (recorded on every save; readable for staleness checks)
 # ---------------------------------------------------------------------------
+
 
 def _safe_version(import_name: str, attr: str = "__version__") -> Optional[str]:
     """Return module's version string or None if module / attr is missing."""
@@ -872,6 +894,7 @@ def provenance_changed(old: Optional[dict], new: Optional[dict]) -> bool:
 # ---------------------------------------------------------------------------
 # GPU-busy gate for async sweeps
 # ---------------------------------------------------------------------------
+
 
 # An async (fit-time) sweep that runs while the GPU is busy is doubly wrong: it
 # (a) contends with the caller's own fit (measured ~18% wall tax on a 100k MRMR

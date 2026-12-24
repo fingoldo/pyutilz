@@ -66,7 +66,7 @@ def _lock_dir() -> str:
     else:
         suffix = os.environ.get("USERNAME", "user")
     base = os.path.join(tempfile.gettempdir(), f"pyutilz-delta-locks-{suffix}")
-    os.makedirs(base, mode=0o700, exist_ok=True)
+    os.makedirs(base, mode=0o700, exist_ok=True)  # audit-exempt: uncached_constant_cost_probe -- the temp directory can be cleaned between writes
     if os.path.islink(base):
         raise RuntimeError(f"safe_delta_write: lock directory {base!r} is a symlink; refusing to lock inside it")
     if hasattr(os, "getuid"):

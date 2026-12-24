@@ -48,6 +48,7 @@ _IDLE_POLL_SECONDS = 1
 # Seconds that the first load check covers. psutil's documentation asks for at least 0.1.
 _FIRST_CPU_INTERVAL_S = 0.1
 
+
 def run_from_ipython() -> bool:
     """Return True if the current process is running inside an IPython/Jupyter session, False otherwise."""
     try:
@@ -130,6 +131,7 @@ def tqdmu_lazy_start(iterable: _Any, *, min_total: int = 2, **kwargs: _Any) -> _
     finally:
         bar.close()
 
+
 # ----------------------------------------------------------------------------------------------------------------------------
 # Software info
 # ----------------------------------------------------------------------------------------------------------------------------
@@ -193,7 +195,7 @@ def get_libs_versions(libs: Union[Sequence, str] = "numpy pandas numba", sep: st
 
     for modulename in libs:
         try:
-            importlib.import_module(modulename)
+            importlib.import_module(modulename)  # audit-exempt: uncached_constant_cost_probe -- importing the listed names is the job here
             version = sys.modules[modulename].__version__
             res[modulename] = version
         except Exception as e:  # nosec B110 - best-effort version probe across an arbitrary list of libs; missing/unimportable/version-less modules are expected and skipped, not a hidden bug  # noqa: PERF203 -- per-iteration fault isolation is intentional
@@ -295,6 +297,7 @@ def report_large_objects(min_size_mb: int = 200, initial_memory_snapshot: Option
                 logger.info("%s", top_stats)
             except Exception as e:  # audit-exempt: log_only_except -- the failure is logged and the fallback is the documented answer
                 logger.exception(e)
+
 
 # ----------------------------------------------------------------------------------------------------------------------------
 # Resource Monitoring
@@ -537,6 +540,7 @@ def ensure_idle_devices(
         last_warned_at = _warn_if_still_waiting(now - wait_started_at, now, last_warned_at)
         _time.sleep(_IDLE_POLL_SECONDS)
 
+
 # ----------------------------------------------------------------------------------------------------------------------------
 # Locales, Date/Time, etc.
 # ----------------------------------------------------------------------------------------------------------------------------
@@ -587,6 +591,7 @@ def get_locale_settings(locale_name: str = "", only_fields: Optional[tuple] = No
             except locale.Error as exc:
                 logger.warning("get_locale_settings: could not restore previous locale %r: %s", previous, exc)
     return settings  # type: ignore[no-any-return]  # untyped upstream source (locale.localeconv()); return value verified correct at runtime
+
 
 # ----------------------------------------------------------------------------------------------------------------------------
 # Sounds

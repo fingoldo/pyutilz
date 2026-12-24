@@ -38,6 +38,7 @@ import gc
 import ctypes
 import tracemalloc
 import ctypes.wintypes
+from functools import lru_cache
 
 # ----------------------------------------------------------------------------------------------------------------------------
 # Memory
@@ -124,6 +125,7 @@ _PROCESS_SET_QUOTA = 0x0100
 _QUOTA_LIMITS_HARDWS_MIN_DISABLE = 0x00000002
 
 
+@lru_cache(maxsize=1)
 def _kernel32() -> _Any:
     """The functions of Windows that trim_windows_process_memory needs, with their types. A library object of our own: the types set on ``ctypes.windll`` would
     hold for everybody else in the process who uses it."""
@@ -211,7 +213,7 @@ def clean_ram() -> None:
         trim_windows_process_memory()
     else:
         try:
-            ctypes.CDLL("libc.so.6").malloc_trim(0)
+            ctypes.CDLL("libc.so.6").malloc_trim(0)  # audit-exempt: uncached_constant_cost_probe -- handle lookup is negligible beside gc.collect
         except Exception:
             logger.error("malloc_trim attempt failed")
 
@@ -238,7 +240,9 @@ def show_biggest_session_objects(session: dict, N: int = 5, min_size_bytes: int 
         try:
             size = sys.getsizeof(obj)
         except Exception:  # noqa: PERF203 -- per-iteration fault isolation is intentional (skip this object, keep scanning the rest)
-            logger.warning("stumbled on object of type %s", type(obj))  # audit-exempt: unthrottled_hot_loop_log -- one diagnostic per unsizeable object type-scan failure, bounded by distinct failures
+            logger.warning(
+                "stumbled on object of type %s", type(obj)
+            )  # audit-exempt: unthrottled_hot_loop_log -- one diagnostic per unsizeable object type-scan failure, bounded by distinct failures
             pass
         else:
             if size >= min_size_bytes:

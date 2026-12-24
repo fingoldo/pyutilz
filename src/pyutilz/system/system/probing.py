@@ -30,7 +30,7 @@ import os, subprocess  # nosec B404 - only its TimeoutExpired is used here; the 
 
 
 from pyutilz.text.strings import remove_json_defaults, remove_json_attributes
-from typing import Any as _Any, List as _List, Optional, Union
+from typing import Any as _Any, Callable as _Callable, List as _List, Optional, Union
 
 from ._common import remove_nas, summarize_devices, dict_to_tuple
 from ._common import _probe_output, _resolve_binary, _run_probe  # how a probe is found, started and read
@@ -55,6 +55,12 @@ def _number_or_text(text: str) -> _Any:
 # ----------------------------------------------------------------------------------------------------------------------------
 
 
+@_functools.lru_cache(maxsize=1)
+def _probe_cpu(probe: _Callable[[], dict]) -> dict:
+    """The answer of ``probe``, which takes seconds and does not change within a process; keyed by the function, so a replaced one is asked again."""
+    return probe()
+
+
 def get_cpu_info() -> Optional[dict]:
     """Get CPU information using py-cpuinfo with filtered output.
 
@@ -69,10 +75,9 @@ def get_cpu_info() -> Optional[dict]:
 
     from pyutilz.core.pythonlib import sort_dict_by_key
 
-    cpu_info = cpuinfo.get_cpu_info()
+    cpu_info = dict(_probe_cpu(cpuinfo.get_cpu_info))
     for key in "python_version cpuinfo_version hz_advertised hz_advertised_friendly hz_actual hz_actual_friendly count".split():
-        if key in cpu_info:
-            del cpu_info[key]
+        cpu_info.pop(key, None)
     if "flags" in cpu_info:
         flags = cpu_info.get("flags", [])
         if isinstance(flags, (list, tuple)):
@@ -235,13 +240,26 @@ def parse_dmidecode_info(
     """
     if skip_keys is None:
         skip_keys = {
-            "Address", "Asset Tag", "Locator", "Bank Locator", "ID",
-            "UUID", "OEM Information", "Serial Number", "Socket Designation",
+            "Address",
+            "Asset Tag",
+            "Locator",
+            "Bank Locator",
+            "ID",
+            "UUID",
+            "OEM Information",
+            "Serial Number",
+            "Socket Designation",
         }
     if skip_values is None:
         skip_values = {
-            "Not Provided", "Unknown", "Not Specified", "Unspecified",
-            "None", "To Be Filled By O.E.M.", "", None,
+            "Not Provided",
+            "Unknown",
+            "Not Specified",
+            "Unspecified",
+            "None",
+            "To Be Filled By O.E.M.",
+            "",
+            None,
         }
     from collections import Counter
 
@@ -367,6 +385,7 @@ def get_nix_cpu_sockets_number() -> int:
         logger.warning("The number of CPU sockets is not known, so it counts as 1: %s: %s", type(e).__name__, e)
         return 1
 
+
 # ----------------------------------------------------------------------------------------------------------------------------
 # Large Pages Support
 # ----------------------------------------------------------------------------------------------------------------------------
@@ -433,6 +452,7 @@ def check_large_pages_support() -> Optional[bool]:
     else:
         logger.warning("Unsupported operating system: %s", current_system)
         return None
+
 
 # ----------------------------------------------------------------------------------------------------------------------------
 # Power & Battery
@@ -563,6 +583,7 @@ def get_battery_info() -> Optional[dict]:
     except Exception as e:
         logger.exception(e)
         return None
+
 
 # ----------------------------------------------------------------------------------------------------------------------------
 # GPU info
@@ -735,7 +756,9 @@ def get_nvidia_smi_info(
     return cleaned
 
 
-def get_gpu_cuda_capabilities(device_id: int = 0, cu_device_token: str = "CU_DEVICE_ATTRIBUTE_") -> Optional[dict]:  # nosec B107 - "CU_DEVICE_ATTRIBUTE_" is a CUDA enum-name prefix used to strip it from numba's enums attribute names, not a credential
+def get_gpu_cuda_capabilities(
+    device_id: int = 0, cu_device_token: str = "CU_DEVICE_ATTRIBUTE_"
+) -> Optional[dict]:  # nosec B107 - "CU_DEVICE_ATTRIBUTE_" is a CUDA enum-name prefix used to strip it from numba's enums attribute names, not a credential
     """Get all CUDA capabilities for a GPU device using numba.
 
     Args:
@@ -860,7 +883,9 @@ def get_gpuutil_gpu_info(attrs: Union[str, list] = "name,memoryTotal,memoryFree,
             # One bad GPU's attribute read must not silently truncate the whole result --
             # compute_total_gpus_ram() sums this list directly, so a partial list would
             # silently undercount capacity with no signal anything was skipped.
-            logger.exception("get_gpuutil_gpu_info: skipping a GPU after an attribute-read error (%s)", e)  # audit-exempt: unthrottled_hot_loop_log -- one per GPU that fails enumeration, bounded by the GPU count
+            logger.exception(
+                "get_gpuutil_gpu_info: skipping a GPU after an attribute-read error (%s)", e
+            )  # audit-exempt: unthrottled_hot_loop_log -- one per GPU that fails enumeration, bounded by the GPU count
 
     if len(devices) < len(gpus):
         logger.warning("get_gpuutil_gpu_info: only %d of %d detected GPU(s) were successfully enumerated", len(devices), len(gpus))

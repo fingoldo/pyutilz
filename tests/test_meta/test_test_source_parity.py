@@ -83,6 +83,11 @@ _TEST_EXEMPT_MODULES: dict[str, str] = {
 # Test files (by stem — no .py) that don't have a 1:1 source counterpart
 # but cover a real concern. Reverse-direction whitelist.
 _TEST_FILES_WITHOUT_SOURCE: dict[str, str] = {
+    "test_core_only_install": "every module of the package imported with no extra installed; cross-cutting",
+    "test_core_values_and_pickles": "regressions over several core modules (values, named tuples, keys of lists, pickle sources); no single production module",
+    "test_dev_logged_partial": "regression for dev.logginglib.logged around a callable without __name__",
+    "test_llm_clients_inventory": "meta-test that every HTTP client module of pyutilz.llm is in the shared client table; cross-cutting",
+    "test_llm_exports": "the names every subpackage promises against the names it lists; cross-cutting",
     "test_auto_refactor_script": "covers scripts/auto_refactor.py, which is not a module of the package",
     "test_shared_gates_adopted_hygiene": "cross-cutting: py-ci-shared source, test and CI-wiring gates wired at the 2026-11-04 pin, each over src/pyutilz or tests/",
     "test_shared_gates_adopted_more": "cross-cutting: the 2026-11-04 round of py-ci-shared gates over src/pyutilz or tests/ (one advisory-only)",
@@ -170,7 +175,7 @@ _TEST_FILES_WITHOUT_SOURCE: dict[str, str] = {
     "test_docs_inventory_parity": "meta-test over the documented inventories (extras descriptions, README tables, audit index) against their sources of truth; no production module to pair with",
     "test_resource_release_gate": "py-ci-shared resource-release gate applied to three reviewed modules; cross-cutting by design",
     "test_shared_checks_wired": "consumption point of the cross-project py-ci-shared checks plus this repository's allowlists; no single production module",
-    "test_uncached_constant_cost_probe_warn": "meta-test (warn-only) over the whole src/pyutilz tree for constant-cost work on dispatch paths; cross-cutting",
+    "test_uncached_constant_cost_probe": "meta-test over the whole src/pyutilz tree for constant-cost work repeated on every call; cross-cutting",
     "test_uncalled_functions_gate": "meta-test over the whole src/pyutilz tree and its uncalled-functions classification file; cross-cutting",
 }
 
