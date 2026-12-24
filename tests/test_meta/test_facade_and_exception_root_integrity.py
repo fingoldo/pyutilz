@@ -173,10 +173,7 @@ def test_registered_classes_are_exported_by_their_facade(facade_name: str, regis
 def test_registered_classes_resolve_through_the_facade() -> None:
     """Being listed in ``__all__`` is not the same as being importable: the lazy ``__getattr__`` must
     actually produce the class, or ``from pyutilz.llm import X`` fails at runtime with a green gate."""
-    try:
-        from pyutilz.llm.factory import _PROVIDER_MODULES
-    except ImportError as exc:
-        pytest.skip(f"pyutilz.llm.factory not importable here: {exc}")
+    from pyutilz.llm.factory import _PROVIDER_MODULES
 
     import pyutilz.llm as llm
 
