@@ -31,6 +31,10 @@ class TestConnectParams:
             "port": 5432,
             "user": "user",
             "password": _FAKE_PASSWORD,
+            "keepalives": 1,
+            "keepalives_idle": 30,
+            "keepalives_interval": 10,
+            "keepalives_count": 5,
         }
 
     def test_an_ssl_mode_and_a_schema_add_their_options(self):

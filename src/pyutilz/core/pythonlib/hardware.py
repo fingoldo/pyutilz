@@ -46,10 +46,12 @@ def _ensure_cuda_home_from_pip() -> None:
         import nvidia
         import pathlib as _pathlib
 
-        cand = _pathlib.Path(nvidia.__file__).parent / "cuda_nvcc"
-        if (cand / "nvvm").exists():
-            os.environ["CUDA_HOME"] = str(cand)
-            os.environ["CUDA_PATH"] = str(cand)
+        for folder in nvidia.__path__:  # several wheels share the folder, which then is a namespace package without a __file__
+            cand = _pathlib.Path(folder) / "cuda_nvcc"
+            if (cand / "nvvm").exists():
+                os.environ["CUDA_HOME"] = str(cand)
+                os.environ["CUDA_PATH"] = str(cand)
+                return
     except Exception as e:  # nosec B110 - best-effort optional CUDA env-var setup; failing here (e.g. nvidia package absent) just leaves CUDA_HOME unset, which is the pre-existing safe default
         logger.debug("Failed to set CUDA_HOME/CUDA_PATH from pip nvidia package: %s", e)
 

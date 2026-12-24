@@ -22,7 +22,7 @@ from typing import Any, Optional
 from time import sleep
 from http import HTTPStatus
 from base64 import b64encode
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 from pyutilz import web
 from pyutilz.core.pythonlib import get_attr
@@ -168,7 +168,7 @@ def post_filemaker_record(filemaker_url: str, layout: str, data: dict, num_attem
     last_error: Any = None
     for _ in range(num_attempts):
         try:
-            res = web.get_url(filemaker_url + f"/layouts/{layout}/records/", verb="post", json=data, idempotent=False)
+            res = web.get_url(filemaker_url + f"/layouts/{quote(str(layout), safe='')}/records/", verb="post", json=data, idempotent=False)
         except Exception as e:
             logger.error("Exception %s when inserting into filemaker object %s", e, data)
             raise ValueError(f"Filemaker insert failed, but the record may have been created: {e}") from e

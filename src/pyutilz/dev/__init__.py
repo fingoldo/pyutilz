@@ -54,6 +54,9 @@ _REEXPORTS = {
 __all__ = ["logginglib", "benchmarking", "dashlib", "notebook_init", "freevar_analysis", "block_extract", "signature_models", "persistence_sweep", "archive_provider", "fetch_missing_generation_stats", "benchmark_algos_by_runtime", "sweep_backend_crossover", "sweep_backend_grid", "assert_only_target_changed", "records_snapshot", "sql_snapshot", "apply_extraction", "plan_extraction", "rename_in_function", "create_tabs", "debugged", "init_logging", "initialize_function_log", "log_activity", "log_loaded_rows", "log_result", "log_results", "log_throttle_count", "log_throttled", "logged", "reset_log_throttles", "field_sentinels", "file_sentinel_locations", "jsonl_records", "records_holding", "rows_holding", "sentinel_locations", "text_columns", "unaccounted_fields", "written_files", "model_from_signature", "signature_drift"]
 
 
+# Submodules that a star import leaves alone and that attribute access still reaches.
+_OTHER_SUBMODULES = frozenset({"attempt_archive", "blast_radius", "carve_by_name", "ci_log_analyzer", "reflow_prose"})
+
 def __getattr__(name):
     """Bind this package's submodules on attribute access (PEP 562), matching `pyutilz.performance`.
 
@@ -70,7 +73,7 @@ def __getattr__(name):
         globals()[name] = value
         return value
 
-    if name in __all__:
+    if name in __all__ or name in _OTHER_SUBMODULES:
         import importlib
 
         mod = importlib.import_module(f".{name}", __name__)

@@ -344,19 +344,32 @@ def upload_to_s3(
     A live file is copied to the temporary folder first and that copy is hashed and uploaded, so the key and the manifest describe the bytes that were
     stored even when the file changed after the scan. The folder needs room for the largest changed file."""
     done = 0
+    gone: List[str] = []
     with tempfile.TemporaryDirectory() as tmp:
         for item in changes:
             source, digest, size = item.source, item.sha256, item.size
             if not item.snapshot:
                 source = Path(tmp) / "upload"
-                with item.source.open("rb") as live:
+                try:
+                    live = item.source.open("rb")
+                except OSError as exc:  # removed or locked since the scan: the next run picks it up
+                    gone.append(f"{item.source}: {exc}")
+                    continue
+                with live:
                     digest, size = _copy_hashed(live, source)
             key = object_key(key_prefix, item.rel, digest, day)
             client.upload_file(str(source), bucket, key, ExtraArgs={"StorageClass": storage_class})
             manifest[item.rel] = _entry(item, digest, size, object_key=key)
             save_manifest(manifest_path, manifest)
             done += 1
+    _report_gone(gone)
     return done
+
+
+def _report_gone(gone: Sequence[str]) -> None:
+    """One warning for the files that could no longer be opened after the scan."""
+    if gone:
+        logger.warning("%d file(s) went away or were locked after the scan and are not stored this run, e.g. %s", len(gone), "; ".join(gone[:3]))
 
 
 class _HashingReader:
@@ -402,6 +415,7 @@ def copy_to_folder(dest: Path, changes: Sequence[Candidate], manifest: Manifest,
     interrupted run is resumed by the next one. Each entry records the sha256 and size of the bytes actually archived."""
     stamp = f"{datetime.now(timezone.utc).strftime('%H%M%S%f')}-{uuid.uuid4().hex[:8]}"
     done = 0
+    gone: List[str] = []
     with tempfile.TemporaryDirectory() as tmp:
         for index, group in enumerate(_chunks(changes, archive_bytes)):
             name = f"{FOLDER_ARCHIVE_DIR}/{day}-{stamp}-{index:03d}.tar.gz"
@@ -413,18 +427,26 @@ def copy_to_folder(dest: Path, changes: Sequence[Candidate], manifest: Manifest,
             with tarfile.open(local, "w:gz", compresslevel=6) as tar:
                 for item in group:
                     info = tarfile.TarInfo(item.rel)
-                    with item.source.open("rb") as handle:
+                    try:
+                        opened = item.source.open("rb")
+                    except OSError as exc:
+                        gone.append(f"{item.source}: {exc}")
+                        continue
+                    with opened as handle:
                         info.size = os.fstat(handle.fileno()).st_size
                         reader = _HashingReader(handle)
                         tar.addfile(info, reader)  # type: ignore[arg-type]
                     entries[item.rel] = _entry(item, reader.digest.hexdigest(), info.size, archive=name, member=item.rel)
+            if not entries:
+                continue
             target.parent.mkdir(parents=True, exist_ok=True)
             staging = target.with_name(target.name + ".partial")
             shutil.copyfile(local, staging)
             replace_with_retry(staging, target)
             manifest.update(entries)
             save_manifest(manifest_path, manifest)
-            done += len(group)
+            done += len(entries)
+    _report_gone(gone)
     return done
 
 

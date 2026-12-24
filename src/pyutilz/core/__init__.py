@@ -51,6 +51,9 @@ __all__ = [
     "unserialize",
 ]
 
+# Submodules that a star import leaves alone and that attribute access still reaches.
+_OTHER_SUBMODULES = frozenset({"array_summary", "atomic_write", "env_flag", "env_number", "jsonlib", "retry_after", "safe_pickle"})
+
 def __getattr__(name):
     """Resolve the domain's typed exception and this package's submodules at package level (PEP 562).
 
@@ -75,7 +78,7 @@ def __getattr__(name):
 
         globals()[name] = _PickleVerificationError
         return _PickleVerificationError
-    if name in __all__:
+    if name in __all__ or name in _OTHER_SUBMODULES:
         import importlib
 
         mod = importlib.import_module(f".{name}", __name__)

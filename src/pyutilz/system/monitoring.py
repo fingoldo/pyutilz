@@ -28,6 +28,7 @@ from functools import wraps
 from datetime import datetime
 from timeit import default_timer as timer
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
+from urllib.parse import quote
 
 from pyutilz.core._function_kinds import is_coroutine_function, name_of, refuse_generator
 from pyutilz.text.secrets_scrub import CREDENTIAL_NAME_RE, redact_secrets
@@ -331,6 +332,7 @@ def _heartbeat_target(
     api_key: Optional[str],
 ) -> Tuple[str, _HeartbeatData, Optional[Dict[str, Any]]]:
     """``(endpoint, data to send, query params)`` for a provider; the endpoint is empty for an unknown one."""
+    job_id = quote(str(job_id), safe="")  # free text: "#", "?" and "/" would end or split the address
     if provider == "healthchecks.io":
         if data:
             data = str(data)

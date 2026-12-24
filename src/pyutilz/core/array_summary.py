@@ -1,7 +1,9 @@
-"""Fused per-column reductions used to build content hashes of large ndarrays.
+"""Per-column sum, min and max of a large ndarray in one pass.
 
-Hashing an array by its (shape, dtype, head/tail rows, per-column sum/min/max) summary is only
-worth doing if the summary itself is cheap. Computing it as three separate numpy reductions is not:
+These reductions do NOT identify the content of an array: two arrays that differ in the order of their middle rows, or anywhere in a column with a NaN, have the
+same ones. A cache key has to come from :func:`pyutilz.core.disk_cache.hash_array_summary`.
+
+Computing them as three separate numpy reductions is slow:
 ``arr.sum(axis=0)``, ``arr.min(axis=0)`` and ``arr.max(axis=0)`` make three full passes over the
 data, each in the strided (cache-hostile) direction for a C-contiguous array. One fused numba pass
 computes all three per column while each cache line is still resident, and parallelises across

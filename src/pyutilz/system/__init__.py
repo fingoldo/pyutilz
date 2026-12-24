@@ -68,7 +68,7 @@ from .system import *
 # THIS package's __init__.py, even though neither of them touches parallel/monitoring/hardware_monitor.
 __all__ = ["system", "parallel", "monitoring", "distributed", "hardware_monitor", "UtilizationMonitor", "resilience", "single_flight_cache", "cli_logging", "CircuitOpenError", "setup_cli_logging", "register_scraper", "cuda_memory_guard", "dispatch_cpu_vs_gpu", "get_shared_mem_budget_per_block", "occupancy_aware_block_size", "optimal_threads_per_block", "reset_cache", "select_best_gpu", "log_duration", "monitored", "timeout_wrapper", "applyfunc_parallel", "distribute_work", "mem_map_array", "parallel_run", "set_tf_gpu", "split_array", "split_list_into_chunks", "split_list_into_nchunks_indices", "retry_with_backoff", "incremental_backup", "archived_entries", "copy_to_folder", "daily_task_command", "find_changes", "require_env", "restore_from_folder", "set_aside_one_file_objects", "snapshot_tree", "task_script", "upload_to_s3", "utc_day"]
 
-_LAZY_SUBMODULES = frozenset({"parallel", "monitoring", "hardware_monitor", "distributed", "resilience", "single_flight_cache", "cli_logging", "incremental_backup"})
+_LAZY_SUBMODULES = frozenset({"parallel", "monitoring", "hardware_monitor", "distributed", "resilience", "single_flight_cache", "cli_logging", "incremental_backup", "config", "gpu_dispatch", "psutil_compat", "scheduling", "system"})
 
 
 def __getattr__(name):

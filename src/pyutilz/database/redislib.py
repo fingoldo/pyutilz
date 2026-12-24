@@ -5,6 +5,7 @@ from __future__ import annotations
 # LOGGING
 # ----------------------------------------------------------------------------------------------------------------------------
 
+import socket
 import logging
 logger=logging.getLogger(__name__)
 
@@ -38,6 +39,7 @@ except ImportError:  # optional extra 'database': absent in a core-only install
     RedisNoBackoff = None
     RedisRetry = None
 
+from pyutilz.database._keepalives import TCP_KEEPALIVES
 from pyutilz.core._optional import require
 from pyutilz.database.exceptions import DatabaseConnectionError
 
@@ -48,6 +50,14 @@ rc: Optional[redis.Redis] = None
 
 # upper bound of the random pause between Redis retries.
 _REDIS_RETRY_JITTER_SECONDS = 1
+# without keepalives a connection that a tunnel dropped silently is noticed only when the operating system gives up, hours later
+_REDIS_CONNECT_TIMEOUT = 10.0
+
+
+def _keepalive_options() -> Dict[int, int]:
+    """The intervals of :data:`TCP_KEEPALIVES` as socket options, for those that this platform has."""
+    names = {"TCP_KEEPIDLE": "keepalives_idle", "TCP_KEEPINTVL": "keepalives_interval", "TCP_KEEPCNT": "keepalives_count"}
+    return {getattr(socket, option): TCP_KEEPALIVES[key] for option, key in names.items() if hasattr(socket, option)}
 
 # Commands that only read, or that leave the same data behind when they run twice. The answer of a repeated write can differ from that of
 # the first run, which was lost: ``delete`` counts no key and ``hset`` no new field.
@@ -72,7 +82,9 @@ _NOT_RUN_MESSAGES = (
     "is loading the dataset in memory",
 )
 
-def rconnect(redis_host: str, redis_port: int, redis_db_name: Union[int, str], redis_db_pwd: str, decode_responses: bool = True) -> Any:
+def rconnect(
+    redis_host: str, redis_port: int, redis_db_name: Union[int, str], redis_db_pwd: str, decode_responses: bool = True, socket_timeout: Optional[float] = None
+) -> Any:
     """
     Create a Redis connection with the given credentials, store it as the module-level global ``rc``, and return it.
 
@@ -100,7 +112,8 @@ def rconnect(redis_host: str, redis_port: int, redis_db_name: Union[int, str], r
     old_rc = rc
     # From version 6 on the client sends every command again by itself after a lost connection. Only rexecute() knows which ones may be repeated.
     no_retry = RedisRetry(RedisNoBackoff(), 0)
-    rc = redis.Redis(host=redis_host, port=redis_port, db=redis_db_index, password=redis_db_pwd, decode_responses=decode_responses, retry=no_retry)
+    rc = redis.Redis(host=redis_host, port=redis_port, db=redis_db_index, password=redis_db_pwd, decode_responses=decode_responses, retry=no_retry,
+                     socket_timeout=socket_timeout, socket_connect_timeout=_REDIS_CONNECT_TIMEOUT, socket_keepalive=True, socket_keepalive_options=_keepalive_options())
     if old_rc is not None:
         try:
             old_rc.close()

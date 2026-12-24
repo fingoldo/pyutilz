@@ -39,7 +39,7 @@ def operands_residency(operands: Iterable[Any]) -> str:
     A mix is ``"host"``: the device backend then pays the upload of the host operand, which is the host-in cost. Operands that are not arrays (scalars, strings, None) are ignored."""
     flags = []
     for op in operands:
-        if op is None or isinstance(op, (str, bytes, int, float, bool)):
+        if op is None or isinstance(op, (str, bytes, int, float, bool)) or (type(op).__module__ == "numpy" and getattr(op, "shape", None) == ()):
             continue
         if hasattr(op, "__cuda_array_interface__"):
             flags.append(True)

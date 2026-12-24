@@ -58,6 +58,9 @@ class TestConnect:
         client = redislib.rconnect("host", 6379, 2, _FAKE_PASSWORD)
         assert redislib.rc is client
         assert client.kwargs.pop("retry")._retries == 0, "the client repeats commands by itself"
+        assert client.kwargs.pop("socket_keepalive") is True, "a silently dropped tunnel is noticed only after hours without keepalives"
+        assert client.kwargs.pop("socket_keepalive_options") == redislib._keepalive_options()
+        assert client.kwargs.pop("socket_connect_timeout") > 0 and client.kwargs.pop("socket_timeout") is None
         assert client.kwargs == {"host": "host", "port": 6379, "db": 2, "password": _FAKE_PASSWORD, "decode_responses": True}
 
     def test_a_name_instead_of_an_index_is_refused_before_any_state_changes(self, fake_redis):

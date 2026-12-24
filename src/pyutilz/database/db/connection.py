@@ -30,6 +30,7 @@ from ._replay import may_be_lost_connection
 # to call time, which both survives the cycle and keeps the connection globals LIVE (a from-import
 # would snapshot ``conn``/``cur`` at import time, so a caller's -- or a test's -- later rebinding of
 # ``pyutilz.database.db.conn`` would never be seen here).
+from pyutilz.database._keepalives import TCP_KEEPALIVES
 import pyutilz.database.db as _facade
 
 # pause before retrying a failed database connection.
@@ -144,7 +145,7 @@ def _setup_postgres_session(
     _dispose_previous_engine()
     # pool_pre_ping: a pooled connection that died while it was idle is replaced before it gets a statement, so execute_alchemy
     # does not have to send one twice.
-    engine = _facade.sqlalchemy.create_engine(url, paramstyle="format", pool_pre_ping=True)
+    engine = _facade.sqlalchemy.create_engine(url, paramstyle="format", pool_pre_ping=True, connect_args=dict(TCP_KEEPALIVES))
     # https://stackoverflow.com/questions/25917741/sqlalchemy-with-postgres-insert-into-a-table-whose-columns-have-parentheses
     dialect = getattr(engine, "dialect", None)
     if dialect is not None:
@@ -166,7 +167,7 @@ def _setup_postgres_session(
 
 def _postgres_connect_params(db_name: Any, db_host: Any, db_port: Any, username: Any, pwd: Any, db_schema: Optional[str], db_sslmode: Optional[str]) -> Dict[str, Any]:
     """Keyword arguments for ``psycopg2.connect`` built from the optional sslmode and search_path."""
-    params: Dict[str, Any] = dict(dbname=db_name, host=db_host, port=db_port, user=username, password=pwd)
+    params: Dict[str, Any] = dict(dbname=db_name, host=db_host, port=db_port, user=username, password=pwd, **TCP_KEEPALIVES)
     if db_sslmode:
         params["sslmode"] = db_sslmode
     if db_schema:

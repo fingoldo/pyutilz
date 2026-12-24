@@ -106,13 +106,22 @@ def test_one_file_objects_restore_and_are_archived_again_with_their_records_kept
     assert ib.archived_entries({"x": old, **manifest}) == manifest
 
 
-def test_manifest_keeps_every_archived_file_when_a_later_archive_fails(data: Path, tmp_path: Path) -> None:
+def test_manifest_keeps_every_archived_file_when_a_later_archive_fails(data: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     good = ib.Candidate("d/a.jsonl", data / "a.jsonl", ib.file_sha256(data / "a.jsonl"), 4)
-    missing = ib.Candidate("d/gone.jsonl", data / "gone.jsonl", "0" * 64, 1)
+    second = ib.Candidate("d/second.jsonl", data / "a.jsonl", ib.file_sha256(data / "a.jsonl"), 4)
+    copy, copied = ib.shutil.copyfile, []
+
+    def copy_once(source, target):
+        if copied:
+            raise OSError("the destination went away")
+        copied.append(target)
+        return copy(source, target)
+
+    monkeypatch.setattr(ib.shutil, "copyfile", copy_once)
     dest = tmp_path / "share"
     manifest: ib.Manifest = {}
-    with pytest.raises(FileNotFoundError):
-        ib.copy_to_folder(dest, [good, missing], manifest, dest / ib.FOLDER_MANIFEST, "20261127", archive_bytes=1)
+    with pytest.raises(OSError, match="went away"):
+        ib.copy_to_folder(dest, [good, second], manifest, dest / ib.FOLDER_MANIFEST, "20261127", archive_bytes=1)
     saved = ib.load_manifest(dest / ib.FOLDER_MANIFEST)
     assert list(saved) == ["d/a.jsonl"]
     assert (dest / saved["d/a.jsonl"]["archive"]).exists()

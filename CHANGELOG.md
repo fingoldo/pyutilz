@@ -188,6 +188,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Job and layout names are URL-encoded, and every submodule of core, dev and system is reachable as an attribute.
+- A backup run skips files that vanish after the scan; database and Redis connections notice a silently dropped tunnel.
 - numba_launchable_with_shared counts the static shared memory of compiled kernels.
 - The tuner registry refuses tolerance keys it does not check and warns about two kernels under one name; max_dims, which nothing read, is gone.
 - Kernel tunings are keyed by the current GPU, a partly failed GPU probe is no longer kept on disk, and a normal first start logs no warnings.

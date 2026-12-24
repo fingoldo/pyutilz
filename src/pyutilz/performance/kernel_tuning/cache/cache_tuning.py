@@ -277,7 +277,8 @@ class _CacheTuningMixin(_CacheState):
                         self.update(kernel_name, axes=axes, regions=list(regions), code_version=code_version, salt=salt, equiv_tol=equiv_tol, hooks=hooks)
                         hooks.sweep_end(kernel_name, len(regions))
             except Exception as e:  # a background sweep must never surface
-                logger.debug("kernel_tuning_cache: async sweep for %s crashed: %s", kernel_name, e)
+                logger.warning("kernel_tuning_cache: the background sweep of %s ended without a stored result: %s: %s", kernel_name, type(e).__name__, e)
+                logger.debug("kernel_tuning_cache: traceback of that sweep", exc_info=True)
         threading.Thread(target=_run, name="ktc-sweep-" + _slug(kernel_name), daemon=True).start()
 
     def code_version_stale(self, kernel_name: str, code_version: Optional[str]) -> bool:

@@ -28,11 +28,6 @@ import weakref
 from contextlib import contextmanager
 from typing import Any, Dict, Iterator, List, Optional
 
-# TCP keepalives so a connection through a silent-drop tunnel fails in about a minute instead of the OS default (two hours on Windows).
-_KEEPALIVES_IDLE_S = 30
-_KEEPALIVES_INTERVAL_S = 10
-_KEEPALIVES_COUNT = 5
-
 psycopg2: Any
 try:
     import psycopg2  # type: ignore[no-redef]
@@ -47,6 +42,7 @@ except ImportError:
     register_vector = None  # type: ignore[assignment]
 
 from pyutilz.core._optional import require
+from pyutilz.database._keepalives import TCP_KEEPALIVES
 from pyutilz.text.secrets_scrub import sanitize_dsn
 
 logger = logging.getLogger(__name__)
@@ -110,9 +106,7 @@ def _ensure_pool(dsn: str, pool_max: int = 8) -> psycopg2.pool.ThreadedConnectio
     with _pool_lock:
         pool = _existing_pool(dsn, pool_max)
         if pool is None:
-            pool = psycopg2.pool.ThreadedConnectionPool(
-                1, pool_max, dsn, keepalives=1, keepalives_idle=_KEEPALIVES_IDLE_S, keepalives_interval=_KEEPALIVES_INTERVAL_S, keepalives_count=_KEEPALIVES_COUNT
-            )
+            pool = psycopg2.pool.ThreadedConnectionPool(1, pool_max, dsn, **TCP_KEEPALIVES)
             # psycopg2 opens minconn connections at once, and later closes every returned one beyond minconn idle ones. Raised after the
             # start, it opens a single connection and still keeps all that a burst of work has opened.
             pool.minconn = pool_max
