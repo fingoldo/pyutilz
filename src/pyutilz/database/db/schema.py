@@ -25,6 +25,7 @@ import pyutilz.database.db as _facade
 
 # NAMEDATALEN - 1 of a standard PostgreSQL build; a validated name is ASCII, so its characters are its bytes.
 _MAX_IDENTIFIER_BYTES = 63
+_NOT_CACHED = object()  # no entry in a cache that the caller supplies; None is a cached answer
 
 
 def check_if_pg_table_exists(table_name: str, schema_name: Optional[str] = "public") -> Optional[bool]:
@@ -249,8 +250,9 @@ def get_id_by_key_field_and_insert_if_needed(
     if key_field_value is None or key_field_value == "null":
         return key_field_value
 
-    if key_field_value in dict_enums:
-        return dict_enums[key_field_value]  # type: ignore[no-any-return]  # dict_enums is a caller-supplied plain dict, so its values are untyped
+    cached = dict_enums.get(key_field_value, _NOT_CACHED)  # one read: another thread may empty the dict after a test for the key
+    if cached is not _NOT_CACHED:
+        return cached  # type: ignore[no-any-return]  # dict_enums is a caller-supplied plain dict, so its values are untyped
     else:
         key_field_name = key_field_name if key_field_name is not None else "name"
         alternate_fields_names = alternate_fields_names if alternate_fields_names is not None else ""

@@ -54,7 +54,7 @@ def get_node_external_ip() -> Optional[str]:
     looking wait for its answer: they used to get ``None``, as if the lookup had failed.
     """
     global EXTERNAL_IP, _EXTERNAL_IP_RESOLVED
-    if not _EXTERNAL_IP_RESOLVED:
+    if not _EXTERNAL_IP_RESOLVED:  # unlocked-read-ok: set after EXTERNAL_IP, and tested again under the lock
         with _external_ip_lock:
             if not _EXTERNAL_IP_RESOLVED:
                 try:

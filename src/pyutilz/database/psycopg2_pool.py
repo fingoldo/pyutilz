@@ -87,7 +87,7 @@ def _existing_pool(dsn: str, pool_max: int) -> Any:
     the first database.
     """
     global _pool_max_asked
-    if (_pool is not None or _pool_dsn is not None) and _pool_dsn != dsn:
+    if (_pool is not None or _pool_dsn is not None) and _pool_dsn != dsn:  # unlocked-read-ok: the caller holds _pool_lock
         raise ValueError("Connection pool already created with a different DSN. Close the existing pool first.")
     if _pool is not None and pool_max > _pool_max_asked:
         logger.warning("The connection pool keeps the size it was created with, %s; pool_max=%s has no effect before close_pool()", _pool.maxconn, pool_max)

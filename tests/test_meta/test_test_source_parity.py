@@ -83,6 +83,7 @@ _TEST_EXEMPT_MODULES: dict[str, str] = {
 # Test files (by stem — no .py) that don't have a 1:1 source counterpart
 # but cover a real concern. Reverse-direction whitelist.
 _TEST_FILES_WITHOUT_SOURCE: dict[str, str] = {
+    "test_unlocked_reads": "meta-test over src for reads that a lock has to cover",
     "test_audit_20261015_silent_io_ops": "regressions of silent failures in data.pandaslib file input and output",
     "test_audit_20261015_sql": "Regression tests for audit finding X-08: alternate values in the insert builder are bound, not spliced",
     "test_audit_20261015_web_security": "Regression tests for the 2026-10-15 audit security/resource findings (X-01, X-02, R-05, X-06, X-12,",

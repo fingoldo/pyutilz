@@ -39,4 +39,8 @@ UNCALLED_FUNCTIONS_IGNORE: Dict[str, str] = {
     "reset_speech_catalogue_cache": "Public cache reset for the speech catalogue in llm.openrouter_speech, for tests and long-lived callers.",
     "verify_sidecar": "Public sha256 sidecar check in core.safe_pickle, listed in __all__ and documented in the module docstring as the entry point for consumers; safe_load runs the same check through _verify_sidecar.",
     "compute_total_gpus_ram": "Public aggregate GPU RAM statistics over a list of GPU info dicts in system.system.probing; exposed by the star import of system.system; no in-repo caller.",
+    "import_lines": "Public helper of dev.block_extract, listed in its __all__: the import lines that moved code needs.",
+    "is_reasoning_model": "Public check in llm._openai_models, re-exported by llm.openai_provider; callers choose request parameters by it.",
+    "longest_prefix_lookup": "Public model-table lookup in llm.base; the pricing lookup beside it is tested to agree with it.",
+    "speech_catalogue": "Public listing of speech models in llm.openrouter_speech, in a copy that the caller may change; the module reads the cached one.",
 }

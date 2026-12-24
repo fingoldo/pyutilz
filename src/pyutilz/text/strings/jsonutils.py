@@ -288,7 +288,7 @@ def _extract_from_dict(json_obj: dict, attribute: list) -> dict:
 def remove_json_empty_attributes(json_obj: dict, attributes: Sequence) -> None:
     """Delete each of ``attributes`` from ``json_obj`` in place when its value has length 0 (e.g. empty list/str/dict)."""
     for attr in attributes:
-        if attr in json_obj:
+        if attr in json_obj:  # unlocked-read-ok: the object is the caller's own, not shared state
             try:
                 if len(json_obj[attr]) == 0:
                     del json_obj[attr]
