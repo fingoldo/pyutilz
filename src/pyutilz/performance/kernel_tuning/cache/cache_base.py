@@ -530,7 +530,7 @@ def hw_fingerprint() -> str:
             identity = "dx"
         base = f"cpu_{cpu}_gpu_{gpu}_cc{cc}_{identity}_{stamp}"
     if not opted_out and gpu not in (_GPU_UNKNOWN, "unknown") and "_dx_" not in base:  # a partial answer must not stay for a week
-        _write_hw_fingerprint_to_disk(base)
+        _write_hw_fingerprint_to_disk(base)  # probe-ok: the condition above keeps a partial answer out of the file
     return base + threads
 
 
