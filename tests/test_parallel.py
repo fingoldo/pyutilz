@@ -62,7 +62,7 @@ class TestMemMapArray:
             # NOT appended: r{str(survivor)!r} -- the handler must only remove what it tracks.
             """
         )
-        proc = subprocess.run([sys.executable, "-c", child], capture_output=True, text=True, timeout=180)
+        proc = subprocess.run([sys.executable, "-c", child], capture_output=True, text=True, timeout=180, check=False)
 
         assert proc.returncode == 0, f"child interpreter failed: {proc.stderr[-2000:]}"
         assert not victim.exists(), "the atexit-registered handler did not remove the tracked temp directory"

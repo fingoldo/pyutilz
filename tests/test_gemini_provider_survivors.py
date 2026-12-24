@@ -461,7 +461,7 @@ class TestWithoutGenaiInstalled:
             "print(g._is_retryable_genai_error(RuntimeError('429')))\n"
         )
         env = {**__import__("os").environ, "PYTHONPATH": str(src)}
-        out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=120, env=env)
+        out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=120, env=env, check=False)
         assert out.returncode == 0, out.stderr
         assert out.stdout.split() == ["False", "False"]
 

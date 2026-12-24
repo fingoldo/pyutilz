@@ -32,7 +32,7 @@ except ImportError as error:
 
 def test_pandaslib_works_and_polarslib_names_the_extra() -> None:
     env = {**os.environ, "PYTHONPATH": str(Path(pyutilz.__file__).resolve().parents[1])}
-    run = subprocess.run([sys.executable, "-c", _CODE], capture_output=True, text=True, timeout=300, env=env)  # nosec B603 - fixed argv, no shell
+    run = subprocess.run([sys.executable, "-c", _CODE], capture_output=True, text=True, timeout=300, env=env, check=False)  # nosec B603 - fixed argv, no shell
     assert run.returncode == 0, run.stderr[-2000:]
     name, message = run.stdout.strip().splitlines()[-1].split(" | ", 1)
     assert name == "polars"

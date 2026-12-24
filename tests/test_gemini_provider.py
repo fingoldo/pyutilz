@@ -570,6 +570,6 @@ def test_without_google_genai_the_module_marks_it_unavailable_and_still_imports(
         """
     )
     env = dict(os.environ)
-    result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=120, env=env)
+    result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=120, env=env, check=False)
     assert result.returncode == 0, f"stdout={result.stdout}\nstderr={result.stderr}"
     assert "OK" in result.stdout

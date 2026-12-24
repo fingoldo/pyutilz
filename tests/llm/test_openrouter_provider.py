@@ -343,7 +343,7 @@ class TestModelsCatalogueTTL:
         env["PYUTILZ_OR_CATALOGUE_TTL_SECONDS"] = "5"
         result = subprocess.run(
             [_sys.executable, "-c", "import pyutilz.llm.openrouter_provider as m; print(m._MODELS_CATALOGUE_TTL_SECONDS)"],
-            env=env, capture_output=True, text=True, timeout=100,
+            env=env, capture_output=True, text=True, timeout=100, check=False,
         )
         assert result.returncode == 0, result.stderr
         assert result.stdout.strip() == "5.0"

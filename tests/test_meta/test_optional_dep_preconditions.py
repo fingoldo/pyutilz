@@ -171,7 +171,7 @@ def _leaf_modules_needing_a_precondition() -> frozenset:
     failing = set()
     for group, modules in sorted(by_group.items()):
         script = _PROBE_SCRIPT.format(blocked=_OPTIONAL_DEP_GROUPS[group], modules=sorted(modules))
-        proc = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=300)  # nosec B603 - fixed argv, our own interpreter
+        proc = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=300, check=False)  # nosec B603 - fixed argv, our own interpreter
         failing.update(line.strip() for line in proc.stdout.splitlines() if line.strip() in modules)
     return frozenset(failing)
 

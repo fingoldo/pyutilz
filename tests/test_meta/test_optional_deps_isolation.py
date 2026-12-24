@@ -267,7 +267,7 @@ def test_top_level_pyutilz_imports_when_optional_group_missing(group_name):
     script = _mask_modules_script(deps, ["pyutilz"])
     result = subprocess.run(
         [sys.executable, "-c", script],
-        capture_output=True, text=True, timeout=60,
+        capture_output=True, text=True, timeout=60, check=False,
     )
     if result.returncode != 0:
         pytest.fail(
@@ -297,7 +297,7 @@ def test_system_subpackage_imports_without_web_group_deps():
     script = _mask_modules_script(deps, ["pyutilz.system"])
     result = subprocess.run(
         [sys.executable, "-c", script],
-        capture_output=True, text=True, timeout=60,
+        capture_output=True, text=True, timeout=60, check=False,
     )
     if result.returncode != 0:
         pytest.fail(
@@ -322,7 +322,7 @@ def test_tokenizers_module_imports_without_nlp_group_deps():
     script = _mask_modules_script(deps, ["pyutilz.text.tokenizers"])
     result = subprocess.run(
         [sys.executable, "-c", script],
-        capture_output=True, text=True, timeout=60,
+        capture_output=True, text=True, timeout=60, check=False,
     )
     if result.returncode != 0:
         pytest.fail(
@@ -346,7 +346,7 @@ def test_leaf_submodule_imports_with_only_its_own_group_installed(leaf_module, o
     script = _mask_modules_script(deps_to_mask, [leaf_module])
     result = subprocess.run(
         [sys.executable, "-c", script],
-        capture_output=True, text=True, timeout=60,
+        capture_output=True, text=True, timeout=60, check=False,
     )
     if result.returncode != 0:
         pytest.fail(
@@ -368,7 +368,7 @@ def test_safe_subpackages_import_with_all_optional_deps_masked(subpkg):
     script = _mask_modules_script(all_deps, [subpkg])
     result = subprocess.run(
         [sys.executable, "-c", script],
-        capture_output=True, text=True, timeout=60,
+        capture_output=True, text=True, timeout=60, check=False,
     )
     if result.returncode != 0:
         pytest.fail(

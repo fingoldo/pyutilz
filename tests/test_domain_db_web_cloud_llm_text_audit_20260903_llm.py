@@ -804,7 +804,7 @@ class TestF40EnvVarValidation:
 
         env = dict(os.environ, PYUTILZ_LLM_PROVIDER_CACHE_MAX_SIZE="abc")
         code = "import pyutilz.llm.factory as f; print(f._PROVIDER_CACHE_MAX_SIZE)"
-        proc = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True)  # nosec B603 - fixed argv, no shell
+        proc = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, check=False)  # nosec B603 - fixed argv, no shell
         assert proc.returncode == 0, proc.stderr
         assert proc.stdout.strip() == "128"
 
@@ -814,7 +814,7 @@ class TestF40EnvVarValidation:
 
         env = dict(os.environ, PYUTILZ_LLM_SETTINGS_TTL_SECONDS="x")
         code = "import pyutilz.llm.config as c; print(c._SETTINGS_TTL_SECONDS)"
-        proc = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True)  # nosec B603 - fixed argv, no shell
+        proc = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, check=False)  # nosec B603 - fixed argv, no shell
         assert proc.returncode == 0, proc.stderr
         assert float(proc.stdout.strip()) == 60.0
 
@@ -824,7 +824,7 @@ class TestF40EnvVarValidation:
 
         env = dict(os.environ, PYUTILZ_LLM_MAX_RETRIES="-1")
         code = "import pyutilz.llm._retry as r; print(r.MAX_RETRY_ATTEMPTS)"
-        proc = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True)  # nosec B603 - fixed argv, no shell
+        proc = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, check=False)  # nosec B603 - fixed argv, no shell
         assert proc.returncode == 0, proc.stderr
         assert proc.stdout.strip() == "50"
 
@@ -834,6 +834,6 @@ class TestF40EnvVarValidation:
 
         env = dict(os.environ, PYUTILZ_LLM_MAX_RETRIES="0")
         code = "import pyutilz.llm._retry as r; print(r.MAX_RETRY_ATTEMPTS)"
-        proc = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True)  # nosec B603 - fixed argv, no shell
+        proc = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, check=False)  # nosec B603 - fixed argv, no shell
         assert proc.returncode == 0, proc.stderr
         assert proc.stdout.strip() == "0"

@@ -128,6 +128,6 @@ def test_a_module_for_production_does_not_load_the_developer_tools(module, needs
     pytest.importorskip(needs)
     source = Path(_log_throttle.__file__).resolve().parents[2]
     code = f"import sys, {module}; print(sorted(name for name in sys.modules if name.startswith('pyutilz.dev')))"
-    ran = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=110, env={**os.environ, "PYTHONPATH": str(source)})
+    ran = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=110, env={**os.environ, "PYTHONPATH": str(source)}, check=False)
     assert ran.returncode == 0, ran.stderr
     assert ran.stdout.strip().splitlines()[-1] == "[]"

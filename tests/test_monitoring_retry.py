@@ -202,7 +202,7 @@ class TestGivingUpAndExit:
             monitoring.job_completed(job_id="MON", provider="cronitor.io", api_key="KEY")  # pragma: allowlist secret
             """
         )
-        out = subprocess.run([sys.executable, "-c", child], capture_output=True, text=True, timeout=60)
+        out = subprocess.run([sys.executable, "-c", child], capture_output=True, text=True, timeout=60, check=False)
         assert out.returncode == 0, out.stderr
         assert "DELIVERED 2" in out.stdout, (out.stdout, out.stderr)
 

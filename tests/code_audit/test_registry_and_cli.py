@@ -157,7 +157,7 @@ def test_dunder_main_module_execution_delegates_to_cli_main(tmp_path: Path):
         [sys.executable, "-m", "py_ci_shared.code_audit", str(tmp_path)],
         capture_output=True,
         text=True,
-        timeout=60,
+        timeout=60, check=False,
     )
     assert result.returncode == 0, (result.stdout, result.stderr)
 

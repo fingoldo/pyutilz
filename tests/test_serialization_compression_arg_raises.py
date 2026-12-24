@@ -18,5 +18,5 @@ def test_bad_compression_raises(fn):
 
 def test_the_check_survives_optimised_mode():
     code = "from pyutilz.core.serialization import serialize\ntry:\n    serialize({'a': 1}, compression=42)\nexcept ValueError:\n    print('raised')\n"
-    out = subprocess.run([sys.executable, "-O", "-c", code], capture_output=True, text=True, timeout=300)
+    out = subprocess.run([sys.executable, "-O", "-c", code], capture_output=True, text=True, timeout=300, check=False)
     assert out.stdout.strip() == "raised", out.stderr[-1000:]
