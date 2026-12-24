@@ -26,6 +26,7 @@ from logging.handlers import RotatingFileHandler  # QueueHandler, TimedRotatingF
 # cd C:\ProgramData\Anaconda3\Scripts
 # python pywin32_postinstall.py -install
 
+from pyutilz.core._function_kinds import name_of
 from pyutilz.core._log_throttle import ONCE, log_throttle, log_throttle_count, log_throttled, reset_log_throttles  # noqa: F401 -- offered here to callers
 from pyutilz.core.pythonlib import filter_elements_by_type, ensure_dict_elem, lookup_in_stack
 from pyutilz.text.strings import json_pg_dumps, suffixize
@@ -552,7 +553,7 @@ def logged(
             names = {i: positional_names[i] if i < len(positional_names) else rest_name for i in range(len(args))}
             params = _call_params(args, kwargs, explicit_only, allowed_types)
             results_log = kwargs.setdefault("results_log", {})
-            _fill_call_header(results_log, module_name, func.__name__, params, include_node_ip, names)
+            _fill_call_header(results_log, module_name, name_of(func), params, include_node_ip, names)
             _record_session(results_log, {**{names[i]: value for i, value in enumerate(args)}, **kwargs})
 
             results_log["results"] = {"timing": {}}

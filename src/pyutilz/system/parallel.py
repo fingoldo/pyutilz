@@ -25,6 +25,7 @@ import heapq
 import psutil
 import pandas as pd
 import warnings
+import weakref
 import atexit
 import shutil
 from multiprocessing.pool import ThreadPool
@@ -37,13 +38,42 @@ _TEMP_DIRS: List[Any] = []
 _MEM_MAP_DIR: Optional[str] = None
 _MEM_MAP_DIR_LOCK = threading.Lock()
 
+_MEM_MAP_PREFIX = "pyutilz_memmap_"
+# The maps handed out. Windows cannot delete a file that is still mapped, so the exit handler closes them first.
+_MEM_MAPS: "List[weakref.ref[Any]]" = []
+
+
+def _close_mem_maps() -> None:
+    """Unmap every array of :func:`mem_map_array` that is still alive."""
+    for reference in _MEM_MAPS:
+        mapping = getattr(reference(), "_mmap", None)
+        if mapping is not None:
+            try:
+                mapping.close()
+            except (BufferError, OSError) as e:
+                logger.warning("Could not unmap a memory-mapped array: %s", e)  # audit-exempt: unthrottled_hot_loop_log -- at most one per map, at exit
+    _MEM_MAPS.clear()
+
+
+def _remove_stale_mem_map_dirs() -> None:
+    """Remove the directories of earlier processes that ended without cleaning up (killed, or crashed)."""
+    root = tempfile.gettempdir()
+    for name in os.listdir(root):
+        pid = name[len(_MEM_MAP_PREFIX) :].split("_")[0] if name.startswith(_MEM_MAP_PREFIX) else ""
+        if pid.isdigit() and not psutil.pid_exists(int(pid)):
+            shutil.rmtree(os.path.join(root, name), ignore_errors=True)
+
+
 @atexit.register
 def _cleanup_temp_dirs():
     """Clean up temporary directories created by mem_map_array on program exit."""
+    _close_mem_maps()
     for temp_dir in _TEMP_DIRS:
         try:
             if os.path.exists(temp_dir):
                 shutil.rmtree(temp_dir, ignore_errors=True)
+                if os.path.exists(temp_dir):
+                    logger.warning("Temp directory %s could not be removed: a file in it is still in use", temp_dir)  # audit-exempt: unthrottled_hot_loop_log -- one per directory, at exit
         except Exception as e:  # noqa: PERF203 -- per-iteration fault isolation is intentional (one dir failing to clean shouldn't skip the rest)
             logger.warning("Failed to cleanup temp directory %s: %s", temp_dir, e)  # audit-exempt: unthrottled_hot_loop_log -- one warning per temp directory that fails to clean up, bounded by directories created
 import contextlib
@@ -164,6 +194,8 @@ def distribute_work(workload: Sequence, n_jobs: Optional[int] = None, nworkers: 
         raise TypeError("distribute_work() missing required argument: 'n_jobs' (or deprecated 'nworkers')")
     if n_jobs <= 0:
         n_jobs = cpu_count_physical()
+    # numpy integers of 32 bits wrap around when file sizes are added up: add plain numbers
+    sizes = [size.item() if isinstance(size, np.generic) else size for size in workload]
     planned_work_per_worker: List[List[Any]] = [[] for _ in range(n_jobs)]
     workload_indices_per_worker: List[List[Any]] = [[] for _ in range(n_jobs)]
     totals = [(0, i) for i in range(n_jobs)]
@@ -171,10 +203,10 @@ def distribute_work(workload: Sequence, n_jobs: Optional[int] = None, nworkers: 
     # Largest-first (LPT): greedy least-loaded assignment in INPUT order can leave the slowest worker at ~2x the ideal
     # load; in descending order it is bounded by 4/3 of optimal. The sort is stable, so equal sizes keep input order.
     assigned: List[List[int]] = [[] for _ in range(n_jobs)]
-    for i in sorted(range(len(workload)), key=lambda j: -workload[j]):
+    for i in sorted(range(len(sizes)), key=lambda j: -sizes[j]):
         total, index = heapq.heappop(totals)
         assigned[index].append(i)
-        heapq.heappush(totals, (total + workload[i], index))
+        heapq.heappush(totals, (total + sizes[i], index))
     # Each worker's items are returned in input order, as before.
     for index, idxs in enumerate(assigned):
         idxs.sort()
@@ -241,7 +273,7 @@ def applyfunc_parallel(
     if not iterable:
         # An empty work list is the natural no-op, but Pool(processes=0) rejects it outright.
         return pd.DataFrame() if return_dataframe else []
-    if n_jobs is None:
+    if n_jobs is None or n_jobs <= 0:  # 0 and -1 ask for all the cores, as in parallel_run
         detected = psutil.cpu_count(logical=logical)
         n_jobs = max(1, min(detected if detected and detected > 0 else 1, len(iterable)))
     fname = getattr(func, "__name__", "function")
@@ -304,7 +336,8 @@ def mem_map_array(obj: np.ndarray, file_name: str, mmap_mode: str = "r") -> obje
     global _MEM_MAP_DIR
     with _MEM_MAP_DIR_LOCK:
         if _MEM_MAP_DIR is None or not os.path.isdir(_MEM_MAP_DIR):
-            _MEM_MAP_DIR = tempfile.mkdtemp()
+            _remove_stale_mem_map_dirs()
+            _MEM_MAP_DIR = tempfile.mkdtemp(prefix=f"{_MEM_MAP_PREFIX}{os.getpid()}_")
             _TEMP_DIRS.append(_MEM_MAP_DIR)
             logger.info("mem_map_array: created memory-mapping directory %s", _MEM_MAP_DIR)
         temp_folder = _MEM_MAP_DIR
@@ -315,4 +348,6 @@ def mem_map_array(obj: np.ndarray, file_name: str, mmap_mode: str = "r") -> obje
         os.unlink(filename)
     _ = dump(obj, filename)
     memmaped = load(filename, mmap_mode=mmap_mode)
+    if isinstance(memmaped, np.memmap):
+        _MEM_MAPS.append(weakref.ref(memmaped))
     return memmaped

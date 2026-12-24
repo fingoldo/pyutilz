@@ -82,7 +82,7 @@ def construct_templates_and_values(mode: str, fields: Any, replace_values: Any, 
             raise SQLValidationError(f"Field {key!r} is neither in source nor in replace_values; to write a NULL, pass it with the value None.")
 
         if jsonize:
-            if type(value) in (dict, list):
+            if isinstance(value, (dict, list)):
                 # Sorted keys give stable serialization (stable hashing/dedup rule); orjson emits compact output.
                 value = jsonlib.dumps(value, sort_keys=True)
 

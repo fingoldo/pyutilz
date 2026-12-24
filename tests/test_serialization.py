@@ -497,9 +497,9 @@ class TestSerializationBoundaries:
         import types
 
         module = types.ModuleType("fakepkg.sub")
-        module.Thing = lambda arg: ("made", arg)
+        module.Thing = lambda *args: ("made", args)
         monkeypatch.setitem(_sys.modules, "fakepkg.sub", module)
-        assert str_to_class("fakepkg.sub.Thing") == ("made", "")
+        assert str_to_class("fakepkg.sub.Thing") == ("made", ())
 
     def test_a_decompressed_total_is_counted_across_chunks(self):
         bomb = _zlib.compress(b"\0" * (40 * 1024 * 1024), 9)

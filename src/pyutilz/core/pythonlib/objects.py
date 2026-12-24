@@ -7,6 +7,7 @@ package ``__init__`` to preserve the public import surface.
 # pylint: disable=unidiomatic-typecheck
 
 import operator
+import math
 from typing import Callable, Dict, Iterator, List
 
 from ._common import Any, Iterable, MappingABC, Optional, Sequence, Set, Union, logger, numbers
@@ -51,7 +52,7 @@ def flatten_keys_to_dict(obj: object) -> dict:
             res.update(flatten_keys_to_dict(subobj))
     elif isinstance(obj, dict):
         for key, value in obj.items():
-            if type(value) in (list, dict):
+            if isinstance(value, dict) or (isinstance(value, list) and any(isinstance(item, (dict, list)) for item in value)):
                 res.update(flatten_keys_to_dict(value))
             else:
                 res[key] = value
@@ -69,7 +70,7 @@ def flatten_keys_to_set(
     if isinstance(obj, dict):
         return _flatten_mapping(obj, dict_merge_symbol, stringify, verbose, max_chars)
     res: Set[Any] = set()
-    if isinstance(obj, str):
+    if isinstance(obj, (str, bytes)):  # bytes are one value, not the numbers that make them up
         res.add(obj)
     elif isinstance(obj, numbers.Number):
         if stringify:
@@ -96,7 +97,14 @@ def _flatten_mapping(obj: dict, dict_merge_symbol: str, stringify: bool, verbose
     """Keys of a mapping: each key-value pair becomes ``key<symbol>value``, nested containers recurse."""
     res: Set[Any] = set()
     for key, value in obj.items():
-        if isinstance(value, (dict, Iterable)) and not isinstance(value, (str, bytes)):
+        if isinstance(value, (list, tuple, set, frozenset)):
+            # an item keeps the name of its list: {"a": ["x"]} and {"b": ["x"]} differ
+            for item in value:
+                if isinstance(item, (str, bytes, numbers.Number)):
+                    res.update(_flatten_mapping({key: item}, dict_merge_symbol, stringify, verbose, max_chars))
+                else:
+                    res.update(flatten_keys_to_set(item, dict_merge_symbol=dict_merge_symbol, stringify=stringify, verbose=verbose, max_chars=max_chars))
+        elif isinstance(value, (dict, Iterable)) and not isinstance(value, (str, bytes)):
             # str/bytes are Iterable, so a string VALUE used to recurse and reach the
             # ``res.add(obj)`` branch below -- dropping its KEY entirely ({"a": "b"} -> {'b'}),
             # which made two configs differing only in key name compare equal.
@@ -139,6 +147,18 @@ def ensure_dict_elem(obj: dict, name: str, value: Any) -> None:
         obj[name] = value
 
 
+def _is_unwanted(value: Any, unwanted: Any) -> bool:
+    """Whether :func:`get_attr` must not hand out ``value``. ``==`` of an array gives an array: such a value is never the unwanted one."""
+    if unwanted is None:
+        return value is None
+    if value is unwanted:
+        return True
+    try:
+        return bool(value == unwanted)
+    except (TypeError, ValueError):
+        return False
+
+
 _GET_ATTR_UNSET = object()  # sentinel distinguishing "no default_value passed" from "caller passed default_value=None"
 
 
@@ -166,17 +186,26 @@ def get_attr(obj: Optional[dict], attr_name: str, default_value: object = _GET_A
     # ``is`` when the sentinel is None: ``==`` against a numpy array/Series value raises
     # "truth value of an array ... is ambiguous", so any results dict holding a feature vector
     # used to crash on plain lookup.
-    if (obj is unwanted_value) if unwanted_value is None else (obj == unwanted_value):
+    if _is_unwanted(obj, unwanted_value):
         return default_value
     if obj is None:
         # Only reachable when a non-None unwanted_value was passed, so the guard above did not
         # catch it; .get() on None would raise AttributeError from inside a fallback helper.
         return default_value
     res = obj.get(attr_name, default_value)
-    if (res is unwanted_value) if unwanted_value is None else (res == unwanted_value):
+    if _is_unwanted(res, unwanted_value):
         return default_value
     else:
         return res
+
+
+def _changed_by(before: float, now: float, min_change_percent: float) -> bool:
+    """Whether a metric moved by ``min_change_percent`` or more, left zero, or became NaN (or stopped being one)."""
+    if math.isnan(before) or math.isnan(now):
+        return math.isnan(before) != math.isnan(now)
+    if before == 0.0:
+        return now != 0.0
+    return abs(now - before) * 100 / abs(before) >= min_change_percent
 
 
 def keys_changed_enough(obj: dict, prev_obj: dict, min_change_percent: float = 10.0, key_contains: Optional[str] = None) -> bool:
@@ -204,17 +233,8 @@ def keys_changed_enough(obj: dict, prev_obj: dict, min_change_percent: float = 1
                     # meant a change-triggered alert never fired for a disappearing key.
                     logger.debug("keys_changed_enough: key %r present in prev_obj but absent from obj -- counting as a change.", key)
                     return True
-                if is_float(new_value):
-                    prev_value = to_float(prev_value)
-                    if prev_value != 0.0:
-                        new_value = to_float(new_value)
-                        change = abs(new_value - prev_value) * 100 / abs(prev_value)
-                        if change >= min_change_percent:
-                            return True
-                    else:
-                        new_value = to_float(new_value)
-                        if new_value != 0.0:
-                            return True
+                if is_float(new_value) and _changed_by(to_float(prev_value), to_float(new_value), min_change_percent):
+                    return True
 
     return False
 
@@ -235,7 +255,7 @@ def unpack_counter(cntr: list) -> list:
 
 def ensure_list_set_tuple(obj: Any) -> Any:
     """Returns `obj` unchanged if it's already a list/set/frozenset/tuple, else wraps it in a single-element list."""
-    if type(obj).__name__ in ("list", "set", "frozenset", "tuple"):
+    if isinstance(obj, (list, set, frozenset, tuple)):  # a named tuple is one too
         return obj
     else:
         return [obj]

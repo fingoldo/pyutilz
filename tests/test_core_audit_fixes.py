@@ -35,7 +35,7 @@ def test_count_trailing_zeros_ignores_integer_part(number, precision, expected):
 class _Probe:
     """Records the single positional argument it was constructed with."""
 
-    def __init__(self, init_data):
+    def __init__(self, init_data=None):
         self.init_data = init_data
 
 
@@ -47,7 +47,7 @@ def test_str_to_class_passes_balanced_parentheses():
 
 def test_str_to_class_without_parentheses_still_works():
     obj = str_to_class(f"{__name__}._Probe")
-    assert obj.init_data == ""
+    assert obj.init_data is None  # no parentheses, no argument
 
 
 # -------------------- F26: load_file --------------------

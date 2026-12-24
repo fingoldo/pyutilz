@@ -188,6 +188,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- pickle loading, value helpers, str_to_class, applyfunc_parallel, mem_map_array clean-up and logged() on a partial: see the audit findings
 - Heartbeats: a failed job reaches Cronitor as `state=fail`, a success drops an older pending ping, a forked child sends its own; `log_duration` masks secrets and logs a slow call that raised.
 - Overlapping `suppress_stdout_stderr` blocks restore the real streams; `ObjectsDumper` saves arrays and writes a checksum that the loaders check; file names are cut by bytes.
 - `retry_with_backoff`, `CircuitBreaker.protect`, `timeout_wrapper` and `log_duration` work with coroutine functions and refuse generator functions.

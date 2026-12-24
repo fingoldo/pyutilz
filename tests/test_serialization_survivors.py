@@ -51,8 +51,7 @@ class TestCappedDecompression:
         assert ser._decompress_capped(zlib.compress(payload), 64 * 1024 * 1024) == payload
 
     @pytest.mark.timeout(30)
-    def test_a_truncated_stream_returns_what_it_can_instead_of_looping(self):
+    def test_a_truncated_stream_raises_instead_of_looping(self):
         full = zlib.compress(b"x" * (2 * 1024 * 1024))
-        out = ser._decompress_capped(full[: len(full) // 2], 64 * 1024 * 1024)
-        assert isinstance(out, bytes)
-        assert len(out) < 2 * 1024 * 1024
+        with pytest.raises(zlib.error, match="truncated"):
+            ser._decompress_capped(full[: len(full) // 2], 64 * 1024 * 1024)

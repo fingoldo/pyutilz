@@ -25,7 +25,6 @@ import sys
 import io
 import errno
 import pickle, zlib, os  # nosec B403 - pickle.dumps/loads here operate on caller-provided in-process objects/paths for serialize()/unserialize(); untrusted-path loading is additionally gated via the optional verify_sidecar path (see pyutilz.core.safe_pickle)
-from pyutilz.system import system
 from pyutilz.core.atomic_write import atomic_write_bytes, replace_content  # noqa: F401 -- atomic_write_bytes: its historic path
 from pyutilz.core.safe_pickle import PickleVerificationError
 
@@ -35,10 +34,11 @@ def str_to_class(classname: str) -> Any:
 
     `classname` may include a trailing `(...)` segment (e.g. "module.sub.ClassName(some_arg)"), whose
     contents (including the parentheses) are passed as the single positional argument to the class's
-    constructor. If `classname` has no module prefix, the class is looked up in this module's namespace.
+    constructor. Without that segment the constructor is called with no argument. If `classname` has no module prefix, the class is looked up in this
+    module's namespace. The module has to be imported already, or ``ImportError`` is raised: a name never makes code be imported.
     """
     pos1 = classname.find("(")
-    init_data = ""
+    init_data: Optional[str] = None
     if pos1 >= 0:
         pos2 = classname.find(")", pos1)
         if pos2 >= 0:
@@ -51,9 +51,12 @@ def str_to_class(classname: str) -> Any:
     if len(opts) > 1:
         the_module = ".".join(opts[:-1])
         the_class = opts[-1]
-        return getattr(sys.modules[the_module], the_class)(init_data)
+        if the_module not in sys.modules:
+            raise ImportError(f"str_to_class: the module {the_module!r} is not imported; import it first")
+        factory = getattr(sys.modules[the_module], the_class)
     else:
-        return getattr(sys.modules[__name__], classname)(init_data)
+        factory = getattr(sys.modules[__name__], classname)
+    return factory() if init_data is None else factory(init_data)
 
 
 def serialize(obj: Any, fname: Optional[Union[str, io.IOBase]] = None, compression: Optional[int] = 9) -> Union[bool, bytes, None]:
@@ -103,6 +106,8 @@ def serialize(obj: Any, fname: Optional[Union[str, io.IOBase]] = None, compressi
                 # (a bare relative filename with no directory component needs no makedirs at all).
                 dirname = os.path.dirname(fname)
                 if dirname:
+                    from pyutilz.system import system  # here: it brings psutil and numpy, which pickling does not need
+
                     system.ensure_dir_exists(dirname)
                 replace_content(fname, data)
                 # Written after the payload is closed, so the digest matches the bytes on disk (audit finding X-03):
@@ -155,6 +160,8 @@ def _decompress_capped(data: bytes, max_output_bytes: Optional[int]) -> bytes:
         chunks.append(chunk)
         if not pending and (decompressor.eof or not chunk):
             break
+    if not decompressor.eof:
+        raise zlib.error("incomplete or truncated stream")
     return b"".join(chunks)
 
 
@@ -181,7 +188,7 @@ def _resolve_serialized_source(obj: Any, verify_sidecar: bool) -> Any:
                     "unserialize(..., verify_sidecar=False) to accept the historical unverified behaviour."
                 )
         return payload
-    if isinstance(obj, io.IOBase):
+    if callable(getattr(obj, "read", None)):  # NamedTemporaryFile is no io.IOBase, and serialize() writes to one
         return obj.read()
     return obj
 
@@ -192,12 +199,15 @@ def _unpickle_payload(obj: bytes, compression: Optional[int], max_output_bytes: 
     if compression is not None:
         try:
             data = _decompress_capped(obj, max_output_bytes)
-        except zlib.error:
-            # zlib raises "incorrect header check" / "incorrect data check" for uncompressed input:
-            # fall back to treating obj as raw (uncompressed) pickle bytes.
+        except zlib.error as damage:
+            # zlib raises "incorrect header check" for uncompressed input, so try the bytes as a raw pickle. When they are none, the data is damaged.
+            try:
+                value = pickle.loads(obj)  # deserialize-ok: the same bytes as below  # nosec B301
+            except Exception:
+                raise damage
             logger.warning("Data seems to be not compressed; reading as raw pickle")
-            data = obj
-    return pickle.loads(data)  # deserialize-ok: in-memory bytes are the caller's own data; file paths are sidecar-checked ONLY when verify_sidecar=True (default False, X-03: unverified), and file-like input is never checked  # nosec B301 - unverified by default for file paths (see unserialize's verify_sidecar); callers reading a path another user can write must pass verify_sidecar=True
+            return value
+    return pickle.loads(data)  # deserialize-ok: in-memory bytes are the caller's own data; file paths are sidecar-checked unless verify_sidecar=False (the default is True), and file-like input is never checked  # nosec B301 - file paths are verified by default (see unserialize's verify_sidecar)
 
 
 def unserialize(obj: Union[str, bytes, io.IOBase], compression: Optional[int] = 9, verify_sidecar: bool = True, max_output_bytes: Optional[int] = DEFAULT_MAX_DECOMPRESSED_BYTES) -> Any:
@@ -211,9 +221,8 @@ def unserialize(obj: Union[str, bytes, io.IOBase], compression: Optional[int] = 
     sidecar, so its files round-trip unchanged. A file written before this default, or by another tool, has no sidecar:
     pass ``verify_sidecar=False`` for such a trusted file, after checking it yourself. Unlike
     every other failure mode in this function, a missing/mismatched sidecar is raised to the
-    caller as :class:`pyutilz.core.safe_pickle.PickleVerificationError` -- it is NOT swallowed
-    into the generic ``except Exception: logger.exception(...); return None`` path below, so
-    callers can distinguish "tampered/corrupt" from "file not found" or any other I/O error.
+    caller as :class:`pyutilz.core.safe_pickle.PickleVerificationError` without being logged here,
+    so callers can distinguish "tampered/corrupt" from "file not found" or any other I/O error.
     Write the sidecar for a trusted file with ``pyutilz.core.safe_pickle.write_sidecar(path)``.
     Has no effect when ``obj`` is already bytes/a file-like object (there's no "path" to check a
     sidecar against; that in-memory data was already produced within the same process/caller).
