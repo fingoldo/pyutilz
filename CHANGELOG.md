@@ -190,6 +190,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `kernel_tuning` cache: a host without cupy (or without an optional distribution) is no longer logged as a warning; it is a debug record.
 - Modules import stdlib and third-party libraries directly, so security gates see their calls; a failed CUDA probe is retried instead of being cached for the process
 - `jsonlib.dumps` writes integers beyond 64 bits instead of raising with orjson.
 - polars `drop_constant_columns` also drops a column of nulls that has no type.

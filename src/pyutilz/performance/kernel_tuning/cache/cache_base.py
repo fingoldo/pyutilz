@@ -115,7 +115,10 @@ def _current_device_id() -> int:
     non-default device."""
     try:
         rt = cuda_runtime_api()
-        return 0 if rt is None else int(rt.getDevice())  # no cupy is a normal install, not a failed probe
+        if rt is None:
+            logger.debug("No cupy on this host, device 0 assumed")  # the normal state of a machine without a GPU, not a failure
+            return 0
+        return int(rt.getDevice())
     except Exception as e:
         if log_throttle("kernel_tuning:current_device", ONCE):  # asked at every look-up of a key
             logger.warning("Current CUDA device probe failed (%s), falling back to device 0", e)
@@ -287,10 +290,11 @@ def _one_dist_version(name: str) -> Optional[str]:
     try:
         from importlib import metadata
 
-        return _token(metadata.version(name))
-    except ImportError as e:  # PackageNotFoundError: one of the names under which the package may be installed
-        logger.debug("distribution %s is not installed (%s)", name, e)
-        return None
+        try:
+            return _token(metadata.version(name))
+        except metadata.PackageNotFoundError:
+            logger.debug("distribution %s is not installed", name)
+            return None
     except Exception as e:
         logger.warning("distribution %s version unavailable (%s)", name, e)
         return None
