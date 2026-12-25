@@ -506,7 +506,7 @@ class _FinalizedCall:
     def __enter__(self) -> None:
         """Nothing to prepare: the log has its header and its start time already."""
 
-    def __exit__(self, exc_type: Any, exc: Optional[BaseException], traceback: Any) -> None:
+    def __exit__(self, exc_type: Any, exc: Optional[BaseException], _traceback: Any) -> None:
         """Record ``exc`` and finalize. The exception goes on to the caller."""
         if exc is not None:
             # A failed call is exactly the one worth a log row; record the error and finalize

@@ -202,6 +202,7 @@ class _NumbaCufunc:
 
     @max_dynamic_shared_size_bytes.setter
     def max_dynamic_shared_size_bytes(self, value: int) -> None:
+        """Raise or lower the kernel's dynamic shared-memory cap."""
         import cupy as cp
 
         cp.cuda.driver.funcSetAttribute(self._handle, self._MAX_DYNAMIC_SHARED_SIZE_BYTES, int(value))

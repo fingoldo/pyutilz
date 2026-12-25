@@ -268,6 +268,7 @@ def _timed_on_threads(timed: Callable, fn: Callable, make_inputs: Callable[[], S
     errors: list = []
 
     def run(i: int) -> None:
+        """Time the calls of thread ``i``, keeping what it raised."""
         try:
             timed(fn, per_thread_inputs[i], results[i])
         except Exception as e:  # raised again below: a backend that fails on some threads must not be ranked on the others

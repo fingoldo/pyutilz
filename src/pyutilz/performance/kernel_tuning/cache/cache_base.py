@@ -141,6 +141,7 @@ class _PerDevice(Generic[_T]):
         return self._cached(-1 if _gpu_opted_out() else _current_device_id())
 
     def cache_clear(self) -> None:
+        """Forget the values of every device."""
         self._cached.cache_clear()
 
 

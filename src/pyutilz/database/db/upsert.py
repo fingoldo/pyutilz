@@ -478,5 +478,5 @@ def build_upsert_query(
             default_timestamp,
         )
     else:
-        query += f" select {returning} from fresh_data"
+        query += f" select {returning} from fresh_data"  # nosec B608 - returning_fields validated above
     return query

@@ -37,3 +37,13 @@ WebElement
 # llm/_retry.py _LazyRetry.__get__ -- descriptor protocol signature (obj, objtype); objtype is
 # part of the required __get__ contract and is not needed for the bound-method result.
 objtype
+
+# llm/openrouter_provider/_provider.py __init__ -- read through locals() by route_values(), never by name
+provider_order
+provider_ignore
+models_fallback
+provider_quantizations
+provider_max_price
+provider_preferred_min_throughput
+provider_preferred_max_latency
+transforms

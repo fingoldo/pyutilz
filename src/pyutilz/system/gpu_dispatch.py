@@ -210,6 +210,7 @@ def _ask_again_after_failure(cached: Callable[..., Any]) -> Any:
 
     @functools.wraps(cached)
     def probe(*args: Any, **kwargs: Any) -> Any:
+        """The cached answer, or ``None`` when the probe failed."""
         try:
             return cached(*args, **kwargs)
         except _ProbeFailedError as e:
