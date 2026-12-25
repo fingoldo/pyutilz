@@ -90,9 +90,9 @@ def is_cuda_available() -> bool:
     global _probe_warning_shown
     try:
         return _probe_cuda()
-    except Exception as e:  # nosec B110 - best-effort optional CUDA probe; a failed probe reports no CUDA support
+    except Exception as e:  # nosec B110 - best-effort probe  # audit-exempt: non_neutral_except_fallback -- the flag only picks the level of the log line below
         log = logger.debug if _probe_warning_shown else logger.warning
-        _probe_warning_shown = True  # audit-exempt: non_neutral_except_fallback -- only picks the level of the log line below
+        _probe_warning_shown = True
         log("Failed to probe CUDA availability (%s); reporting CUDA as unavailable for this call.", e)
         return False
 

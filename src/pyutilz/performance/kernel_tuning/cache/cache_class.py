@@ -139,7 +139,7 @@ class KernelTuningCache(_CachePersistenceMixin, _CacheSweepClaimMixin, _CacheTun
         self._loaded: Optional[dict] = None  # None until first load() call
         # Per-kernel entries read before the full load (``_kernel_entry``) and whether the layout allows that read.
         self._lazy_entries = {}
-        self._lazy_layout = None
+        self._lazy_layout: Optional[bool] = None
         # Optional shared remote store (PYUTILZ_KERNEL_REMOTE=s3://...). None
         # for in-memory caches or when no remote is configured -> local-only.
         # Annotated explicitly: the two assignments below otherwise join to bare ``object``, which

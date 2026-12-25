@@ -156,8 +156,8 @@ def _cupy_version() -> Optional[str]:
         return str(mod.__version__)
     try:
         return _cupy_version_on_disk()
-    except Exception as e:
-        logger.debug("cupy version not readable: %s", e)  # audit-exempt: broad_except_swallow -- the version only keys a cache; None is the documented "unknown"
+    except Exception as e:  # audit-exempt: broad_except_swallow -- the version only keys a cache; None is the documented "unknown"
+        logger.debug("cupy version not readable: %s", e)
         return None
 
 
