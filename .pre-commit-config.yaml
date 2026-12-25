@@ -57,7 +57,7 @@ repos:
   # `run:` blocks via its own shellcheck integration, since shellcheck-py's
   # binary is on PATH in this repo's dev environment).
   - repo: https://github.com/shellcheck-py/shellcheck-py
-    rev: v0.11.0.1
+    rev: v0.12.0.1
     hooks:
       - id: shellcheck
 
@@ -197,7 +197,7 @@ repos:
   # The first two args are the defaults of this hook. The cache is its own because the
   # whole-project hook runs another mypy release, and each discards what the other stored.
   - repo: https://github.com/pre-commit/mirrors-mypy
-    rev: v2.4.1
+    rev: v2.5.0
     hooks:
       - id: mypy
         files: '^src/pyutilz/(stats/|text/secrets_scrub\.py|system/(single_flight_cache|monitoring)\.py|web/proxy/|llm/openrouter_provider/)'
