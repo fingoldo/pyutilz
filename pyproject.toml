@@ -651,6 +651,7 @@ polars-ds = "polars_ds"
 # commands (pytest, black, ruff, mypy, bandit, mkdocs) -- never `import`-ed by name, so
 # deptry's static-usage scan can never see them as "used" no matter how the code changes.
 DEP002 = [
+    "zstandard",  # installed for tests that skip without it; pandas imports it for compression="zstd", never src/ by name
     "sqlglot",  # parses the query builders' output in tests/test_meta/test_generated_sql_property.py; deptry scans src/ only, so a test-only dep can never look used
     "hypothesis",  # property-based tests in tests/test_similarity.py import it through importorskip; deptry scans src/ only
     "jinja2",  # pandas Styler, which the tests in tests/test_benchmarks_survivors.py import, needs it; deptry scans src/ only
