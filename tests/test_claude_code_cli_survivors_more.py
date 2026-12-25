@@ -159,6 +159,9 @@ class _FakeThread:
     def join(self, timeout=None):
         self.joins.append(timeout)
 
+    def is_alive(self):
+        return False
+
 
 class TestKillProcessTree:
     def test_an_already_exited_process_is_left_alone(self, monkeypatch):
@@ -174,7 +177,7 @@ class TestKillProcessTree:
         proc = _FakeProc()
         cli._kill_process_tree(proc)
         assert calls == [(
-            ["taskkill", "/T", "/F", "/PID", "4321"],
+            [cli._taskkill(), "/T", "/F", "/PID", "4321"],
             {"capture_output": True, "check": False, "timeout": 10},
         )]
         assert proc.kills == 1

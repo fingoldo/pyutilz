@@ -46,17 +46,18 @@ class TestSessionCost:
         assert cost["cache_read_input_tokens"] == 40
         assert cost["cache_hit_tokens"] == 40
 
-    def test_cache_misses_are_the_uncached_prompt_tokens(self):
+    def test_cache_misses_are_the_input_that_was_not_read_from_the_cache(self):
         p = ClaudeCodeProvider()
         p.total_prompt_tokens = 100
         p.total_cache_read_input_tokens = 40
-        assert p.get_session_cost()["cache_miss_tokens"] == 60
+        p.total_cache_creation_input_tokens = 3
+        assert p.get_session_cost()["cache_miss_tokens"] == 103  # the CLI's input count excludes the cache reads
 
-    def test_cache_misses_never_go_negative(self):
+    def test_cache_reads_do_not_lower_the_misses(self):
         p = ClaudeCodeProvider()
         p.total_prompt_tokens = 10
         p.total_cache_read_input_tokens = 40
-        assert p.get_session_cost()["cache_miss_tokens"] == 0
+        assert p.get_session_cost()["cache_miss_tokens"] == 10
 
     def test_the_cli_path_has_no_per_token_price(self):
         cost = ClaudeCodeProvider().get_session_cost()

@@ -2,7 +2,9 @@
 
 Two backends, chosen with ``backend=``:
 1. ``"sdk"`` -- the claude-code-sdk Python package; the default when a supported version is installed
-2. ``"cli"`` -- the `claude` CLI started directly; bounded by ``timeout``, which the SDK path is not
+2. ``"cli"`` -- the `claude` CLI started directly
+
+Both bound one call by ``timeout``. Neither takes images: the CLI runs with no tools, so it could not open them.
 """
 
 from __future__ import annotations
@@ -16,19 +18,20 @@ import subprocess  # nosec B404 - only used to spawn the trusted `claude` CLI (r
 import tempfile
 import random
 import threading
+import time
 from datetime import datetime, timedelta
 from types import MappingProxyType, SimpleNamespace
 from typing import Any, AsyncIterator
 
-from pyutilz.llm._messages import images_on_disk
 from pyutilz.llm import _reasoning
 from pyutilz.dev.logginglib import ONCE, log_throttle
 from pyutilz.llm.base import LLMProvider
+from pyutilz.llm._claude_code_account import ClaudeCodeAccountMixin
 from pyutilz.llm._claude_code_accounting import UsageAccountingMixin
 from pyutilz.llm._thinking import claude_code_thinking_tokens  # re-exported: callers import it from here
 from pyutilz.llm._thinking import claude_code_effort
-from pyutilz.llm._claude_models import CLAUDE_CODE_ALIASES, ClaudeModelSpec, claude_model_spec
-from pyutilz.llm._retry import MAX_RETRY_ATTEMPTS
+from pyutilz.llm._claude_models import ClaudeModelSpec, claude_model_spec
+from pyutilz.llm._retry import MAX_CALL_SECONDS, MAX_RETRY_ATTEMPTS
 
 # Defined in the domain's exceptions module (so `except LLMProviderError` catches it) and re-exported
 # here, where it is raised, so existing `from ...claude_code_provider import ClaudeCodeToolUseError`
@@ -63,6 +66,10 @@ from pyutilz.llm.claude_code_cli import (  # re-export, placed after the logger 
     flag_rejected,
     keep_result_fields,
     run_cli,
+    sdk_stderr_text,
+    start_stderr_drain,
+    stop_stderr_drain,
+    within_deadline,
     sdk_failure,
     system_prompt_argv_to_file,
     write_system_prompt_file,
@@ -150,6 +157,7 @@ try:
                     self._stderr_stream = _TRS(self._process.stderr)
                 else:
                     self._stderr_stream = None
+                start_stderr_drain(self)  # a CLI that fills the stderr pipe blocks on it and never sends its result
                 if self._is_streaming and self._process.stdin:
                     from anyio.streams.text import TextSendStream as _TSS
                     self._stdin_stream = _TSS(self._process.stdin)
@@ -173,19 +181,7 @@ try:
                 async for msg in _orig_read_messages(self):
                     yield msg
             except _ProcessError as e:
-                real_stderr = ""
-                stderr_stream = getattr(self, "_stderr_stream", None)
-                if stderr_stream:
-                    try:
-                        chunks = []
-                        async for chunk in stderr_stream:
-                            chunks.append(chunk)
-                            if len(chunks) > 100:
-                                break
-                        real_stderr = "".join(chunks).strip()
-                    except Exception as stderr_read_error:  # nosec B110 - best-effort stderr enrichment for a ProcessError we're already re-raising; failure here must not mask the original error
-                        logger.debug("Could not read real stderr for ProcessError enrichment: %s", stderr_read_error)
-                        pass
+                real_stderr = await sdk_stderr_text(self)
                 if real_stderr:
                     raise _ProcessError(
                         f"Command failed with exit code {e.exit_code}",
@@ -202,6 +198,7 @@ try:
         async def _patched_close(self):
             """Wrap ``SubprocessCLITransport.close``: an npm install on Windows is started through cmd.exe, and ending that alone leaves the CLI running."""
             process = self._process
+            stop_stderr_drain(self)
             if os.name == "nt" and process is not None and process.returncode is None:
                 _kill_process_tree(SimpleNamespace(pid=process.pid, poll=lambda: process.returncode, kill=process.kill))  # type: ignore[arg-type]
             await _orig_close(self)
@@ -240,11 +237,14 @@ def _kill_proc_holder(proc_holder: list) -> None:
         _kill_process_tree(child)
 
 
+#: The keys of a batch request that go to ``generate`` when present.
+_BATCH_OPTIONS = ("temperature", "max_tokens", "thinking", "json_mode", "images")
+
 BACKENDS = (None, "sdk", "cli")
 ON_RATE_LIMIT = ("wait", "raise")
 
 
-class ClaudeCodeProvider(UsageAccountingMixin, _reasoning.ReasoningCaptureMixin, LLMProvider):
+class ClaudeCodeProvider(ClaudeCodeAccountMixin, UsageAccountingMixin, _reasoning.ReasoningCaptureMixin, LLMProvider):
     """LLM provider that uses Claude Code for LLM calls (your Max subscription).
 
     ``backend`` picks the transport: ``"sdk"``, ``"cli"``, or None for the SDK when a supported version is installed and the CLI otherwise. ``on_rate_limit`` says
@@ -320,6 +320,10 @@ class ClaudeCodeProvider(UsageAccountingMixin, _reasoning.ReasoningCaptureMixin,
         self.total_cache_creation_input_tokens = 0
         self.total_cache_read_input_tokens = 0
 
+    def _claude_executable(self) -> str:
+        """Path of the CLI this provider starts."""
+        return _find_claude_executable()
+
     @property
     def _spec(self) -> ClaudeModelSpec:
         """The shared Claude table's row for this provider's model or CLI alias (``opus`` is Opus 5 on CLI 2.1.263)."""
@@ -375,9 +379,7 @@ class ClaudeCodeProvider(UsageAccountingMixin, _reasoning.ReasoningCaptureMixin,
             temperature: Sampling temperature.
             max_tokens: Output-token ceiling; 0 derives one.
             json_mode: Append a "respond with JSON only" steer to the prompt.
-            images: ``data:`` URIs, written to temporary files whose paths are appended to the
-                prompt -- see `pyutilz.llm._messages.images_on_disk`. The CLI has no image
-                argument, but the agent behind it can open files.
+            images: refused with ``NotImplementedError``: the CLI takes no image and runs with no tool that could open one.
             thinking: Reasoning request, as for every provider (see `normalize_thinking`). On a model that thinks
                 adaptively (every model behind the CLI's aliases but haiku) an effort string goes to ``--effort``; on a
                 budget-thinking model it goes to MAX_THINKING_TOKENS with the Anthropic API provider's budgets. False
@@ -386,12 +388,7 @@ class ClaudeCodeProvider(UsageAccountingMixin, _reasoning.ReasoningCaptureMixin,
         Returns:
             The generated text, with a JSON code fence stripped when ``json_mode`` is set.
         """
-        if images:
-            # Recursed rather than inlined so the temporary files stay on disk for the WHOLE call:
-            # the `with` block must still be open when the CLI reads them, and closing it around a
-            # prompt-building line would delete every picture before the subprocess started.
-            with images_on_disk(images) as (image_prompt, _paths):
-                return await self.generate(prompt + image_prompt, system, temperature, max_tokens, json_mode, thinking=thinking)
+        self._refuse_images(images)
         if json_mode:
             json_hint = _JSON_STEER
             system = (system or "") + json_hint
@@ -422,6 +419,7 @@ class ClaudeCodeProvider(UsageAccountingMixin, _reasoning.ReasoningCaptureMixin,
         # 0 means infinite (mirrors _retry.MAX_RETRY_ATTEMPTS semantics).
         max_attempts = MAX_RETRY_ATTEMPTS
         timeout_attempts = 0
+        started = time.monotonic()
         while True:
             attempt += 1
             _check_attempt_budget(attempt, max_attempts)
@@ -437,14 +435,17 @@ class ClaudeCodeProvider(UsageAccountingMixin, _reasoning.ReasoningCaptureMixin,
                 # ConnectionError and TimeoutError are OSError subclasses; naming them here too
                 # only made the tuple look narrower than it is. _is_transient_subprocess_error
                 # is what actually narrows it.
-                timeout_attempts = await self._retry_after_transient_error(e, attempt, timeout_attempts, max_attempts)
+                timeout_attempts = await self._retry_after_transient_error(e, attempt, timeout_attempts, max_attempts, started)
             except Exception as e:
                 if not _is_rate_limit_error(e):
                     raise
+                # No pause after the last allowed attempt. The deadline of the call does not bound this one: waiting for the reset is what "wait" asks for.
+                if self.on_rate_limit == "wait" and attempt == max_attempts:
+                    raise ClaudeCodeCallError(f"ClaudeCodeProvider: exceeded {max_attempts} retry attempts; last: {e}") from e
                 await self._pause_for_rate_limit(e)
                 logger.info("[RateLimit] Resuming after rate limit pause (attempt %d).", attempt + 1)
 
-    async def _retry_after_transient_error(self, e: BaseException, attempt: int, timeout_attempts: int, max_attempts: int) -> int:
+    async def _retry_after_transient_error(self, e: BaseException, attempt: int, timeout_attempts: int, max_attempts: int, started: float | None = None) -> int:
         """Back off after a transient subprocess failure, or re-raise a permanent one; returns the updated timeout count."""
         if not _is_transient_subprocess_error(e):
             logger.error(
@@ -456,8 +457,8 @@ class ClaudeCodeProvider(UsageAccountingMixin, _reasoning.ReasoningCaptureMixin,
             timeout_attempts += 1
             if timeout_attempts >= MAX_TIMEOUT_RETRIES:
                 logger.error(
-                    "Claude CLI timed out %d times at %ss; giving up rather than spending another %s seconds.",
-                    timeout_attempts, self.timeout, self.timeout * (max_attempts or 0),
+                    "Claude Code timed out %d times at %ss each; giving up.",
+                    timeout_attempts, self.timeout,
                 )
                 raise
         # subprocess.TimeoutExpired (raised by run_cli() on a CLI hang past self.timeout)
@@ -469,6 +470,10 @@ class ClaudeCodeProvider(UsageAccountingMixin, _reasoning.ReasoningCaptureMixin,
         # workers hitting a transient error at the same moment (a shared network blip)
         # don't all retry in lockstep -- a classic thundering-herd pattern.
         wait = min(5 * (2 ** (attempt - 1)), 300) + random.uniform(0, 5)  # nosec B311 - retry-jitter timing only, not security/cryptographic use
+        if attempt == max_attempts:
+            raise ClaudeCodeCallError(f"ClaudeCodeProvider: exceeded {max_attempts} retry attempts; last: {type(e).__name__}: {e}") from e
+        if started is not None and MAX_CALL_SECONDS > 0 and time.monotonic() - started + wait > MAX_CALL_SECONDS:
+            raise ClaudeCodeCallError(f"ClaudeCodeProvider: the call passed PYUTILZ_LLM_MAX_CALL_SECONDS={MAX_CALL_SECONDS:g}; last: {type(e).__name__}: {e}") from e
         logger.warning(
             "LLM call attempt %d failed (%s: %s), retrying in %.0fs...",
             attempt, type(e).__name__, str(e)[:200], wait,
@@ -509,9 +514,8 @@ class ClaudeCodeProvider(UsageAccountingMixin, _reasoning.ReasoningCaptureMixin,
 
         Measured 2026-10-12 on CLI 2.1.296 with ``claude-haiku-5-5``: ``--effort`` is accepted and changes the depth
         of thinking (the answer to a two-leg timetable question: 394 thinking tokens at ``low``, 1,322 at ``max``, both
-        correct). Haiku 5.5 is not in ``CLAUDE_MODELS`` (see the note there), so ``self._spec`` is the unknown-model
-        default, which is adaptive: this branch sends ``effort`` for it and no ``MAX_THINKING_TOKENS``. The
-        ``thinking_tokens`` budget is therefore never sent to Haiku 5.5 by this provider.
+        correct). Haiku 5.5 is in ``CLAUDE_MODELS`` as an adaptive model, so this branch sends ``effort`` for it and no
+        ``MAX_THINKING_TOKENS``: the ``thinking_tokens`` budget is never sent to Haiku 5.5 by this provider.
         """
         budget = claude_code_thinking_tokens(thinking)
         if budget is None:
@@ -559,8 +563,8 @@ class ClaudeCodeProvider(UsageAccountingMixin, _reasoning.ReasoningCaptureMixin,
             logger.info("SDK call: model=%s prompt=%d system=%d", self.model, len(prompt), len(system or ""))
             stream = cc_query(prompt=prompt, options=opts)
             try:
-                return await self._read_sdk_stream(prompt, stream)
-            except (LLMProviderError, OSError):
+                return str(await within_deadline(self._read_sdk_stream(prompt, stream), self.timeout, "claude-code-sdk"))
+            except (LLMProviderError, OSError, subprocess.TimeoutExpired):
                 raise
             except Exception as exc:
                 raise sdk_failure(exc) from exc
@@ -582,7 +586,7 @@ class ClaudeCodeProvider(UsageAccountingMixin, _reasoning.ReasoningCaptureMixin,
             if isinstance(msg, ResultMessage):
                 # The real usage, cost and session metadata, rather than a tiktoken estimate by a wrong tokenizer; an error result carries them too.
                 self._last_result_message = msg
-                if getattr(msg, "is_error", False) is True:
+                if getattr(msg, "is_error", False) is True or getattr(msg, "subtype", "success") != "success":
                     # An API error surfaced as result text used to be returned as the answer. Raised as text
                     # so a rate-limit notice still reaches generate()'s rate-limit wait.
                     raise ClaudeCodeCallError(f"Claude Code reported an error: {msg.result or msg.subtype}")
@@ -736,7 +740,11 @@ class ClaudeCodeProvider(UsageAccountingMixin, _reasoning.ReasoningCaptureMixin,
             # on argv carrying no untrusted text, not on shell=False alone. That property holds
             # by construction (the prompt goes through stdin, the system prompt through a file),
             # and is checked here so a future argument cannot quietly break it.
-            _assert_argv_shell_safe(cmd)
+            try:
+                _assert_argv_shell_safe(cmd)
+            except ValueError:
+                _remove_system_prompt_file(system_prompt_file)
+                raise
 
             logger.debug("Running Claude CLI: %s...", cmd[0])
 
@@ -806,6 +814,13 @@ class ClaudeCodeProvider(UsageAccountingMixin, _reasoning.ReasoningCaptureMixin,
         self.last_served_model = message.served_model
         self._reasoning_fragments = _reasoning.collect([], message.thinking_text)
 
+    def _refuse_images(self, images: list[str] | None) -> None:
+        """Raise for images: dropping them would answer a question about a picture the model never saw, with nothing in the output to show it."""
+        if images:
+            raise NotImplementedError(
+                f"{type(self).__name__} has no vision path; pass images to an OpenAI-compatible provider (e.g. OpenRouter) or send the document as text."
+            )
+
     async def generate_json(
         self,
         prompt: str,
@@ -833,13 +848,7 @@ class ClaudeCodeProvider(UsageAccountingMixin, _reasoning.ReasoningCaptureMixin,
         """
         if json_schema is not None:
             logger.warning("%s cannot constrain output to a JSON schema; json_schema is ignored and the answer is parsed as plain JSON.", type(self).__name__)
-        # Declared for Liskov (the base class offers it) and REFUSED rather than ignored:
-        # the Claude Code CLI takes a prompt string and no image parts, so accepting the argument and dropping it would answer a question the caller asked
-        # about a picture the model never saw -- wrong, and with nothing in the output to show it.
-        if images:
-            raise NotImplementedError(
-                f"{type(self).__name__} has no vision path; pass images to an OpenAI-compatible " "provider (e.g. OpenRouter) or send the document as text."
-            )
+        self._refuse_images(images)
         # The SAME steer text as ``generate(json_mode=True)`` appends, deliberately: two
         # different wordings meant two different system prompts for the same task, and the
         # prefix cache keys on the exact bytes -- so a run that used both paths paid the cache
@@ -866,12 +875,15 @@ class ClaudeCodeProvider(UsageAccountingMixin, _reasoning.ReasoningCaptureMixin,
         requests: list[dict[str, Any]],
     ) -> AsyncIterator[dict[str, Any]]:
         """Generate responses in batch (sequential for CLI)."""
+        unknown = sorted({key for req in requests for key in req} - {"id", "prompt", "system", *_BATCH_OPTIONS})
+        if unknown:
+            logger.warning("generate_batch ignores the request keys %s", unknown)
         for req in requests:
             request_id = req.get("id", "unknown")
             try:
                 # Only the fields the request carries: a hard-coded max_tokens=1024 here was then dropped by generate()
                 # with a one-time "max_tokens ignored" warning no caller had earned.
-                optional = {k: req[k] for k in ("temperature", "max_tokens", "thinking") if k in req}
+                optional = {k: req[k] for k in _BATCH_OPTIONS if k in req}
                 result = await self.generate(prompt=req["prompt"], system=req.get("system"), **optional)
                 yield {"id": request_id, "result": result}
             except Exception as e:
@@ -891,91 +903,3 @@ class ClaudeCodeProvider(UsageAccountingMixin, _reasoning.ReasoningCaptureMixin,
     ) -> float:
         """Cost is $0 - included in Max subscription."""
         return 0.0
-
-    async def count_tokens(self, text: str) -> int:
-        """Count tokens via Anthropic's native ``messages.count_tokens`` API when a usable
-        Anthropic client/API key is available -- Claude Code runs real Claude models, so tiktoken
-        (OpenAI's tokenizer, wrong for Claude's BPE for >5% of typical text -- see
-        AnthropicProvider.count_tokens()'s docstring) is only an approximation, not "accurate".
-
-        Falls back to the tiktoken/len//4 approximation whenever no Anthropic API key is
-        configured (the common case for Claude Code, which authenticates via CLI subscription,
-        not an API key) or the API call fails for any other reason -- this must never hard-require
-        an API key just to count tokens.
-        """
-        try:
-            import anthropic as _anthropic
-
-            # Closed on exit: one un-closed client (and its httpx connection pool) per call used to leak.
-            async with _anthropic.AsyncAnthropic() as client:  # picks up ANTHROPIC_API_KEY from env, if set
-                # A CLI alias is not an API model id; the counting endpoint needs the id it stands for.
-                model = CLAUDE_CODE_ALIASES.get(self.model, self.model)
-                result = await client.messages.count_tokens(model=model, messages=[{"role": "user", "content": text}])
-            return int(result.input_tokens)
-        except Exception as exc:
-            logger.debug("Claude Code count_tokens via Anthropic API unavailable (%s); falling back to tiktoken approximation.", exc)
-            from pyutilz.llm.token_counter import count_tokens
-            return count_tokens(text)
-
-    async def get_account_credits(self) -> dict:
-        """Always raise ``NotImplementedError``: Claude Code runs on a Max subscription with no per-token credit balance to fetch."""
-        # Claude Code uses the Max subscription rather than per-token credits —
-        # there is no "balance" concept. Usage is rate-limited within the
-        # subscription's session windows (5h / weekly), surfaced by the CLI
-        # itself, not via an API endpoint.
-        raise NotImplementedError(
-            "Claude Code uses a Max subscription — no per-token balance to fetch. " "Subscription usage windows surface in the CLI's own status output."
-        )
-
-    async def check_account_limits(self) -> dict:
-        """Shell out to ``claude /status`` for subscription window info.
-
-        Claude Code uses Max-subscription session windows (5h burn,
-        weekly cap) rather than per-token limits. The CLI's
-        ``/status`` command renders these; we capture its raw output
-        and parse the obvious numeric markers (sessions left, reset
-        time).
-
-        Returns ``{"raw_text": <CLI output>, "session_summary":
-        <parsed-best-effort dict>}``. Raises NotImplementedError when
-        the CLI isn't available locally.
-        """
-        try:
-            claude_path = _find_claude_executable()
-        except Exception as exc:
-            raise NotImplementedError(f"Claude Code CLI not on PATH ({exc}); cannot query /status.")
-
-        proc = await asyncio.create_subprocess_exec(
-            claude_path, "/status",
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        try:
-            stdout, stderr = await asyncio.wait_for(
-                proc.communicate(), timeout=15.0,
-            )
-        except asyncio.TimeoutError:
-            proc.kill()
-            try:
-                await asyncio.wait_for(proc.wait(), timeout=5.0)
-            except Exception as reap_exc:
-                logger.warning("Failed to reap timed-out claude /status process (pid=%s): %s", proc.pid, reap_exc)
-            raise NotImplementedError("claude /status timed out; CLI may be hung.")
-        if proc.returncode != 0:
-            # Previously silently fell through to a best-effort parse of empty/garbage stdout on
-            # failure -- the caller had no way to tell "no limit info in the output" apart from
-            # "the CLI itself failed" (found 2026-07-09: stderr was captured but never read).
-            raise NotImplementedError(f"claude /status exited with code {proc.returncode}: {(stderr or b'').decode(errors='replace').strip() or '(no stderr)'}")  # audit-exempt: default_via_or -- empty stderr means no stderr text; the placeholder is intended
-        text = (stdout or b"").decode(errors="replace")
-
-        # Best-effort parse of common markers; CLI output format isn't
-        # versioned-stable so we always include the raw text.
-        summary: dict[str, Any] = {}
-        for line in text.splitlines():
-            ln = line.strip()
-            if "session" in ln.lower() and "remain" in ln.lower():
-                summary["session_remaining_hint"] = ln
-            elif "reset" in ln.lower():
-                summary["reset_hint"] = ln
-
-        return {"raw_text": text, "session_summary": summary}

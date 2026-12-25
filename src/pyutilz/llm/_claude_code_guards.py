@@ -12,13 +12,12 @@ def _check_attempt_budget(attempt: int, max_attempts: int) -> None:
 
 
 def _strip_json_fence(text: str) -> str:
-    """Return the body of a leading ```json fence in ``text`` when one is present, else ``text`` unchanged."""
+    """The body of a ```json fence that wraps the whole of ``text``, else ``text`` unchanged."""
     if not text:
         return text
     stripped = text.strip()
-    fence_match = re.search(
-        r'```(?:json)?\s*([\s\S]*?)\s*```', stripped,
-    )
+    # Only a fence that opens the answer and one that closes it: a ``` inside a string value of the JSON is content, not a fence.
+    fence_match = re.fullmatch(r"```(?:json)?\s*([\s\S]*?)\s*```", stripped)
     if fence_match:
         return fence_match.group(1).strip()
     return text
@@ -49,7 +48,8 @@ def _bare_model_id(model: str) -> str:
     bare = re.sub(r"\[[^\]]*\]$", "", model.strip().lower())
     start = bare.find("claude-")
     bare = bare[start:] if start > 0 else bare
-    return re.sub(r"(?:[-@]\d{8}|-latest)$", "", re.sub(r"-v\d+(?::\d+)?$", "", bare))
+    undated = re.sub(r"(?:[-@]\d{8}|-latest)$", "", re.sub(r"-v\d+(?::\d+)?$", "", bare))
+    return re.sub(r"-0$", "", undated)  # ``claude-sonnet-4-0`` is the alias of ``claude-sonnet-4``
 
 
 def _assert_model_served(requested: str, served: object) -> None:

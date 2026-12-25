@@ -72,7 +72,7 @@ class UsageAccountingMixin:
             "successful_calls": self._successful_call_count,
             "prompt_tokens": self.total_prompt_tokens,
             "cache_hit_tokens": self.total_cache_read_input_tokens,
-            "cache_miss_tokens": max(0, self.total_prompt_tokens - self.total_cache_read_input_tokens),
+            "cache_miss_tokens": self.total_prompt_tokens + self.total_cache_creation_input_tokens,  # the CLI's input count excludes cache reads and writes
             "cache_creation_input_tokens": self.total_cache_creation_input_tokens,
             "cache_read_input_tokens": self.total_cache_read_input_tokens,
             "completion_tokens": self.total_completion_tokens,

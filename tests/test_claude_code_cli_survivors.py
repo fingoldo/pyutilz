@@ -39,7 +39,8 @@ class TestResetTimezone:
     def test_an_unknown_zone_falls_back_to_none_and_logs_the_name(self, caplog):
         caplog.set_level("DEBUG")
         assert cli._reset_timezone("resets 3pm (Nowhere/NoCity)") is None
-        assert "Could not load timezone Nowhere/NoCity, using local time" in caplog.text
+        assert "Could not load timezone Nowhere/NoCity" in caplog.text
+        assert "reading its reset time as local time" in caplog.text
 
     def test_no_zone_in_the_text_gives_none(self):
         assert cli._reset_timezone("resets 3pm") is None
@@ -49,11 +50,12 @@ class TestAbsoluteResetTime:
     def test_a_later_date_in_the_same_year_is_kept(self):
         assert cli._absolute_reset_time(BASE, 9, 0, "Feb", "3") == datetime(2026, 2, 3, 9, 0)
 
-    def test_a_date_already_passed_rolls_to_next_year(self):
-        assert cli._absolute_reset_time(BASE, 9, 0, "Jan", "10") == datetime(2027, 1, 10, 9, 0)
+    def test_a_date_long_passed_rolls_to_next_year_and_a_recent_one_does_not(self):
+        assert cli._absolute_reset_time(BASE.replace(month=12), 9, 0, "Jan", "10") == datetime(2027, 1, 10, 9, 0)
+        assert cli._absolute_reset_time(BASE, 9, 0, "Jan", "10") == datetime(2026, 1, 10, 9, 0)
 
-    def test_a_reset_exactly_at_now_counts_as_passed_and_rolls_to_next_year(self):
-        assert cli._absolute_reset_time(BASE, 10, 0, "Jan", "15") == datetime(2027, 1, 15, 10, 0)
+    def test_a_reset_exactly_at_now_is_this_year(self):
+        assert cli._absolute_reset_time(BASE, 10, 0, "Jan", "15") == datetime(2026, 1, 15, 10, 0)
 
     def test_an_impossible_date_gives_none(self):
         assert cli._absolute_reset_time(BASE, 9, 0, "Feb", "30") is None
@@ -83,8 +85,8 @@ class TestResetWaitSeconds:
     def test_a_clock_time_with_minutes_waits_until_that_minute(self, frozen_clock):
         assert cli._parse_reset_wait_seconds("Your limit resets 3:30pm") == 5 * 3600 + 30 * 60 + 60
 
-    def test_a_reset_time_equal_to_now_counts_as_passed_and_waits_a_day(self, frozen_clock):
-        assert cli._parse_reset_wait_seconds("resets 10am") == 24 * 3600 + 60
+    def test_a_reset_time_equal_to_now_waits_only_the_margin(self, frozen_clock):
+        assert cli._parse_reset_wait_seconds("resets 10am") == 60
 
     def test_the_wait_is_truncated_to_whole_seconds(self, monkeypatch):
         class _Clock(_FrozenDatetime):
@@ -359,7 +361,7 @@ class TestKillProcessTree:
         cli._kill_process_tree(proc)
         assert proc.killed is True
         if cli.sys.platform == "win32":
-            assert calls == [["taskkill", "/T", "/F", "/PID", "4242"]]
+            assert calls == [[cli._taskkill(), "/T", "/F", "/PID", "4242"]]
 
 
 class _Stdin:

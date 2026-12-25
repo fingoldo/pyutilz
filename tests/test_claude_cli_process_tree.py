@@ -53,7 +53,7 @@ class TestTheWholeTreeIsEnded:
 
         assert taskkill_calls, "no tree kill was attempted; a grandchild would keep the pipes open"
         cmd = taskkill_calls[0]
-        assert cmd[0] == "taskkill"
+        assert cmd[0] == cli._taskkill(), "a bare name would start a taskkill planted in the current directory"
         assert "/T" in cmd, "without /T this kills the PID only, which is the bug"
         assert "/F" in cmd
         assert cmd[-1] == str(proc.pid)

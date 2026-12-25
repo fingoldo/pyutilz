@@ -13,8 +13,6 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import errno
-import getpass
-import hashlib
 import importlib
 import logging
 import os
@@ -23,11 +21,10 @@ import signal
 import shutil
 import subprocess  # nosec B404 - only used to spawn the trusted `claude` CLI (resolved via shutil.which / fixed install paths, never a user-supplied path), always with shell=False
 import sys
-import tempfile
 import threading
 import re
 import time
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from typing import Any, Iterator, Optional
 
@@ -35,6 +32,7 @@ logger = logging.getLogger(__name__)
 
 
 from pyutilz.core import jsonlib
+from pyutilz.llm._claude_code_files import cached_system_prompt_file, system_prompt_argv_to_file, write_system_prompt_file  # noqa: F401 -- re-export
 from pyutilz.llm.exceptions import ClaudeCodeCallError, ClaudeCodeToolUseError, LLMProviderError
 
 
@@ -49,7 +47,7 @@ def _find_claude_executable() -> str:
         return found
     for path in (*(_claude_in_path_folders() if found else ()), *_install_locations()):
         if os.path.isfile(path):
-            return path
+            return str(path)
 
     raise FileNotFoundError("Claude CLI not found. Install with: npm install -g @anthropic-ai/claude-code")
 
@@ -433,6 +431,79 @@ class _CliResultMessage:
         self.thinking_text: str | None = text if isinstance(text, str) and text else None
 
 
+async def within_deadline(awaitable: Any, timeout: float, what: str) -> Any:
+    """``await awaitable`` in THIS task, raising ``subprocess.TimeoutExpired`` after ``timeout`` seconds.
+
+    ``asyncio.wait_for`` runs it in a task of its own, whose copy of the context would keep the per-call metadata set in it from the caller.
+    """
+    task = asyncio.current_task()
+    assert task is not None  # a coroutine always runs inside a task here
+    expired: list[bool] = []
+
+    def _expire() -> None:
+        """Mark the deadline as passed and interrupt the wait."""
+        expired.append(True)
+        task.cancel()
+
+    handle = asyncio.get_running_loop().call_later(timeout, _expire)
+    try:
+        return await awaitable
+    except asyncio.CancelledError:
+        if not expired:
+            raise
+        uncancel = getattr(task, "uncancel", None)  # 3.11+
+        if uncancel is not None:
+            uncancel()
+        raise subprocess.TimeoutExpired(what, timeout) from None
+    finally:
+        handle.cancel()
+
+
+#: Characters of the CLI's stderr kept for the message of a failure.
+_STDERR_KEPT = 2000
+
+
+async def _drain_stderr(stream: Any, tail: "list[str]") -> None:
+    """Read ``stream`` to its end, keeping the last ``_STDERR_KEPT`` characters in ``tail``."""
+    try:
+        async for chunk in stream:
+            tail[:] = ["".join([*tail, chunk])[-_STDERR_KEPT:]]
+    except Exception as exc:  # best-effort: the text only enriches an error that is raised anyway
+        logger.debug("Could not read the CLI's stderr: %s", exc)
+
+
+def start_stderr_drain(transport: Any) -> None:
+    """Drain the stderr of the SDK transport from the start, so that the child never blocks writing to it."""
+    transport._stderr_tail = []
+    stream = getattr(transport, "_stderr_stream", None)
+    transport._stderr_task = None if stream is None else asyncio.get_running_loop().create_task(_drain_stderr(stream, transport._stderr_tail))
+
+
+async def sdk_stderr_text(transport: Any) -> str:
+    """What the SDK transport's child wrote to stderr (its end), after it has exited."""
+    task = getattr(transport, "_stderr_task", None)
+    if task is not None:
+        await asyncio.wait([task], timeout=5)
+    else:
+        transport._stderr_tail = []
+        stream = getattr(transport, "_stderr_stream", None)
+        if stream is not None:
+            await _drain_stderr(stream, transport._stderr_tail)
+    return "".join(getattr(transport, "_stderr_tail", [])).strip()
+
+
+def stop_stderr_drain(transport: Any) -> None:
+    """Cancel a drain that is still reading."""
+    task = getattr(transport, "_stderr_task", None)
+    if task is not None and not task.done():
+        task.cancel()
+
+
+def _taskkill() -> str:
+    """``taskkill`` of the system folder: given a bare name, Windows would start one planted in the current directory."""
+    return os.path.join(os.environ.get("SystemRoot") or r"C:\Windows", "System32", "taskkill.exe")
+
+
 def _kill_process_tree(proc: "subprocess.Popen") -> None:
     """End ``proc`` and everything it spawned.
 
@@ -449,7 +520,7 @@ def _kill_process_tree(proc: "subprocess.Popen") -> None:
     if sys.platform == "win32":
         try:
             subprocess.run(  # nosec B603 B607 - fixed argv, no shell; the PID is our own child's
-                ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                [_taskkill(), "/T", "/F", "/PID", str(proc.pid)],
                 capture_output=True,
                 check=False,
                 timeout=10,
@@ -516,77 +587,6 @@ def cli_argv(claude_path: str, model: str, effort: str | None, thinking_display:
     ]
 
 
-def cached_system_prompt_file(system: str) -> str:
-    """Path of a file holding ``system`` exactly, named by its SHA-256 and written once.
-
-    The SDK path reuses one system prompt for every call of a run, so a content-addressed file is written the first time and shared afterwards; no caller removes it, which
-    keeps two concurrent calls from deleting each other's prompt. The bytes are the UTF-8 of ``system`` with no newline translation, so the CLI reads the prompt that was hashed and
-    sent. The write goes through a temporary name and ``os.replace``, so a reader never sees half a prompt.
-    """
-    data = system.encode("utf-8")
-    directory = os.path.join(tempfile.gettempdir(), f"pyutilz-claude-system-{getpass.getuser()}")
-    os.makedirs(directory, mode=0o700, exist_ok=True)
-    path = os.path.join(directory, hashlib.sha256(data).hexdigest() + ".txt")
-    if os.path.isfile(path):
-        with open(path, "rb") as existing:
-            if existing.read() == data:
-                return path
-    staging = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
-    try:
-        with open(staging, "wb") as handle:
-            handle.write(data)
-        os.replace(staging, path)
-    except BaseException:
-        with contextlib.suppress(OSError):
-            os.remove(staging)
-        raise
-    return path
-
-
-def system_prompt_argv_to_file(cmd: list[str]) -> list[str]:
-    """``cmd`` with ``--system-prompt <text>`` replaced by ``--system-prompt-file <path>``, whatever the length of the text and the platform.
-
-    An npm install on Windows is started through ``claude.cmd``: cmd.exe ends the command at the first newline of the text, so every later flag (the model, the
-    disabled tools, the MCP restriction) is lost, and it runs what follows an ``&`` or ``|`` as a command. One argument is also limited in length: 8191
-    characters in cmd.exe, 32767 in CreateProcess, 128 KiB on Linux. A command without the flag, or with no text after it, comes back unchanged.
-    """
-    if "--system-prompt" not in cmd:
-        return cmd
-    index = cmd.index("--system-prompt")
-    if index + 1 >= len(cmd) or not cmd[index + 1]:
-        return cmd
-    return [*cmd[:index], "--system-prompt-file", cached_system_prompt_file(cmd[index + 1]), *cmd[index + 2 :]]
-
-
-def write_system_prompt_file(system: str) -> str:
-    """Write ``system`` to a temporary file and return its path; the CALLER removes the file, but a failed write removes it here.
-
-    The system prompt goes in a FILE, not in argv.
-
-    2026-09-06: Windows caps a whole command line at 32767 characters (CreateProcess), and a real system prompt blows past that on its own -- the
-    measured case was 48378 characters, which failed with WinError 206 "the filename or extension is too long" on every attempt, was retried
-    thirteen times as though it were transient, and burned a 40-minute budget before the caller gave up. There is no size threshold to pick here
-    and no need for one: the CLI takes --system-prompt-file, so the file path is what argv carries whatever the prompt's length. The prompt itself
-    already goes through stdin.
-
-    ``delete=False``, because the subprocess has to be able to open the file after this function closes the handle. ``newline=""``: text mode on
-    Windows rewrites every LF as CRLF, so the file the CLI reads would not be the prompt we built, hashed and stored -- different bytes, a different
-    cached prefix, and an archived system prompt that does not match what the model was actually sent.
-    """
-    path = ""
-    try:
-        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", newline="", suffix=".txt", prefix="claude-system-", delete=False) as handle:
-            # Bound before the write, not after: the write can fail (a full disk, an encoding error) and the cleanup below is keyed on this variable.
-            path = handle.name
-            handle.write(system)
-    except BaseException:
-        if path:
-            with contextlib.suppress(OSError):
-                os.unlink(path)
-        raise
-    return path
-
-
 def run_cli(cmd: "list[str]", prompt: str, sub_env: dict, child_cwd: str, timeout: float, proc_holder: "list", cancel_evt: "threading.Event") -> "tuple[int, str, str, dict | None]":
     """Spawn the ``claude`` CLI as a subprocess, stream its stdout via a background reader thread, and parse the stream-json events until a ``result`` event, timeout, or EOF; returns ``(returncode, result_text, stderr_text, result_event)``."""
     with subprocess.Popen(
@@ -621,8 +621,26 @@ def _write_prompt(proc: "subprocess.Popen", prompt: str) -> None:
         finally:
             # Close on every path: a write that raises something other than BrokenPipeError must not leave the child waiting on stdin.
             proc.stdin.close()
-    except BrokenPipeError:  # swallow-ok: the child exited before reading its prompt; its exit status and stderr carry the real failure
-        pass
+    except OSError as exc:
+        # The child exited before reading its prompt; its exit status and stderr carry the real failure. Windows reports that as EINVAL, not EPIPE.
+        if not isinstance(exc, BrokenPipeError) and exc.errno != errno.EINVAL:
+            raise
+
+
+def _start_prompt_writer(proc: "subprocess.Popen", prompt: str) -> "tuple[list[BaseException], threading.Thread]":
+    """Write the prompt from a thread: a child that does not read its stdin blocks the write, and only the call's deadline, by killing it, ends that."""
+    failures: "list[BaseException]" = []
+
+    def _writer() -> None:
+        """Write and close stdin, keeping any failure for the caller."""
+        try:
+            _write_prompt(proc, prompt)
+        except BaseException as exc:  # handed to the calling thread, which raises it
+            failures.append(exc)
+
+    writer = threading.Thread(target=_writer, daemon=True)
+    writer.start()
+    return failures, writer
 
 
 def _start_stdout_reader(proc: "subprocess.Popen") -> "tuple[queue.Queue[str | None], threading.Thread]":
@@ -679,6 +697,17 @@ def _reap_process(proc: "subprocess.Popen", reader_thread: "threading.Thread", s
     # we read stderr below -- prevents a half-open-pipe race.
     reader_thread.join(timeout=5)
     stderr_thread.join(timeout=5)
+    if not (reader_thread.is_alive() or stderr_thread.is_alive()):
+        return
+    # Something the CLI started still holds a pipe. On POSIX the group outlives its leader and can be ended; the pipe of a reader that is still blocked
+    # is left to it, because closing it here (``Popen.__exit__``) would wait for that reader.
+    if sys.platform != "win32":
+        with contextlib.suppress(OSError, AttributeError):
+            os.killpg(proc.pid, signal.SIGKILL)
+    if reader_thread.is_alive():
+        proc.stdout = None
+    if stderr_thread.is_alive():
+        proc.stderr = None
 
 
 def _stream_one_call(
@@ -693,9 +722,9 @@ def _stream_one_call(
     stream handling is long enough that leaving it under the context manager would put the
     function straight back over the C901 ceiling the carve just brought it under.
     """
-    _write_prompt(proc, prompt)
     line_q, reader_thread = _start_stdout_reader(proc)
     stderr_chunks, stderr_thread = _start_stderr_reader(proc)
+    write_failures, writer_thread = _start_prompt_writer(proc, prompt)
 
     # The _reader thread is the SOLE consumer of stdout. Do NOT
     # call proc.communicate() here -- it would race the reader on
@@ -706,6 +735,10 @@ def _stream_one_call(
         result_text, error_text, timed_out, result_event = _consume_cli_stream(line_q, timeout, cancel_evt)
     finally:
         _reap_process(proc, reader_thread, stderr_thread)
+        writer_thread.join(timeout=5)
+
+    if write_failures:
+        raise write_failures[0]
 
     stderr_data = "".join(stderr_chunks)[-2000:]
 
@@ -741,9 +774,11 @@ _RESET_TIME_PATTERN = re.compile(
     r"(?P<hour>\d{1,2})\s*(?::(?P<min>\d{2}))?\s*(?P<ampm>am|pm)?\b",
     re.IGNORECASE,
 )
-_TIMEZONE_PATTERN = re.compile(
-    r"\(([A-Za-z]+/[A-Za-z_]+)\)",
-)
+_TIMEZONE_PATTERN = re.compile(r"\(([A-Za-z][A-Za-z0-9_+\-]*(?:/[A-Za-z0-9_+\-]+)*)\)")
+#: How long after a named reset time a message about it still means "that limit has just been lifted".
+_JUST_PASSED = timedelta(hours=1)
+#: A dated reset further back than this means the date of next year.
+_NEXT_YEAR_AFTER = timedelta(days=60)
 
 
 def _parse_reset_wait_seconds(error_text: str) -> int | None:
@@ -765,11 +800,14 @@ def _parse_reset_wait_seconds(error_text: str) -> int | None:
         if reset_time is None:
             return None
     else:
+        if hour > 23 or minute > 59:
+            return None
         reset_time = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
-        if reset_time <= now:
+        if reset_time <= now - _JUST_PASSED:
             reset_time += timedelta(days=1)
 
-    wait = (reset_time - now).total_seconds() + 60
+    # A reset that has only just passed is already done: wait the margin, not until the same time tomorrow or next year.
+    wait = max((reset_time - now).total_seconds(), 0.0) + 60
     return int(wait)
 
 
@@ -790,15 +828,18 @@ def _zoneinfo_module() -> Any:
 
 
 def _reset_timezone(error_text: str) -> Any:
-    """The ``zoneinfo`` zone named in the error text, or None when absent or unloadable."""
-    tz_match = _TIMEZONE_PATTERN.search(error_text)
-    if not tz_match:
-        return None
-    try:
-        return _zoneinfo_module().ZoneInfo(tz_match.group(1))
-    except (ImportError, KeyError):
-        logger.debug("Could not load timezone %s, using local time", tz_match.group(1))
-        return None
+    """The zone named in parentheses in the error text, or None when there is none that can be loaded."""
+    names = _TIMEZONE_PATTERN.findall(error_text)
+    for name in names:
+        if name.upper() in ("UTC", "GMT"):
+            return timezone.utc  # needs no time zone database
+        try:
+            return _zoneinfo_module().ZoneInfo(name)
+        except (ImportError, KeyError, ValueError, OSError):
+            logger.debug("Could not load timezone %s", name)
+    if names:
+        logger.warning("None of %s in the rate-limit message is a known time zone; reading its reset time as local time", names)
+    return None
 
 
 def _absolute_reset_time(now: datetime, hour: int, minute: int, month_str: str, day_str: str) -> Optional[datetime]:
@@ -813,7 +854,7 @@ def _absolute_reset_time(now: datetime, hour: int, minute: int, month_str: str, 
         reset_time = now.replace(
             month=month, day=day, hour=hour, minute=minute, second=0, microsecond=0,
         )
-        if reset_time <= now:
+        if reset_time <= now - _NEXT_YEAR_AFTER:
             reset_time = reset_time.replace(year=now.year + 1)
     except ValueError:
         # An impossible date ("resets Feb 30", or Feb 29 rolled into a non-leap year) must not
