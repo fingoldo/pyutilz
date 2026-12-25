@@ -356,8 +356,8 @@ def _collection_source(value: Any) -> Optional[str]:
         return f"({', '.join(map(str, parts))}{',' if len(parts) == 1 else ''})"
     inner = "{" + ", ".join(sorted(map(str, parts))) + "}" if parts else ""
     return (
-        f"frozenset({inner})" if type(value) is frozenset else inner or "set()"
-    )  # exact-type-ok: the source must give the same type, a subclass would come back as its base
+        f"frozenset({inner})" if type(value) is frozenset else inner or "set()"  # exact-type-ok: the source must give the same type, a subclass would come back as its base
+    )
 
 
 def render_model_source(

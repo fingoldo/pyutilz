@@ -306,7 +306,7 @@ class MessageBatchesMixin:
         raise_with_text(exc, text + _where_the_answers_are(earlier), {"batch_ids": [*earlier]})
 
     @lazy_retry(retry_if(_can_be_made_again))
-    async def _make_batch(self, fields: dict[str, dict[str, Any]], *, until: float | None) -> str:
+    async def _make_batch(self, fields: dict[str, dict[str, Any]], *, until: float | None) -> str:  # unused-ok: lazy_retry reads until from the call
         """Ask for the batch, again only when the API has not taken it, and not after ``until``, which ``lazy_retry`` looks at."""
         requests: list[Any] = [{"custom_id": custom_id, "params": params} for custom_id, params in fields.items()]
         making = self.client.messages.batches.create(requests=requests, extra_headers=version_headers(*fields.values()), timeout=self._long_timeout)
@@ -382,7 +382,7 @@ class MessageBatchesMixin:
             raise_with_text(exc, text + again + _where_the_answers_are(made[:-1]), {"batch_ids": [*made]})
 
     @lazy_retry(retry_if(may_pass))
-    async def _read_results(self, batch_id: str, *, until: float | None) -> list[dict[str, Any]]:
+    async def _read_results(self, batch_id: str, *, until: float | None) -> list[dict[str, Any]]:  # unused-ok: lazy_retry reads until from the call
         """All results of a batch that has ended. When the connection breaks in the middle, they are read once more from the start, but not after ``until``,
         which ``lazy_retry`` looks at."""
         try:

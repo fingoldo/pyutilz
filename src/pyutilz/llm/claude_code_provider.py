@@ -192,7 +192,7 @@ try:
         _sc.SubprocessCLITransport._read_messages_impl = _patched_read_messages  # type: ignore[method-assign]
 
         # -- PATCH 5: the same executable as the CLI backend (never one of the current directory), and its whole process tree ended --
-        _sc.SubprocessCLITransport._find_cli = lambda self: _find_claude_executable()  # type: ignore[method-assign]
+        _sc.SubprocessCLITransport._find_cli = lambda self: _find_claude_executable()  # type: ignore[method-assign]  # unused-ok: replaces a method
         _orig_close = _sc.SubprocessCLITransport.close
 
         async def _patched_close(self):

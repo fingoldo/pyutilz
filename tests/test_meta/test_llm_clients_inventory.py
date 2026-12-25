@@ -21,7 +21,7 @@ _CLIENTS = frozenset({"Client", "AsyncClient", "AsyncAnthropic", "Anthropic", "O
 _SENDERS = frozenset({"get", "post", "put", "patch", "delete", "head", "request", "stream"})
 _LIBRARIES = frozenset({"httpx", "httpx2", "requests", "aiohttp"})
 #: Makes a client without being one that answers: a count of tokens, whose failure gives an estimate.
-_ONLY_COUNTS = "claude_code_provider"
+_ONLY_COUNTS = "_claude_code_account"
 
 
 def _makes_a_client(source: str) -> bool:

@@ -193,6 +193,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Removed the unused llm._messages.images_on_disk; pip installs time out after an hour; a failed taskkill and unreadable stale prompt files are logged.
 - Claude Code: rate-limit reset times in any zone and just passed, no pause after the last attempt, correct cache-miss count, private prompt folder, taskkill by full path
 - Claude Code: images are refused instead of answered unseen; a call is bounded by timeout on both backends, including a child that never reads its prompt
 - `ClaudeCodeProvider`: every prompt reached the model with a line holding `-` in front of it, because the CLI takes that argument as text and not as "read stdin". When stdin arrived empty, the model answered the dash; now the CLI refuses such a call.

@@ -567,7 +567,7 @@ exclude = [".git", "__pycache__", "build", "dist"]
 # has intentional non-ASCII prose), and that exemption also covered genuinely INVISIBLE
 # characters, which are never legitimate -- a U+200B inside a test docstring went unseen by
 # every gate. These five are the false-positive-free subset of that problem.
-extend-select = ["B006", "RET503", "PLE2510", "PLE2512", "PLE2513", "PLE2514", "PLE2515", "TC004", "PLR1704", "PLW1510"]
+extend-select = ["B006", "RET503", "PLE2510", "PLE2512", "PLE2513", "PLE2514", "PLE2515", "TC004", "PLR1704", "PLW1510", "S607"]
 
 # Measured 2026-07-09 when C90 was newly added via the shared base (pyutilz had never selected
 # it before): default threshold=10 flags 68 functions, median complexity among those 15, mean

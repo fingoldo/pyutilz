@@ -89,21 +89,21 @@ def params_of(args: ast.arguments) -> Set[str]:
     return {a.arg for a in every}
 
 
-def called_name(func: ast.AST) -> str:
+def called_name(node: ast.AST) -> str:
     """The last part of the name of what is called: ``run`` for ``run``, ``a.run`` and ``a.b().run``; empty when it has none."""
-    if isinstance(func, ast.Name):
-        return func.id
-    return func.attr if isinstance(func, ast.Attribute) else ""
+    if isinstance(node, ast.Name):
+        return node.id
+    return node.attr if isinstance(node, ast.Attribute) else ""
 
 
-def swallows_by_name(expr: ast.expr) -> bool:
+def swallows_by_name(node: ast.expr) -> bool:
     """Whether a context manager is one of the known ones that end an exception (``contextlib.suppress``, ``pytest.raises``)."""
-    return isinstance(expr, ast.Call) and called_name(expr.func) in _SWALLOWING
+    return isinstance(node, ast.Call) and called_name(node.func) in _SWALLOWING
 
 
-def is_type_checking(test: ast.expr) -> bool:
+def is_type_checking(node: ast.expr) -> bool:
     """Whether a condition is ``TYPE_CHECKING``, which is false whenever the program runs."""
-    return called_name(test) == "TYPE_CHECKING"
+    return called_name(node) == "TYPE_CHECKING"
 
 
 def has_lazy_annotations(tree: ast.Module) -> bool:
@@ -621,11 +621,11 @@ class Flow(ast.NodeVisitor):
             self.visit(node.value)
         self._jump("return")
 
-    def visit_Break(self, node: ast.Break) -> None:
+    def visit_Break(self, node: ast.Break) -> None:  # unused-ok: the visitor interface passes the node
         """Behind the loop."""
         self._jump("break")
 
-    def visit_Continue(self, node: ast.Continue) -> None:
+    def visit_Continue(self, node: ast.Continue) -> None:  # unused-ok: the visitor interface passes the node
         """To the next pass of the loop."""
         self._jump("continue")
 
@@ -651,7 +651,7 @@ class Flow(ast.NodeVisitor):
         if annotation is None:
             return
         quoted: List[ast.AST] = []
-        literal = {id(n) for s in ast.walk(annotation) if isinstance(s, ast.Subscript) and called_name(s.value) == "Literal" for n in ast.walk(s.slice)}
+        literal = {id(n) for s in ast.walk(annotation) if isinstance(s, ast.Subscript) and called_name(s.value) == "Literal" for n in ast.walk(s)}
         for part in ast.walk(annotation):
             if isinstance(part, ast.Constant) and isinstance(part.value, str) and id(part) not in literal:
                 try:

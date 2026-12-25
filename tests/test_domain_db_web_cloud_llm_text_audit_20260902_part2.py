@@ -500,6 +500,7 @@ def test_f40_min_morpheme_length_above_one_does_not_crash(monkeypatch):
     """FIRSTLETTER_CAPITAL/ALLLETTERS_CAPITAL were assigned only inside the `j == 1` branch, so
     starting the loop at j=2 raised NameError on the first word."""
     nltk = pytest.importorskip("nltk")
+    pytest.importorskip("spacy")
     require_spacy_model()
     from pyutilz.text.tokenizers import AdvancedTokenizer
 
@@ -515,6 +516,7 @@ def test_f63_capitalization_flags_describe_the_word_not_the_offset(monkeypatch):
     """Both flags were recomputed at every start offset, so "aBCDE" -- neither capitalized nor
     all-caps -- contributed to both counters."""
     nltk = pytest.importorskip("nltk")
+    pytest.importorskip("spacy")
     require_spacy_model()
     from pyutilz.text.tokenizers import AdvancedTokenizer
 

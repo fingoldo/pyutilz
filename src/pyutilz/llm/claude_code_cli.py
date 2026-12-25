@@ -525,8 +525,8 @@ def _kill_process_tree(proc: "subprocess.Popen") -> None:
                 check=False,
                 timeout=10,
             )
-        except (OSError, subprocess.SubprocessError):
-            pass
+        except (OSError, subprocess.SubprocessError) as exc:
+            logger.warning("taskkill of the CLI process tree %s failed: %s", proc.pid, exc)
     else:
         try:
             os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
@@ -635,7 +635,7 @@ def _start_prompt_writer(proc: "subprocess.Popen", prompt: str) -> "tuple[list[B
         """Write and close stdin, keeping any failure for the caller."""
         try:
             _write_prompt(proc, prompt)
-        except BaseException as exc:  # handed to the calling thread, which raises it
+        except Exception as exc:  # handed to the calling thread, which raises it
             failures.append(exc)
 
     writer = threading.Thread(target=_writer, daemon=True)

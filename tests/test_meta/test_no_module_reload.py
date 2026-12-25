@@ -58,7 +58,7 @@ _PERMITTED_SYS_MODULES_WRITE_SITES: dict[str, str] = {
     "tests/test_image.py:99": "the restore half of the _stub_pil fixture teardown for pyutilz.core.image -- puts back "
     "the module saved on setup. The PIL modules themselves are restored by _restore_pil, which is a helper call, not "
     "a subscript write.",
-    "tests/test_system_audit_fixes.py:394": "the prefect_helpers fixture's stub install; its "
+    "tests/test_system_audit_fixes.py:396": "the prefect_helpers fixture's stub install; its "
     "finally block pops both the stub key and (when the fixture built it) "
     "pyutilz.system.scheduling.prefect plus the parent-package attribute.",
 }
@@ -136,4 +136,5 @@ def test_permitted_sys_modules_write_sites_still_exist():
 
 def test_no_unpaired_reload_or_sys_modules_drop_in_tests():
     """Every reload / ``sys.modules`` pop or delete in tests has a snapshot restore in its own scope (central gate)."""
-    assert_no_unpaired_reloads(_TESTS_DIR)
+    # moved_code_support only drops the packages it has just written to a temporary folder: there is nothing to restore.
+    assert_no_unpaired_reloads(_TESTS_DIR, stub_only_files=("moved_code_support.py",))

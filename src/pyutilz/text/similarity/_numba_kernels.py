@@ -257,7 +257,7 @@ if HAS_NUMBA:
         return res
 
     @nb.njit(cache=True)
-    def _sentences_similarity_core_sorted(buf, offsets, N_a, N_b, cMinLenTHreshold):
+    def _sentences_similarity_core_sorted(buf, offsets, N_a, N_b, cMinLenTHreshold):  # audit-exempt: near_duplicate_function_body -- a cached numba function cannot take the matcher as an argument
         """Same result as _sentences_similarity_core, but the greedy best-pair matching pass
         uses _greedy_match_sorted (sort-once-then-scan) instead of the O(w_min*N_a*N_b) rescan.
         Only wins for large N — see _SORTED_MATCH_THRESHOLD and the benchmark note above it."""

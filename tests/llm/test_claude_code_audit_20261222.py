@@ -7,7 +7,7 @@ import logging
 import os
 import subprocess
 import sys
-import time
+import threading
 from datetime import datetime, timezone
 
 import pytest
@@ -28,17 +28,18 @@ def test_images_are_refused_and_not_turned_into_paths_the_model_cannot_open():
         asyncio.run(_provider().generate("Describe the chart", images=["data:image/png;base64,iVBORw0KGgo="]))
 
 
-def test_a_child_that_never_reads_a_long_prompt_is_ended_by_the_deadline():
-    started = time.monotonic()
+def test_a_child_that_never_reads_a_long_prompt_is_ended_by_the_deadline(tmp_path):
+    outlived = tmp_path / "outlived"
+    child = "import sys, time; time.sleep(30); open(sys.argv[1], 'w')"
     with pytest.raises(subprocess.TimeoutExpired):
-        cli.run_cli([sys.executable, "-c", "import time; time.sleep(60)"], "x" * 2_000_000, dict(os.environ), os.getcwd(), 2.0, [], __import__("threading").Event())
-    assert time.monotonic() - started < 40
+        cli.run_cli([sys.executable, "-c", child, str(outlived)], "x" * 2_000_000, dict(os.environ), os.getcwd(), 2.0, [], threading.Event())
+    assert not outlived.exists(), "the write of the prompt blocked until the child had finished"
 
 
 def test_a_child_that_exits_before_reading_the_prompt_reports_its_own_stderr():
     with pytest.raises(ClaudeCodeCallError, match="no such option"):
         cli.run_cli(
-            [sys.executable, "-c", "import sys; sys.stderr.write('no such option'); sys.exit(2)"], "x" * 2_000_000, dict(os.environ), os.getcwd(), 30.0, [], __import__("threading").Event()
+            [sys.executable, "-c", "import sys; sys.stderr.write('no such option'); sys.exit(2)"], "x" * 2_000_000, dict(os.environ), os.getcwd(), 30.0, [], threading.Event()
         )
 
 
@@ -129,13 +130,14 @@ def test_a_wait_past_the_deadline_is_a_timeout_and_the_context_is_the_callers():
         return "done"
 
     async def _run():
-        assert await cli.within_deadline(_sets(), 5, "sdk") == "done"
-        assert seen.get() == "yes"
+        result = await cli.within_deadline(_sets(), 5, "sdk")
+        kept = seen.get()
         with pytest.raises(subprocess.TimeoutExpired):
-            await cli.within_deadline(asyncio.sleep(30), 0.05, "sdk")
+            await cli.within_deadline(asyncio.Event().wait(), 0.05, "sdk")
         await asyncio.sleep(0)  # the task is not left cancelled
+        return result, kept
 
-    asyncio.run(_run())
+    assert asyncio.run(_run()) == ("done", "yes")
 
 
 def test_the_sdk_stderr_is_read_from_the_start_and_only_its_end_is_kept():

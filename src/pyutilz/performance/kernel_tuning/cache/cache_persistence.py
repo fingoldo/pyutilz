@@ -436,12 +436,13 @@ class _CachePersistenceMixin(_CacheState):
 
     def _lazy_layout_ok(self) -> bool:
         """True when a per-kernel read sees the whole cache: no legacy monolith and only hashed kernel directories."""
-        if self._lazy_layout is None:
-            ok = not os.path.isfile(cache_path())
-            if ok and self._path is not None and os.path.isdir(self._path):
-                ok = all(_HASHED_KERNEL_DIR.search(d.name) for d in os.scandir(self._path) if d.is_dir())
-            self._lazy_layout = ok
-        return bool(self._lazy_layout)
+        with self._lock:
+            if self._lazy_layout is None:
+                ok = not os.path.isfile(cache_path())
+                if ok and self._path is not None and os.path.isdir(self._path):
+                    ok = all(_HASHED_KERNEL_DIR.search(d.name) for d in os.scandir(self._path) if d.is_dir())
+                self._lazy_layout = ok
+            return bool(self._lazy_layout)
 
     def _ensure_loaded(self) -> dict:
         """Return the live cache payload (loaded once per process). On

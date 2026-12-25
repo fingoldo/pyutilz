@@ -338,7 +338,7 @@ repos:
       # Moved pre-commit -> pre-push 2026-10-04: whole-project mypy takes minutes; a per-commit hook this slow gets --no-verify.
       - id: mypy-full-blocking
         name: "mypy (whole project, blocking, completion-asserted)"
-        entry: python -m host_gate_lock --label mypy-full --min-headroom-gib 30 -- python -m py_ci_shared.mypy_gate --min-files 194 src/pyutilz
+        entry: python -m host_gate_lock --label mypy-full --min-headroom-gib 30 -- python -m py_ci_shared.mypy_gate --min-files 210 src/pyutilz
         language: system
         types: [python]
         pass_filenames: false

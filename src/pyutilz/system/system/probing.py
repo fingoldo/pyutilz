@@ -883,9 +883,9 @@ def get_gpuutil_gpu_info(attrs: Union[str, list] = "name,memoryTotal,memoryFree,
             # One bad GPU's attribute read must not silently truncate the whole result --
             # compute_total_gpus_ram() sums this list directly, so a partial list would
             # silently undercount capacity with no signal anything was skipped.
-            logger.exception(
+            logger.exception(  # audit-exempt: unthrottled_hot_loop_log -- one per GPU that fails, bounded by the GPU count
                 "get_gpuutil_gpu_info: skipping a GPU after an attribute-read error (%s)", e
-            )  # audit-exempt: unthrottled_hot_loop_log -- one per GPU that fails enumeration, bounded by the GPU count
+            )
 
     if len(devices) < len(gpus):
         logger.warning("get_gpuutil_gpu_info: only %d of %d detected GPU(s) were successfully enumerated", len(devices), len(gpus))

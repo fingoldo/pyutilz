@@ -81,7 +81,7 @@ def _create_lazy_module(real_module_name, proxy_fullname):
 class _AliasSubmodules(importlib.abc.MetaPathFinder, importlib.abc.Loader):
     """``import pyutilz.<alias>.<sub>`` gives the module under its real name: imported under the alias it would run a second time, with its own state."""
 
-    def find_spec(self, fullname, path=None, target=None):
+    def find_spec(self, fullname, path=None, target=None):  # unused-ok: the finder protocol passes path and target
         parts = fullname.split(".")
         if len(parts) < 3 or parts[0] != "pyutilz" or parts[1] not in _MODULE_ALIASES:
             return None

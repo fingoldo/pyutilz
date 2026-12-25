@@ -337,6 +337,7 @@ def test_f62_ordinary_emoji_still_removed() -> None:
 
 def test_f63_single_word_sentence_counts_as_last_word() -> None:
     pytest.importorskip("nltk")
+    pytest.importorskip("spacy")
     require_spacy_model()  # AdvancedTokenizer loads it when it is created
     from pyutilz.text.tokenizers import AdvancedTokenizer
 

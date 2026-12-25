@@ -134,7 +134,7 @@ class _PerDevice(Generic[_T]):
     """A value that depends on the current CUDA device (and on whether the run opted out of the GPU): computed once for each."""
 
     def __init__(self, compute: Callable[[], _T]) -> None:
-        self._cached = lru_cache(maxsize=None)(lambda device: compute())
+        self._cached = lru_cache(maxsize=None)(lambda device: compute())  # unused-ok: the argument is the cache key
         self.__doc__ = compute.__doc__
 
     def __call__(self) -> _T:
@@ -157,11 +157,11 @@ def _cupy_version() -> Optional[str]:
     try:
         return _cupy_version_on_disk()
     except Exception as e:
-        logger.debug("cupy version not readable: %s", e)
+        logger.debug("cupy version not readable: %s", e)  # audit-exempt: broad_except_swallow -- the version only keys a cache; None is the documented "unknown"
         return None
 
 
-@lru_cache(maxsize=None)
+@lru_cache(maxsize=1)
 def _cupy_version_on_disk() -> Optional[str]:
     """Version of the installed cupy, read from its files so cupy is not imported; the installation does not change within a process."""
     try:

@@ -13,13 +13,9 @@ shape.
 from __future__ import annotations
 
 import base64
-import contextlib
 import logging
-import shutil
-import tempfile
 from collections.abc import Container
-from pathlib import Path
-from typing import Any, Iterator
+from typing import Any
 from urllib.parse import unquote_to_bytes
 
 logger = logging.getLogger(__name__)
@@ -197,66 +193,3 @@ def build_gemini_parts(prompt: str, images: "list[str] | None" = None) -> "str |
             parts.append(types.Part.from_bytes(data=image[1], mime_type=image[0]))
     _report_dropped(dropped, len(images), "Gemini")
     return parts if len(parts) > 1 else prompt
-
-
-#: Media types ``images_on_disk`` will write, and the extension each gets.
-_IMAGE_EXTENSIONS: dict[str, str] = {
-    "image/png": "png",
-    "image/jpeg": "jpg",
-    "image/gif": "gif",
-    "image/webp": "webp",
-    "image/bmp": "bmp",
-    "image/tiff": "tiff",
-    "image/svg+xml": "svg",
-    "image/heic": "heic",
-    "image/heif": "heif",
-    "image/avif": "avif",
-}
-
-
-@contextlib.contextmanager
-def images_on_disk(images: list[str] | None) -> Iterator[tuple[str, list[Path]]]:
-    """Write `data:` URIs to temporary files and yield the prompt fragment that points at them.
-
-    The Claude Code CLI is the odd one out among these providers: it accepts a prompt string and
-    nothing else, but the agent behind it can OPEN FILES. So the way to show it a picture is to put
-    the picture somewhere and say where -- which is what a person using the CLI would do.
-
-    Yields ``("", [])`` when there is nothing to show, so the caller's prompt is unchanged. The
-    directory is removed on the way out whether or not the call succeeded: a client's attachment
-    must not be left behind on a failure.
-
-    The caller must keep the block OPEN for the whole request. Closing it around a prompt-building
-    line would delete every picture before the subprocess started.
-    """
-    if not images:
-        yield "", []
-        return
-    directory = Path(tempfile.mkdtemp(prefix="pyutilz_llm_img_"))
-    written: list[Path] = []
-    dropped: list[str] = []
-    try:
-        for index, url in enumerate(images):
-            if not _is_data_uri(url):
-                dropped.append("a reference that cannot be written as a file")
-                continue
-            image = _inline_image(url, _IMAGE_EXTENSIONS, dropped)
-            if image is None:
-                continue
-            # The extension comes from an allowlist, never from the URI. The media type is caller data, and
-            # ``image/x/../../name`` used to become a path that escaped the temp dir and outlived the call.
-            path = directory / f"attachment_{index + 1}.{_IMAGE_EXTENSIONS[image[0]]}"
-            if path.resolve().parent != directory.resolve():  # pragma: no cover - unreachable with allowlisted names
-                raise ValueError(f"refusing to write an attachment outside {directory}")
-            path.write_bytes(image[1])
-            written.append(path)
-        _report_dropped(dropped, len(images), "claude-code")
-        if not written:
-            yield "", []
-            return
-        listing = "\n".join(f"- {p}" for p in written)
-        yield (
-            "\n\nThe following image file(s) accompany this request. READ THEM before answering; " "they are part of the input, not a reference:\n" + listing
-        ), written
-    finally:
-        shutil.rmtree(directory, ignore_errors=True)

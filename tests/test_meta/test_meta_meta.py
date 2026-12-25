@@ -42,6 +42,7 @@ _PERMITTED_PRIVATE_IMPORTS: set[str] = {
     "test_facade_and_exception_root_integrity::pyutilz.llm.factory._PROVIDER_MODULES",
     # The README/docs claim "across N providers"; the registry is what N counts, so the
     # check must read the registry itself rather than a public mirror that could drift with it.
+    "test_llm_clients_inventory::pyutilz.llm.factory._PROVIDER_MODULES",  # the inventory is of the modules the factory can build
     "test_prose_numeric_claims::pyutilz.llm.factory._PROVIDER_MODULES",
     "test_retry_predicate_matches_sdk_hierarchy::pyutilz.llm.gemini_provider._is_retryable_genai_error",
 }

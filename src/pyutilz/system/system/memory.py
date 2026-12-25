@@ -240,9 +240,9 @@ def show_biggest_session_objects(session: dict, N: int = 5, min_size_bytes: int 
         try:
             size = sys.getsizeof(obj)
         except Exception:  # noqa: PERF203 -- per-iteration fault isolation is intentional (skip this object, keep scanning the rest)
-            logger.warning(
+            logger.warning(  # audit-exempt: unthrottled_hot_loop_log -- one per unsizeable object, bounded by distinct failures
                 "stumbled on object of type %s", type(obj)
-            )  # audit-exempt: unthrottled_hot_loop_log -- one diagnostic per unsizeable object type-scan failure, bounded by distinct failures
+            )
             pass
         else:
             if size >= min_size_bytes:

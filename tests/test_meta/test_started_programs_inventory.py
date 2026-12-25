@@ -24,7 +24,7 @@ _START_OTHERWISE = {
     "core/_programs.py": "run_program, through which all others go",
     "core/pythonlib/packages.py": "pip, by the full path of the running interpreter",
     "llm/claude_code_cli.py": "the Claude Code CLI has a look-up of its own, which knows the folders of its installers",
-    "llm/claude_code_provider.py": "asks the CLI that claude_code_cli found",
+    "llm/_claude_code_account.py": "asks the CLI that claude_code_cli found",
 }
 
 

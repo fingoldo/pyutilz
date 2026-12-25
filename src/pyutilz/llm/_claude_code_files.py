@@ -26,7 +26,7 @@ def _private_prompt_dir() -> str:
     prompt the CLI reads.
     """
     directory = os.path.join(tempfile.gettempdir(), f"pyutilz-claude-system-{getpass.getuser()}")
-    os.makedirs(directory, mode=0o700, exist_ok=True)
+    os.makedirs(directory, mode=0o700, exist_ok=True)  # audit-exempt: uncached_constant_cost_probe -- the temporary directory can be cleaned between calls
     getuid = getattr(os, "getuid", None)
     if getuid is None:  # Windows: the temporary directory is per user
         return directory
@@ -40,11 +40,16 @@ def _private_prompt_dir() -> str:
 def _remove_stale_prompts(directory: str, keep: str) -> None:
     """Delete the files of ``directory`` not used for ``_STALE_PROMPT_SECONDS``, so one prompt per item of a long run does not pile up."""
     limit = time.time() - _STALE_PROMPT_SECONDS
-    with contextlib.suppress(OSError), os.scandir(directory) as entries:
-        for entry in entries:
-            with contextlib.suppress(OSError):
-                if entry.path != keep and entry.is_file(follow_symlinks=False) and entry.stat(follow_symlinks=False).st_mtime < limit:
-                    os.remove(entry.path)
+    try:
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                try:
+                    if entry.path != keep and entry.is_file(follow_symlinks=False) and entry.stat(follow_symlinks=False).st_mtime < limit:
+                        os.remove(entry.path)
+                except OSError as exc:  # noqa: PERF203 -- one file that cannot be removed must not stop the others
+                    logger.debug("stale prompt file %s not removed: %s", entry.name, exc)
+    except OSError as exc:
+        logger.debug("cannot list %s for stale prompt files: %s", directory, exc)
 
 
 def cached_system_prompt_file(system: str) -> str:
