@@ -61,7 +61,7 @@ def fake_backends(monkeypatch):
 
         return run
 
-    def parquet(df, temp_folder, nrepeats):
+    def parquet(df, temp_folder, nrepeats, **kwargs):
         rows.append(("parquet", temp_folder, df, nrepeats))
         base = 100.0
         return pd.DataFrame([["parquet-row"] + [base + j if j % 2 == 0 else 0.5 for j in range(8)]], columns=PARQUET_COLUMNS)
@@ -207,7 +207,7 @@ class TestMeasureArithmetic:
 
     def test_sizes_are_megabytes_of_the_file_and_of_the_read_back_frame(self, frame, tmp_path, monkeypatch):
         monkeypatch.setattr(benchmarks, "getsize", lambda path: 3 * 1024**2)
-        monkeypatch.setattr(benchmarks, "get_df_memory_consumption", lambda df: 2 * 1024**2)
+        monkeypatch.setattr(benchmarks, "get_df_memory_consumption", lambda df, **kwargs: 2 * 1024**2)
         _, _, read_sizes, write_sizes = benchmarks.measure_read_write_performance(frame, str(tmp_path / "f.csv"), "read_csv", {}, "to_csv", {"index": False}, 1)
         assert write_sizes[0] == 3.0
         assert read_sizes[0] == 2.0
@@ -298,7 +298,7 @@ class TestFullBenchmarkWiring:
         assert "csv-row" in out.index
 
     def test_a_failing_parquet_run_is_logged_and_the_other_formats_remain(self, frame, fake_backends, monkeypatch, caplog):
-        def boom(df, temp_folder, nrepeats):
+        def boom(df, temp_folder, nrepeats, **kwargs):
             raise RuntimeError("parquet broke")
 
         monkeypatch.setattr(facade, "benchmark_dataframe_parquet_compression", boom)

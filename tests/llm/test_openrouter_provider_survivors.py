@@ -28,10 +28,10 @@ def warmers(monkeypatch):
 
     seen = {"catalogue": 0, "endpoint": []}
 
-    async def fake_catalogue():
+    async def fake_catalogue(**kwargs):
         seen["catalogue"] += 1
 
-    def fake_endpoint(model_id):
+    def fake_endpoint(model_id, **kwargs):
         seen["endpoint"].append(model_id)
 
     monkeypatch.setattr(prov, "_ensure_catalogue_warm_async", fake_catalogue)
@@ -51,7 +51,7 @@ def test_async_prepare_warms_the_catalogue_then_the_endpoint_cache_for_this_mode
 def test_a_failing_endpoint_warm_up_is_swallowed_and_logged_at_debug(monkeypatch, warmers, caplog):
     from pyutilz.llm.openrouter_provider import _endpoint_prices
 
-    def boom(model_id):
+    def boom(model_id, **kwargs):
         raise RuntimeError("cache down")
 
     monkeypatch.setattr(_endpoint_prices, "warm_endpoint_cache", boom)
@@ -102,14 +102,14 @@ def catalogue(monkeypatch):
     from pyutilz.llm.openrouter_provider import _provider as prov
 
     entries: dict = {}
-    monkeypatch.setattr(prov, "_fetch_models_catalogue", lambda: entries)
+    monkeypatch.setattr(prov, "_fetch_models_catalogue", lambda **kwargs: entries)
     return entries
 
 
 def test_a_catalogue_fetch_failure_assumes_json_mode_and_logs_at_debug(monkeypatch, caplog):
     from pyutilz.llm.openrouter_provider import _provider as prov
 
-    def boom():
+    def boom(**kwargs):
         raise RuntimeError("boom")
 
     monkeypatch.setattr(prov, "_fetch_models_catalogue", boom)
@@ -147,7 +147,7 @@ def test_a_non_list_supported_parameters_field_means_json_mode_is_assumed(catalo
 def test_a_strict_schema_catalogue_failure_is_refused_and_warned(monkeypatch, caplog):
     from pyutilz.llm.openrouter_provider import _provider as prov
 
-    def boom():
+    def boom(**kwargs):
         raise RuntimeError("boom")
 
     monkeypatch.setattr(prov, "_fetch_models_catalogue", boom)

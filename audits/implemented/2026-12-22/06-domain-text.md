@@ -98,7 +98,7 @@ Verification pass: 21 of the 22 auditor findings are CONFIRMED and TEXT-18 is RE
 
 ### TEXT-11 (P2) normalize_sentence never removes abbreviations that contain "-", "." or lowercase letters - src/pyutilz/text/similarity/basics.py:90-105
 
-- **Disposition**: RESOLVED - fixed in d4062f1: the term is normalized like the sentence (tests/test_similarity.py::TestAbbreviationsAreWrittenLikeTheSentence)
+- **Disposition**: RESOLVED - fixed in d4062f1: the term is normalized like the sentence (tests/test_similarity_coverage.py::TestAbbreviationsAreWrittenLikeTheSentence)
 - **Verification**: CONFIRMED - reproduced for all three inputs. Also `FC BAYERN FC` with `FC` keeps one of the two (`['BAYERN', 'FC']`).
 - **Problem**: The symbol replacement loop (lines 90-91) replaces ".", ",", "/", "-" with a space before the sentence is uppercased, and line 103 tests `term in sentence` against the uppercased, symbol-free text. An abbreviation such as "F.C." or "AL-" can therefore never match, and a lowercase abbreviation such as "fc" never matches an uppercased sentence. The docstring example (lines 81-85) lists "AL-" as a term, so the documented usage silently does nothing.
 - **Failure scenario**: Observed with `normalize_sentence("F.C. BAYERN", abbreviations=["F.C."])` the output is `['F', 'C', 'BAYERN']` (the club suffix stays), `normalize_sentence("AL-NASSR CLUB", abbreviations=["AL-"])` returns `['AL', 'NASSR', 'CLUB']`, and `normalize_sentence("BAYERN FC", abbreviations=["fc"])` returns `['BAYERN', 'FC']`. Team-name matching then scores these names as unrelated.
@@ -106,7 +106,7 @@ Verification pass: 21 of the 22 auditor findings are CONFIRMED and TEXT-18 is RE
 
 ### TEXT-12 (P2) The pure-Python similarity path crashes with a misleading TypeError when jellyfish is absent - src/pyutilz/text/similarity/_common.py:20-24, sentences.py:62
 
-- **Disposition**: RESOLVED - fixed in d4062f1: the distance works without jellyfish (tests/test_similarity.py::TestCodePointsAndComposedForms)
+- **Disposition**: RESOLVED - fixed in d4062f1: the distance works without jellyfish (tests/test_similarity_coverage.py::TestCodePointsAndComposedForms)
 - **Verification**: CONFIRMED - by reading, and the auditor's repro matches the code: _common.py binds None on ImportError and sentences.py calls it at lines 30 and 62 without a check. The pure-Python fallback must count codepoints like the numba kernel, see TEXT-33.
 - **Problem**: jellyfish is in the optional [nlp] extra (pyproject.toml line 239). When the import fails, _common.py sets `levenshtein_distance = None` (line 24), and sentences.py calls it unguarded in `_word_pair_similarity` (line 62). The numba kernels compute Levenshtein themselves, so with numba installed the numba path works while the pure-Python reference does not, which is an environment-dependent result. The comment on line 23 says "absent in a core-only install" but nothing tells the caller why the call fails.
 - **Failure scenario**: Reproduced by setting the module binding to None as the failed import leaves it: `sentences_similarity(["abc"], ["abd"])` raises `TypeError: 'NoneType' object is not callable`. A core-only user gets this error from the public similarity function and no hint that the [nlp] extra is needed. <!-- codespell:ignore -->
@@ -274,7 +274,7 @@ Verification pass: 21 of the 22 auditor findings are CONFIRMED and TEXT-18 is RE
 
 ### TEXT-33 (P2) Pure-Python and numba similarity still differ for combining marks without a composed form - src/pyutilz/text/similarity/_common.py:83
 
-- **Disposition**: RESOLVED - fixed in d4062f1: both paths count code points (tests/test_similarity.py::TestCodePointsAndComposedForms)
+- **Disposition**: RESOLVED - fixed in d4062f1: both paths count code points (tests/test_similarity_coverage.py::TestCodePointsAndComposedForms)
 - **Verification**: CONFIRMED - a Thai pair scored 0.4167 in the pure path and 0.5833 with numba, an emoji ZWJ pair 0.625 and 0.5; a Hindi pair and q with a tilde agreed. (found by the verifier)
 - **Problem**: The fix for 2026-09-03 F06 normalises both sides to NFC, so that letter and mark become one codepoint. Many sequences have no composed form (Thai vowels and tones, Indic signs, ZWJ sequences). For these jellyfish still counts clusters and the kernel counts codepoints. The docstring says that NFC makes the two paths see identical strings; the strings are the same, the metric is not.
 - **Failure scenario**: The ranking and the accept or reject decision at a similarity threshold depend on whether numba is installed, for Thai, Indic or emoji text.

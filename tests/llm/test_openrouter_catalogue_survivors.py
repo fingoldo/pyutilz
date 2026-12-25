@@ -192,13 +192,13 @@ class TestEnsureWarm:
         monkeypatch.setattr(pkg, "_MODELS_CATALOGUE", {})
         monkeypatch.setattr(pkg, "_MODELS_CATALOGUE_FETCHED_AT", 999.0)
         seen = []
-        monkeypatch.setattr(cat, "_fetch_models_catalogue", lambda timeout=10.0: seen.append(timeout) or {})
+        monkeypatch.setattr(cat, "_fetch_models_catalogue", lambda timeout=10.0, **kwargs: seen.append(timeout) or {})
         asyncio.run(cat._ensure_catalogue_warm_async())
         assert seen == []
 
     def test_the_default_timeout_is_ten_seconds(self, monkeypatch):
         seen = []
-        monkeypatch.setattr(cat, "_fetch_models_catalogue", lambda timeout=10.0: seen.append(timeout) or {})
+        monkeypatch.setattr(cat, "_fetch_models_catalogue", lambda timeout=10.0, **kwargs: seen.append(timeout) or {})
         asyncio.run(cat._ensure_catalogue_warm_async())
         assert seen == [10.0]
 
@@ -251,7 +251,7 @@ class TestEnsureWarm:
 
         # asyncio.to_thread is absent on 3.8; the fake keeps the 3.9+ branch under test on that interpreter.
         monkeypatch.setattr(cat.asyncio, "to_thread", fake_to_thread, raising=False)
-        monkeypatch.setattr(cat, "_fetch_models_catalogue", lambda timeout=10.0: seen.append(timeout) or {})
+        monkeypatch.setattr(cat, "_fetch_models_catalogue", lambda timeout=10.0, **kwargs: seen.append(timeout) or {})
         asyncio.run(cat._ensure_catalogue_warm_async(timeout=3.0))
         assert seen == [3.0]
 
@@ -267,7 +267,7 @@ class TestEnsureWarm:
                 return func(*args)
 
             monkeypatch.setattr(loop, "run_in_executor", fake_exec)
-            monkeypatch.setattr(cat, "_fetch_models_catalogue", lambda timeout=10.0: {})
+            monkeypatch.setattr(cat, "_fetch_models_catalogue", lambda timeout=10.0, **kwargs: {})
             await cat._ensure_catalogue_warm_async(timeout=2.0)
 
         asyncio.run(run())

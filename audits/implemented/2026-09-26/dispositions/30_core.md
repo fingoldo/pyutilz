@@ -8,7 +8,7 @@ files other agents are editing concurrently (`_claude_models`, `openrouter_provi
 ### CORE-1
 **Disposition:** RESOLVED -- `images_on_disk` now takes the extension from an allowlist (`_IMAGE_EXTENSIONS`, `src/pyutilz/llm/_messages.py:165`,
 used at `:215`). An unknown subtype is dropped and counted in the one warning. A `resolve().parent` assertion guards the write, and the
-`finally: rmtree` cleanup is unchanged. Tests: `TestImagesOnDiskTraversal` (the traversal URI writes nothing outside the temp dir, fixed
+`finally: rmtree` cleanup is unchanged. Tests: TestImagesOnDiskTraversal (removed 2026-12-25 with the unused images_on_disk) (the traversal URI writes nothing outside the temp dir, fixed
 extensions, unknown subtype dropped, dir removed when the body raises).
 
 ### CORE-2

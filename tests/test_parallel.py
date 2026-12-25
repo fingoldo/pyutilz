@@ -409,7 +409,7 @@ class TestSplitArrayDistributeAndCpu:
     def test_a_non_positive_worker_count_means_the_physical_core_count(self, monkeypatch):
         from pyutilz.system import parallel
 
-        monkeypatch.setattr(parallel, "cpu_count_physical", lambda: 2)
+        monkeypatch.setattr(parallel, "cpu_count_physical", lambda **kwargs: 2)
         values, _indices = parallel.distribute_work([1, 2, 3], n_jobs=0)
         assert len(values) == 2
 
@@ -457,13 +457,13 @@ class TestParallelDispatch:
 
     def test_a_non_positive_worker_count_becomes_the_physical_cores_by_default(self, monkeypatch):
         parallel, made = self._joblib(monkeypatch)
-        monkeypatch.setattr(parallel, "cpu_count_physical", lambda: 3)
+        monkeypatch.setattr(parallel, "cpu_count_physical", lambda **kwargs: 3)
         parallel.parallel_run(["a"], n_jobs=0)
         assert made[0].kwargs["n_jobs"] == 3
 
     def test_a_non_positive_worker_count_is_kept_when_real_cores_are_not_preferred(self, monkeypatch):
         parallel, made = self._joblib(monkeypatch)
-        monkeypatch.setattr(parallel, "cpu_count_physical", lambda: 3)
+        monkeypatch.setattr(parallel, "cpu_count_physical", lambda **kwargs: 3)
         parallel.parallel_run(["a"], n_jobs=0, prefer_real_cores=False)
         assert made[0].kwargs["n_jobs"] == 0
 
@@ -717,7 +717,7 @@ class TestBoundariesDefaultsAndLogs:
     def test_a_single_worker_takes_everything_even_when_the_core_count_is_larger(self, monkeypatch):
         from pyutilz.system import parallel
 
-        monkeypatch.setattr(parallel, "cpu_count_physical", lambda: 4)
+        monkeypatch.setattr(parallel, "cpu_count_physical", lambda **kwargs: 4)
         values, _indices = parallel.distribute_work([1, 2, 3], n_jobs=1)
         assert len(values) == 1
 
@@ -763,7 +763,7 @@ class TestBoundariesDefaultsAndLogs:
                 return list(jobs)
 
         monkeypatch.setattr(parallel, "Parallel", _FakeParallel)
-        monkeypatch.setattr(parallel, "cpu_count_physical", lambda: 3)
+        monkeypatch.setattr(parallel, "cpu_count_physical", lambda **kwargs: 3)
         parallel.parallel_run(["a"], n_jobs=1)
         assert made[0].kwargs["n_jobs"] == 1
 

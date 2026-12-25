@@ -132,7 +132,7 @@ class TestSession:
         results: list = []
         made: list = []
 
-        def login() -> bool:
+        def login(**kwargs) -> bool:
             made.append(True)
             result = results.pop(0) if len(results) > 1 else results[0]
             if isinstance(result, Exception):

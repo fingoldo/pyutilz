@@ -46,7 +46,7 @@ def pooled(monkeypatch):
     conn.closed = 0
 
     released: list = []
-    monkeypatch.setattr(psycopg2_pool, "get_connection", lambda dsn, pool_max=8: conn)
+    monkeypatch.setattr(psycopg2_pool, "get_connection", lambda dsn, pool_max=8, **kwargs: conn)
     monkeypatch.setattr(psycopg2_pool, "release_connection", lambda c: released.append(c))
     conn._cursor = cursor
     conn._released = released

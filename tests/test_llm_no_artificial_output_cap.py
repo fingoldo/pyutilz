@@ -79,7 +79,7 @@ def test_a_provider_with_a_catalogue_ceiling_sends_that_ceiling(monkeypatch: pyt
     from pyutilz.llm.openrouter_provider import _catalogue as _catalogue_module
 
     catalogue = {"acme/not-in-static-table": {"top_provider": {"max_completion_tokens": 12345}}}
-    monkeypatch.setattr(_catalogue_module, "_fetch_models_catalogue", lambda: catalogue)
+    monkeypatch.setattr(_catalogue_module, "_fetch_models_catalogue", lambda **kwargs: catalogue)
     p = _openrouter()
     p.model_name = "acme/not-in-static-table"
     assert p.max_output_tokens == 12345

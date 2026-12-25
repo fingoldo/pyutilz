@@ -342,7 +342,7 @@ class TestNodeIp:
 
         lookups: list = []
 
-        def slow_lookup():
+        def slow_lookup(**kwargs):
             """Long enough for the other callers to arrive."""
             lookups.append(1)
             time.sleep(0.2)  # wallclock-ok: holds the first caller while the other threads arrive
@@ -363,7 +363,7 @@ class TestNodeIp:
 
         lookups: list = []
 
-        def failing_lookup():
+        def failing_lookup(**kwargs):
             """No network."""
             lookups.append(1)
             raise OSError("no route")

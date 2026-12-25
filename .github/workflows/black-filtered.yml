@@ -23,7 +23,7 @@ permissions:
 # workflow, script now lives in the shared py_ci_shared package instead of scripts/ here.
 jobs:
   black:
-    uses: fingoldo/py-ci-shared/.github/workflows/black-filtered.yml@9c77ed4b3ee22964bf377d6547c46992d91a29be  # v1.23.27  # pragma: allowlist secret
+    uses: fingoldo/py-ci-shared/.github/workflows/black-filtered.yml@c152f59f157aaef27bbc8e9a66b68787f55dce50  # v1.23.31  # pragma: allowlist secret
     with:
-      py-ci-shared-ref: 9c77ed4b3ee22964bf377d6547c46992d91a29be  # v1.23.27  # pragma: allowlist secret
+      py-ci-shared-ref: c152f59f157aaef27bbc8e9a66b68787f55dce50  # v1.23.31  # pragma: allowlist secret
       check-path: "."

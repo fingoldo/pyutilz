@@ -45,7 +45,7 @@ def test_a_patch_reaches_the_helpers_and_is_taken_back():
 
 def test_a_patched_function_stays_a_matter_of_the_package():
     """Other modules reach ``get_external_ip`` through the package, and tests replace it there."""
-    with mock.patch.object(package, "get_external_ip", lambda: "203.0.113.7"):
+    with mock.patch.object(package, "get_external_ip", lambda *a, **kw: "203.0.113.7"):
         assert package.get_external_ip() == "203.0.113.7"
         assert web.get_external_ip is not package.get_external_ip
 

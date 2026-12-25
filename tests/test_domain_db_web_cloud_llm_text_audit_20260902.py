@@ -234,7 +234,7 @@ def test_f43_returning_none_on_insert_emits_no_returning_clause(recorded_execute
 def test_f19_auto_commit_false_is_warned_about(monkeypatch, caplog):
     """The connection runs in autocommit; a caller batching under auto_commit=False has no
     transaction and no rollback, and used to get no signal at all."""
-    monkeypatch.setattr(dbmod, "get_cursor", lambda **kw: Mock(description=None))
+    monkeypatch.setattr(dbmod, "get_cursor", lambda *args, **kw: Mock(description=None))
     with caplog.at_level("WARNING"):
         dbmod.basic_db_execute("execute", "select 1", auto_commit=False)
     assert any("auto_commit" in r.getMessage() for r in caplog.records)
@@ -320,7 +320,7 @@ def test_f05_random_port_is_rerolled_every_iteration(monkeypatch):
     seen = []
     real_make = webmod.make_proxies_dict
 
-    def spy(user, pwd, server, port, ptype):
+    def spy(user, pwd, server, port, ptype, **kwargs):
         seen.append(port)
         return real_make(user, pwd, server, port, ptype)
 
@@ -353,7 +353,7 @@ def test_f05_explicit_port_is_still_honoured_every_iteration(monkeypatch):
     real_make = webmod.make_proxies_dict
     monkeypatch.setattr(
         webmod, "make_proxies_dict",
-        lambda u, p, s, port, t: (seen.append(port), real_make(u, p, s, port, t))[1],
+        lambda u, p, s, port, t, **kwargs: (seen.append(port), real_make(u, p, s, port, t))[1],
     )
     webmod.get_new_smartproxy("u", "p", "host", 20001, 37960, proxy_port=31337)
     assert seen == [31337]

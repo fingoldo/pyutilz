@@ -230,7 +230,7 @@ class TestStreamOneCall:
         monkeypatch.setattr(cli, "_start_stderr_reader", lambda proc: (chunks, s_thread))
         monkeypatch.setattr(
             cli, "_consume_cli_stream",
-            lambda q, t, c: (None, None, True, None) if timed_out else ("ok", None, False, {"x": 1}),
+            lambda q, t, c, **kwargs: (None, None, True, None) if timed_out else ("ok", None, False, {"x": 1}),
         )
         monkeypatch.setattr(
             cli, "_reap_process",

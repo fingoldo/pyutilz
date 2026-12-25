@@ -18,8 +18,14 @@ SRC_DIR = Path(pyutilz.__file__).resolve().parent
 
 # Owned by another session; their findings are handed over there.
 NOT_CHECKED = "llm/claude_code_"
+_MARKER = "# audit-exempt: uncached_constant_cost_probe -- "
+
+
+def _marked(file: str, line: int) -> bool:
+    """The scanner does not read markers itself."""
+    return _MARKER in (SRC_DIR / file).read_text(encoding="utf-8").splitlines()[line - 1]  # audit-exempt: source_text_assertion -- the marker comment is what is being read
 
 
 def test_no_uncached_constant_cost_probe() -> None:
-    findings = [f for f in scan_uncached_constant_cost_probe(SRC_DIR) if not f.file.startswith(NOT_CHECKED)]
+    findings = [f for f in scan_uncached_constant_cost_probe(SRC_DIR) if not f.file.startswith(NOT_CHECKED) and not _marked(f.file, f.line)]
     assert not findings, "\n".join(f"{f.file}:{f.line}  {f.detail}" for f in findings)

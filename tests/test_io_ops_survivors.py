@@ -30,8 +30,8 @@ def recording_logger(monkeypatch):
 
 
 def _sizes(monkeypatch, new_gb):
-    monkeypatch.setattr(io_ops, "optimize_dtypes", lambda df: df)
-    monkeypatch.setattr(io_ops, "get_df_memory_consumption", lambda df, deep: new_gb * 1024**3)
+    monkeypatch.setattr(io_ops, "optimize_dtypes", lambda df, **kwargs: df)
+    monkeypatch.setattr(io_ops, "get_df_memory_consumption", lambda df, deep, **kwargs: new_gb * 1024**3)
 
 
 def _run(tmp_path, *, old_size, new_gb, save=True, pct=0.1, absolute=1.0, name="data.parquet", ext="csv", monkeypatch=None):
@@ -101,11 +101,11 @@ class TestSizeMeasurementAndNaming:
     def test_the_optimized_size_is_measured_with_deep_accounting(self, tmp_path, monkeypatch):
         seen: list = []
 
-        def fake_size(df, deep):
+        def fake_size(df, deep, **kwargs):
             seen.append(deep)
             return 1024**3
 
-        monkeypatch.setattr(io_ops, "optimize_dtypes", lambda df: df)
+        monkeypatch.setattr(io_ops, "optimize_dtypes", lambda df, **kwargs: df)
         monkeypatch.setattr(io_ops, "get_df_memory_consumption", fake_size)
         io_ops._optimize_and_maybe_resave(pd.DataFrame({"x": [1]}), str(tmp_path / "a.parquet"), 2.0, "to_csv", "csv", False, 0.1, 1.0)
         assert seen == [True]
@@ -206,7 +206,7 @@ class TestCollectFrames:
         assert all("src" not in frame.columns for frame in lst)
 
     def test_the_merge_is_logged_with_the_file_rows_and_size(self, two_csvs, monkeypatch, recording_logger):
-        monkeypatch.setattr(io_ops, "get_df_memory_consumption", lambda df, deep: 3 * 1024**3)
+        monkeypatch.setattr(io_ops, "get_df_memory_consumption", lambda df, deep, **kwargs: 3 * 1024**3)
         self._collect(two_csvs, max_files=1)
         assert ("Merging %s with %s rows of size %.1f Gb", str(two_csvs / "a.csv"), 1, 3.0) in recording_logger.infos or (
             "Merging %s with %s rows of size %.1f Gb",
@@ -217,14 +217,14 @@ class TestCollectFrames:
 
     def test_shallow_size_is_measured_without_optimization(self, two_csvs, monkeypatch):
         seen: list = []
-        monkeypatch.setattr(io_ops, "get_df_memory_consumption", lambda df, deep: seen.append(deep) or 1024**3)
+        monkeypatch.setattr(io_ops, "get_df_memory_consumption", lambda df, deep, **kwargs: seen.append(deep) or 1024**3)
         self._collect(two_csvs, max_files=1, optimize=False)
         assert seen == [False]
 
     def test_deep_size_is_measured_with_optimization(self, two_csvs, monkeypatch):
         seen: list = []
-        monkeypatch.setattr(io_ops, "get_df_memory_consumption", lambda df, deep: seen.append(deep) or 1024**3)
-        monkeypatch.setattr(io_ops, "optimize_dtypes", lambda df: df)
+        monkeypatch.setattr(io_ops, "get_df_memory_consumption", lambda df, deep, **kwargs: seen.append(deep) or 1024**3)
+        monkeypatch.setattr(io_ops, "optimize_dtypes", lambda df, **kwargs: df)
         self._collect(two_csvs, max_files=1, optimize=True)
         assert seen[0] is True
 
@@ -236,7 +236,7 @@ class TestCollectFrames:
             return tmp_df
 
         monkeypatch.setattr(io_ops, "_optimize_and_maybe_resave", spy)
-        monkeypatch.setattr(io_ops, "get_df_memory_consumption", lambda df, deep: 1024**3)
+        monkeypatch.setattr(io_ops, "get_df_memory_consumption", lambda df, deep, **kwargs: 1024**3)
         self._collect(
             two_csvs,
             max_files=1,
@@ -279,7 +279,7 @@ class TestExcludeAndArgumentOrder:
             return tmp_df
 
         monkeypatch.setattr(io_ops, "_optimize_and_maybe_resave", spy)
-        monkeypatch.setattr(io_ops, "get_df_memory_consumption", lambda df, deep: 1024**3)
+        monkeypatch.setattr(io_ops, "get_df_memory_consumption", lambda df, deep, **kwargs: 1024**3)
         io_ops._collect_frames(str(tmp_path), "*.csv", None, None, "read_csv", True, False, 0.1, 1.0, "to_csv", "csv", None, None)
         assert seen == [("DataFrame", str(tmp_path / "a.csv"))]
 
@@ -288,7 +288,7 @@ class TestFlushAndCleanup:
     def test_the_frames_are_concatenated_into_the_joint_file_with_the_given_options(self, monkeypatch):
         calls: list = []
 
-        def spy(lst, file_name, write_fcn, write_extension, set_index):
+        def spy(lst, file_name, write_fcn, write_extension, set_index, **kwargs):
             calls.append((len(lst), file_name, write_fcn, write_extension, set_index))
             return pd.DataFrame({"x": [1, 2]})
 

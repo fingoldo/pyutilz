@@ -256,7 +256,7 @@ class _FakeCursor:
 def test_r03_named_cursor_closed_on_operational_error_retries(monkeypatch: pytest.MonkeyPatch) -> None:
     cursors: List[_FakeCursor] = []
 
-    def fake_get_cursor(**kwargs: Any) -> _FakeCursor:
+    def fake_get_cursor(cursor_type: Any = None, **kwargs: Any) -> _FakeCursor:
         cur = _FakeCursor()
         cursors.append(cur)
         return cur

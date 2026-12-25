@@ -324,7 +324,7 @@ class TestCostAccountingAndGenerateJsonDefaults:
         monkeypatch.setattr(provider, "_long_context_tier", lambda model: _Tier(True))
         seen: list = []
 
-        def fake_surcharge(pricing, prompt, billed, cache_hit, cache_write):
+        def fake_surcharge(pricing, prompt, billed, cache_hit, cache_write, **kwargs):
             seen.append((prompt, billed, cache_hit, cache_write))
             return (1.0, 2.0)
 
@@ -636,7 +636,7 @@ class TestSummaryAndTieredEstimateArithmetic:
         monkeypatch.setattr(provider, "_long_context_tier", lambda model: _Tier(True))
         calls: list = []
 
-        def fake_price_call(pricing, input_tokens, output_tokens):
+        def fake_price_call(pricing, input_tokens, output_tokens, **kwargs):
             calls.append((pricing, input_tokens, output_tokens))
             return (1.5, 0.25)
 
@@ -655,7 +655,7 @@ class TestSurchargeTallyWithoutItsAttributes:
 
         provider = _make_provider()
         monkeypatch.setattr(provider, "_long_context_tier", lambda model: _Tier(True))
-        monkeypatch.setattr(oc_module, "long_context_surcharge", lambda pricing, prompt, billed, cache_hit, cache_write: (1.0, 0.5))
+        monkeypatch.setattr(oc_module, "long_context_surcharge", lambda pricing, prompt, billed, cache_hit, cache_write, **kwargs: (1.0, 0.5))
         del provider._long_context_surcharge_usd
         del provider._long_context_calls
         provider._add_long_context_surcharge(300_000, 10, 0, 0)

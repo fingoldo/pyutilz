@@ -569,7 +569,7 @@ class TestTheFiles:
     def test_a_second_write_that_fails_puts_the_target_back(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         real = _source_file.replace_content
 
-        def full_disk(path: Path, data: bytes) -> None:
+        def full_disk(path: Path, data: bytes, **kwargs) -> None:
             if path.name == "core.py":
                 raise OSError("no space left")
             real(path, data)

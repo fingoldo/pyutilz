@@ -61,7 +61,7 @@ class TestAnEntryThatCannotBeLoadedHere:
         cache = DiskCache(tmp_path)
         cache.put("k", 1)
 
-        def fail(path):
+        def fail(path, **kwargs):
             raise error("no")
 
         monkeypatch.setattr(dc, "safe_load", fail)
@@ -73,7 +73,7 @@ class TestAnEntryThatCannotBeLoadedHere:
         cache = DiskCache(tmp_path)
         cache.put("k", 1)
 
-        def evicted(path):
+        def evicted(path, **kwargs):
             for name in (path, f"{path}.sha256"):
                 os.unlink(name)
             raise dc.PickleVerificationError("gone")

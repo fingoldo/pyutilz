@@ -6,7 +6,7 @@ Read-only. Findings marked "Reproduced" were run against this worktree on Python
 
 ### CORE-1 (High) -- `images_on_disk` path traversal: the data-URI media type becomes a filename unsanitised
 
-**Disposition:** RESOLVED -- `images_on_disk` now takes the extension from an allowlist (`_IMAGE_EXTENSIONS`, `src/pyutilz/llm/_messages.py:165`, used at `:215`). An unknown subtype is dropped and counted in the one warning. A `resolve().parent` assertion guards the write, and the `finally: rmtree` cleanup is unchanged. Tests: `TestImagesOnDiskTraversal` (the traversal URI writes nothing outside the temp dir, fixed extensions, unknown subtype dropped, dir removed when the body raises).
+**Disposition:** RESOLVED -- `images_on_disk` now takes the extension from an allowlist (`_IMAGE_EXTENSIONS`, `src/pyutilz/llm/_messages.py:165`, used at `:215`). An unknown subtype is dropped and counted in the one warning. A `resolve().parent` assertion guards the write, and the `finally: rmtree` cleanup is unchanged. Tests: TestImagesOnDiskTraversal (removed 2026-12-25 with the unused images_on_disk) (the traversal URI writes nothing outside the temp dir, fixed extensions, unknown subtype dropped, dir removed when the body raises).
 Evidence: `_messages.py:197-199` builds `extension = media_type.split("/", 1)[1].split("+")[0]` and writes
 `directory / f"attachment_{index + 1}.{extension}"`. `split_data_uri` (`_messages.py:112-125`) only checks that the media type
 starts with `image/`. Reproduced: `data:image/x/../../pyutilz_trav_probe;base64,aGk=` wrote

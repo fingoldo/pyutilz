@@ -610,7 +610,7 @@ class TestClientConstruction:
         class _Settings:
             openrouter_api_key = _Secret()
 
-        monkeypatch.setattr("pyutilz.llm.config.get_llm_settings", lambda: _Settings())
+        monkeypatch.setattr("pyutilz.llm.config.get_llm_settings", lambda **kwargs: _Settings())
         client = OpenRouterBatchClient(None, transport=httpx.MockTransport(lambda request: httpx.Response(200, json={"data": []})))
         assert client._client.headers["authorization"] == "Bearer from-settings"
         client.close()
@@ -619,6 +619,6 @@ class TestClientConstruction:
         class _Settings:
             openrouter_api_key = None
 
-        monkeypatch.setattr("pyutilz.llm.config.get_llm_settings", lambda: _Settings())
+        monkeypatch.setattr("pyutilz.llm.config.get_llm_settings", lambda **kwargs: _Settings())
         with pytest.raises(ValueError, match="API key not provided"):
             OpenRouterBatchClient(None, transport=httpx.MockTransport(lambda request: httpx.Response(200)))

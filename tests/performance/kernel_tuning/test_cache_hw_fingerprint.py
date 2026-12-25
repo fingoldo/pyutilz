@@ -50,7 +50,7 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setattr(cb, "_GPU_OPT_OUT_PREDICATES", [])
     state = _Env(tmp_path / cb._HW_FP_DISK_FILENAME)
 
-    def summary_probe(_device_id: int = 0) -> Any:
+    def summary_probe(_device_id: int = 0, **kwargs) -> Any:
         """Fake ``gpu_capability_summary``: the configured summary, ``None``, or a raised failure."""
         state.summary_calls += 1
         if isinstance(state.summary, Exception):

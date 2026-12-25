@@ -25,14 +25,14 @@ from tests.logginglib_survivors_support import (
 class TestNodeExternalIp:
     def test_the_resolved_address_is_returned(self, monkeypatch):
         _reset(monkeypatch)
-        monkeypatch.setattr(web, "get_external_ip", lambda: "203.0.113.7")
+        monkeypatch.setattr(web, "get_external_ip", lambda **kwargs: "203.0.113.7")
         assert ll.get_node_external_ip() == "203.0.113.7"
 
     def test_resolution_happens_at_most_once_per_process(self, monkeypatch):
         _reset(monkeypatch)
         calls: list = []
 
-        def fake():
+        def fake(**kwargs):
             calls.append(1)
             return "203.0.113.7"
 
@@ -46,7 +46,7 @@ class TestNodeExternalIp:
         log = _Log()
         monkeypatch.setattr(ll, "logger", log)
 
-        def boom():
+        def boom(**kwargs):
             raise OSError("no route")
 
         monkeypatch.setattr(web, "get_external_ip", boom)
@@ -59,7 +59,7 @@ class TestNodeExternalIp:
         monkeypatch.setattr(ll, "logger", _Log())
         calls: list = []
 
-        def boom():
+        def boom(**kwargs):
             calls.append(1)
             raise OSError("down")
 

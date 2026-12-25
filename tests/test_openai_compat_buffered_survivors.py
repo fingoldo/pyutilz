@@ -226,7 +226,7 @@ class TestLongTierEstimateSurvivors:
 
         seen = []
 
-        def _price_call(pricing, input_tokens, output_tokens):
+        def _price_call(pricing, input_tokens, output_tokens, **kwargs):
             seen.append((pricing, input_tokens, output_tokens))
             return (1.25, 2.5)
 

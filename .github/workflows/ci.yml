@@ -175,7 +175,7 @@ jobs:
       run: python scripts/prove_meta_checks.py
 
     - name: Upload coverage to Codecov
-      uses: fingoldo/py-ci-shared/.github/actions/upload-codecov@9c77ed4b3ee22964bf377d6547c46992d91a29be  # v1.23.27  # pragma: allowlist secret
+      uses: fingoldo/py-ci-shared/.github/actions/upload-codecov@c152f59f157aaef27bbc8e9a66b68787f55dce50  # v1.23.31  # pragma: allowlist secret
       if: matrix.python-version == '3.11' && matrix.os == 'ubuntu-24.04'
       with:
         files: ./coverage.xml
@@ -206,9 +206,9 @@ jobs:
   # https://github.com/fingoldo/py-ci-shared and this repo's pyproject.toml `[tool.ruff] extend`.
   ruff-blocking:
     name: Ruff (real bugs - blocking)
-    uses: fingoldo/py-ci-shared/.github/workflows/ruff-blocking.yml@9c77ed4b3ee22964bf377d6547c46992d91a29be  # v1.23.27  # pragma: allowlist secret
+    uses: fingoldo/py-ci-shared/.github/workflows/ruff-blocking.yml@c152f59f157aaef27bbc8e9a66b68787f55dce50  # v1.23.31  # pragma: allowlist secret
     with:
-      py-ci-shared-ref: 9c77ed4b3ee22964bf377d6547c46992d91a29be  # v1.23.27  # pragma: allowlist secret
+      py-ci-shared-ref: c152f59f157aaef27bbc8e9a66b68787f55dce50  # v1.23.31  # pragma: allowlist secret
       ignore: "C901"
 
   # The shared ruff-blocking job above ignores C901 (its default). This job enforces the complexity
@@ -234,7 +234,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           repository: fingoldo/py-ci-shared
-          ref: 9c77ed4b3ee22964bf377d6547c46992d91a29be  # v1.23.27  # pragma: allowlist secret
+          ref: c152f59f157aaef27bbc8e9a66b68787f55dce50  # v1.23.31  # pragma: allowlist secret
           path: py-ci-shared
           persist-credentials: false
 
@@ -248,7 +248,7 @@ jobs:
 
   lint-blocking:
     name: lint + security (blocking, triaged clean)
-    uses: fingoldo/py-ci-shared/.github/workflows/lint-blocking.yml@9c77ed4b3ee22964bf377d6547c46992d91a29be  # v1.23.27  # pragma: allowlist secret
+    uses: fingoldo/py-ci-shared/.github/workflows/lint-blocking.yml@c152f59f157aaef27bbc8e9a66b68787f55dce50  # v1.23.31  # pragma: allowlist secret
     with:
       source-path: src/pyutilz
       codespell-paths: src docs README.md CHANGELOG.md CONTRIBUTING.md TESTING.md
@@ -260,9 +260,9 @@ jobs:
 
   lint-advisory:
     name: lint (advisory)
-    uses: fingoldo/py-ci-shared/.github/workflows/lint-advisory.yml@9c77ed4b3ee22964bf377d6547c46992d91a29be  # v1.23.27  # pragma: allowlist secret
+    uses: fingoldo/py-ci-shared/.github/workflows/lint-advisory.yml@c152f59f157aaef27bbc8e9a66b68787f55dce50  # v1.23.31  # pragma: allowlist secret
     with:
-      py-ci-shared-ref: 9c77ed4b3ee22964bf377d6547c46992d91a29be  # v1.23.27  # pragma: allowlist secret
+      py-ci-shared-ref: c152f59f157aaef27bbc8e9a66b68787f55dce50  # v1.23.31  # pragma: allowlist secret
       source-path: src/pyutilz
 
   build:

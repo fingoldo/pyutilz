@@ -477,7 +477,7 @@ class TestGeminiCountTokensAndBillingHints:
 
         import pyutilz.llm.token_counter as tc
 
-        monkeypatch.setattr(tc, "count_tokens", lambda text: 99)
+        monkeypatch.setattr(tc, "count_tokens", lambda text, **kwargs: 99)
         assert asyncio.run(self._provider(_CountModels(total=None)).count_tokens("hello")) == 99
 
     def test_an_api_failure_falls_back_to_the_local_estimate(self, monkeypatch):
@@ -485,7 +485,7 @@ class TestGeminiCountTokensAndBillingHints:
 
         import pyutilz.llm.token_counter as tc
 
-        monkeypatch.setattr(tc, "count_tokens", lambda text: 77)
+        monkeypatch.setattr(tc, "count_tokens", lambda text, **kwargs: 77)
         assert asyncio.run(self._provider(_CountModels(error=ConnectionError("down"))).count_tokens("hello")) == 77
 
     def test_the_billing_query_refuses_with_its_gcp_hint(self):

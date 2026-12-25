@@ -196,6 +196,7 @@ def test_no_hash_fed_by_a_full_array_copy():
 def test_no_stale_todos():
     """A TODO older than 30 days is a decision nobody made, wearing the clothes of one that was."""
     import os
+    import shutil
     import subprocess
 
     from py_ci_shared.stale_comment_age import assert_no_stale_todos
@@ -205,7 +206,7 @@ def test_no_stale_todos():
     # local shallow clone without the opt-in, still fails loudly in py_ci_shared rather than passing vacuously.
     if os.environ.get("PYUTILZ_CI_SHALLOW_CLONE") == "1":
         shallow = subprocess.run(
-            ["git", "rev-parse", "--is-shallow-repository"],
+            [shutil.which("git") or "git", "rev-parse", "--is-shallow-repository"],
             cwd=REPO_ROOT,
             capture_output=True,
             text=True,
@@ -306,7 +307,7 @@ def test_every_database_effect_is_asserted_by_an_importing_test():
 def test_no_bare_double_reaches_the_attempt_archive():
     """`archive_provider` returns a provider unwrapped when `getattr(provider, "_pyutilz_attempt_archive_installed",
     False)` is truthy, and a bare mock answers every attribute truthily: it would come back unwrapped and archive
-    nothing. No test passes one today (audits/2026-09-11_spec-bound-doubles.md); this keeps it so."""
+    nothing. No test passes one today (audits/implemented/2026-09-11/01-spec-bound-doubles.md); this keeps it so."""
     from py_ci_shared.spec_bound_doubles import assert_doubles_are_spec_bound
 
     files = sorted(p for p in (REPO_ROOT / "tests").rglob("test_*.py") if "__pycache__" not in p.parts)

@@ -42,7 +42,7 @@ def test_the_check_of_the_free_memory(caplog):
 
 def test_the_tuning_of_all_kernels(caplog, monkeypatch):
     kernel = SimpleNamespace(gpu_capable=True, scenario_specs=list)
-    monkeypatch.setattr(registry, "discover_tuners", lambda package: {"kernel": kernel})
+    monkeypatch.setattr(registry, "discover_tuners", lambda package, **kwargs: {"kernel": kernel})
     assert registry.retune_all(package="any") == {}
     (message,) = _warnings(caplog)
     assert REASON in message and 'pip install "pyutilz[system]"' in message

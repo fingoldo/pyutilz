@@ -560,7 +560,7 @@ class TestCountTokensAndUnsupportedAccountSurvivors:
         from pyutilz.llm import token_counter
 
         reset_log_throttles()
-        monkeypatch.setattr(token_counter, "count_tokens", lambda text: 7)
+        monkeypatch.setattr(token_counter, "count_tokens", lambda text, **kwargs: 7)
         p = self._provider_with_count(result=SimpleNamespace(total_tokens=None))
         with caplog.at_level(logging.WARNING):
             assert asyncio.run(p.count_tokens("hi")) == 7
@@ -574,7 +574,7 @@ class TestCountTokensAndUnsupportedAccountSurvivors:
         from pyutilz.llm import token_counter
 
         reset_log_throttles()
-        monkeypatch.setattr(token_counter, "count_tokens", lambda text: 9)
+        monkeypatch.setattr(token_counter, "count_tokens", lambda text, **kwargs: 9)
         p = self._provider_with_count(error=RuntimeError("network down"))
         with caplog.at_level(logging.WARNING):
             assert asyncio.run(p.count_tokens("hi")) == 9
@@ -717,7 +717,7 @@ class TestLongContextSurchargeAccumulationSurvivors:
     def _provider(self, monkeypatch, model="gemini-3.1-pro-preview"):
         from pyutilz.llm import gemini_provider as gp
 
-        monkeypatch.setattr(gp, "long_context_surcharge", lambda pricing, prompt, output, cache_read=0: (0.5, 0.25))
+        monkeypatch.setattr(gp, "long_context_surcharge", lambda pricing, prompt, output, cache_read=0, **kwargs: (0.5, 0.25))
         p = _make_provider()
         p.model_name = model
         return p

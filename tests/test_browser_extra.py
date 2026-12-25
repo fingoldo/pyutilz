@@ -55,7 +55,7 @@ def test_ensure_session_is_valid_none_interval_forces_update(monkeypatch):
 
     monkeypatch.setattr(browser_mod, "last_session_updated_at", datetime.now(timezone.utc))
     called = {}
-    monkeypatch.setattr(browser_mod, "LoginAndGetCookies", lambda: called.setdefault("called", True))
+    monkeypatch.setattr(browser_mod, "LoginAndGetCookies", lambda **kwargs: called.setdefault("called", True))
 
     # Previously: TypeError, '>=' not supported between 'float' and 'NoneType'.
     browser_mod.ensure_session_is_valid(interval_minutes=None)
@@ -66,7 +66,7 @@ def test_ensure_session_is_valid_none_interval_forces_update(monkeypatch):
 def test_ensure_session_is_valid_none_interval_first_call(monkeypatch):
     monkeypatch.setattr(browser_mod, "last_session_updated_at", None)
     called = {}
-    monkeypatch.setattr(browser_mod, "LoginAndGetCookies", lambda: called.setdefault("called", True))
+    monkeypatch.setattr(browser_mod, "LoginAndGetCookies", lambda **kwargs: called.setdefault("called", True))
     browser_mod.ensure_session_is_valid(interval_minutes=None)
     assert called.get("called") is True
 

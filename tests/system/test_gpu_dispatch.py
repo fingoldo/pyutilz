@@ -201,7 +201,7 @@ class TestSelectBestGpuStrategies:
             1: {"COMPUTE_CAPABILITY_MAJOR": 8, "COMPUTE_CAPABILITY_MINOR": 6},
         }
 
-        def _caps(device_id: int = 0):
+        def _caps(device_id: int = 0, **kwargs):
             return fake_caps.get(int(device_id))
 
         with contextlib.ExitStack() as stack:

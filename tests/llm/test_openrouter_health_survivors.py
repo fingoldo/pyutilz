@@ -23,7 +23,7 @@ class _Secret:
 @pytest.fixture(autouse=True)
 def _clean_env(monkeypatch):
     monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
-    monkeypatch.setattr(pkg, "get_llm_settings", lambda: SimpleNamespace(openrouter_api_key=None))
+    monkeypatch.setattr(pkg, "get_llm_settings", lambda **kwargs: SimpleNamespace(openrouter_api_key=None))
 
 
 class TestResolveApiKey:
@@ -33,18 +33,18 @@ class TestResolveApiKey:
 
     def test_the_environment_key_is_used_when_no_explicit_key(self, monkeypatch):
         monkeypatch.setenv("OPENROUTER_API_KEY", "from-env")
-        monkeypatch.setattr(pkg, "get_llm_settings", lambda: SimpleNamespace(openrouter_api_key=_Secret("from-settings")))
+        monkeypatch.setattr(pkg, "get_llm_settings", lambda **kwargs: SimpleNamespace(openrouter_api_key=_Secret("from-settings")))
         assert h._resolve_or_api_key(None) == "from-env"
 
     def test_the_settings_key_is_used_when_nothing_else_is_set(self, monkeypatch):
-        monkeypatch.setattr(pkg, "get_llm_settings", lambda: SimpleNamespace(openrouter_api_key=_Secret("from-settings")))
+        monkeypatch.setattr(pkg, "get_llm_settings", lambda **kwargs: SimpleNamespace(openrouter_api_key=_Secret("from-settings")))
         assert h._resolve_or_api_key(None) == "from-settings"
 
     def test_nothing_configured_gives_none(self):
         assert h._resolve_or_api_key(None) is None
 
     def test_a_settings_failure_is_logged_at_debug_and_gives_none(self, monkeypatch, caplog):
-        def boom():
+        def boom(**kwargs):
             raise RuntimeError("boom")
 
         monkeypatch.setattr(pkg, "get_llm_settings", boom)

@@ -441,7 +441,7 @@ class TestClientConstruction:
         class _Settings:
             openrouter_api_key = None
 
-        monkeypatch.setattr("pyutilz.llm.config.get_llm_settings", lambda: _Settings())
+        monkeypatch.setattr("pyutilz.llm.config.get_llm_settings", lambda **kwargs: _Settings())
         with pytest.raises(ValueError, match="OPENROUTER_API_KEY"):
             OpenRouterDecisionsClient(None, transport=httpx.MockTransport(lambda request: httpx.Response(200)))
 

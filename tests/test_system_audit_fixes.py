@@ -353,9 +353,9 @@ def test_register_scraper_raises_when_the_nodes_table_yields_no_id(monkeypatch):
     with distributed_module._identity_lock:
         distributed_module._container.node_id = None
 
-    monkeypatch.setattr(distributed_module.system, "get_system_info", lambda only_stats=False: {"host_name": "h"})
+    monkeypatch.setattr(distributed_module.system, "get_system_info", lambda **kwargs: {"host_name": "h"})
     monkeypatch.setattr(distributed_module.db, "db_command", lambda *a, **kw: None)
-    monkeypatch.setattr(distributed_module.web, "get_external_ip", lambda: "1.2.3.4")
+    monkeypatch.setattr(distributed_module.web, "get_external_ip", lambda *a, **kw: "1.2.3.4")
 
     with pytest.raises(RuntimeError, match="NOT registered"):
         distributed_module.register_scraper("worker-3", version="1.0", app_name="app", ip="1.2.3.4")

@@ -254,7 +254,7 @@ class TestTheCudaDetails:
 
     @pytest.fixture(autouse=True)
     def _each_gpu_names_itself(self, monkeypatch):
-        monkeypatch.setattr(probing, "get_gpu_cuda_capabilities", lambda number: {"asked for": number})
+        monkeypatch.setattr(probing, "get_gpu_cuda_capabilities", lambda number, **kwargs: {"asked for": number})
 
     def test_a_gpu_is_found_by_its_uuid(self, monkeypatch):
         cuda_numbers(monkeypatch, {"GPU-a": 1, "GPU-b": 0})

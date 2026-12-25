@@ -27,7 +27,7 @@ def test_the_current_device_is_asked_about_by_default(monkeypatch):
 def test_a_failed_probe_is_repeated(monkeypatch):
     answers = [None, {"COMPUTE_CAPABILITY_MAJOR": 8}]
     monkeypatch.setattr(gd, "is_cuda_available", lambda: True)
-    monkeypatch.setattr(gd, "get_gpu_cuda_capabilities", lambda device_id=0: answers.pop(0))
+    monkeypatch.setattr(gd, "get_gpu_cuda_capabilities", lambda device_id=0, **kwargs: answers.pop(0))
     monkeypatch.setattr(gd, "get_gpuutil_gpu_info", lambda **kw: [])
     monkeypatch.setattr(gd, "query_cuda_device_attribute", lambda *a, **k: 0)
     gd._static_gpu_caps.cache_clear()

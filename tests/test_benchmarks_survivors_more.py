@@ -54,7 +54,7 @@ def backend_rows(monkeypatch):
 
         return run
 
-    def parquet(df, temp_folder, nrepeats):
+    def parquet(df, temp_folder, nrepeats, **kwargs):
         rows.append(("parquet", temp_folder, df, nrepeats))
         return pd.DataFrame([["parquet-row", 1.0, 0.5, 2.0, 0.5, 3.0, 0.5, 4.0, 0.5]], columns=PARQUET_COLUMNS)
 
@@ -162,7 +162,7 @@ class TestFullBenchmarkDetails:
         for name in ("benchmark_dataframe_feather_compression", "benchmark_dataframe_orc_compression", "benchmark_dataframe_hdf_compression", "benchmark_dataframe_pickle_compression", "benchmark_dataframe_csv_compression"):
             monkeypatch.setattr(facade, name, lambda res, temp_folder, df, nrepeats: None)
         monkeypatch.setattr(facade, "benchmark_dataframe_orc_compression", varying)
-        monkeypatch.setattr(facade, "benchmark_dataframe_parquet_compression", lambda df, temp_folder, nrepeats: pd.DataFrame(columns=PARQUET_COLUMNS))
+        monkeypatch.setattr(facade, "benchmark_dataframe_parquet_compression", lambda df, temp_folder, nrepeats, **kwargs: pd.DataFrame(columns=PARQUET_COLUMNS))
         out = benchmarks.benchmark_dataframe_compression(frame, head=0, return_styled=False, verbose=False)
         assert {"std_read_time", "std_write_time", "std_read_size", "std_write_size"} <= set(out.columns)
 

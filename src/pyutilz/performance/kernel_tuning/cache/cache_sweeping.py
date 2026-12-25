@@ -145,7 +145,8 @@ class _CacheSweepClaimMixin(_CacheState):
         if pid <= 0 or start_ts <= 0.0:
             try:
                 age = time.time() - os.path.getmtime(path)
-            except OSError:
+            except OSError as exc:
+                logger.warning("sweep marker %s cannot be dated (%s), treating it as stale", path, exc)
                 age = float("inf")
             if age <= budget:
                 return False, pid, age, False, budget  # a peer is mid-creation -> let it finish

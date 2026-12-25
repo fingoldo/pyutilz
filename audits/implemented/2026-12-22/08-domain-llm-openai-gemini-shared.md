@@ -340,7 +340,7 @@ Verification: every finding was re-checked against the code, its callers and its
 
 ### LLMB-40 (P3) max_output_tokens of XAIProvider says 30,000, and xAI has no such limit - src/pyutilz/llm/xai_provider.py:24
 
-- **Disposition**: RESOLVED - fixed in 757a72c: the property is None (tests/llm/test_xai_provider.py::TestXAIConfig::test_max_tokens)
+- **Disposition**: RESOLVED - fixed in 757a72c: the property is None (tests/test_llm_providers.py::TestMaxOutputTokens::test_xai_max_tokens)
 - **Verification**: CONFIRMED - by xAI's page about its models, which says that there is no limit of the text output. (added by the main session while fixing)
 - **Problem**: The number stands beside each of the 21 names, without a source.
 - **Failure scenario**: A caller that sizes its request by the property cuts long answers at a quarter of what the API gives by itself.

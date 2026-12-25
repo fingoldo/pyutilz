@@ -12,7 +12,7 @@ from pyutilz.llm._retry import _STOP, infinite_retry_kwargs, log_retry
 def test_no_reasoning_is_zero_tokens_and_text_is_counted_by_the_tokeniser(monkeypatch):
     from pyutilz.llm import token_counter
 
-    monkeypatch.setattr(token_counter, "count_tokens", lambda text: len(text.split()))
+    monkeypatch.setattr(token_counter, "count_tokens", lambda text, **kwargs: len(text.split()))
     assert _reasoning.estimate_tokens(None) == 0
     assert _reasoning.estimate_tokens("") == 0
     assert _reasoning.estimate_tokens("three small words") == 3

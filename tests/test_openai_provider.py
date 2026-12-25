@@ -159,7 +159,7 @@ class TestConstruction:
         class _Settings:
             openai_api_key = None
 
-        monkeypatch.setattr(op, "get_llm_settings", lambda: _Settings())
+        monkeypatch.setattr(op, "get_llm_settings", lambda **kwargs: _Settings())
         with pytest.raises(ValueError, match="OPENAI_API_KEY"):
             op.OpenAIProvider(api_key=None)
 
@@ -220,7 +220,7 @@ class TestErrorBodiesAndEndpoint:
             openai_api_key = None
 
         monkeypatch.delenv("PYUTILZ_LLM_ENV_FILE", raising=False)
-        monkeypatch.setattr(op, "get_llm_settings", lambda: _Settings())
+        monkeypatch.setattr(op, "get_llm_settings", lambda **kwargs: _Settings())
         with pytest.raises(ValueError) as info:
             op.OpenAIProvider(api_key=None)
         assert str(info.value) == (

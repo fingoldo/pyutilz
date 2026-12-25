@@ -126,7 +126,7 @@ The rest are reviewed false positives:
   paced by its own backoff, so a warning per attempt is the intended signal.
 
 2026-09-03, scanner-precision wave (three checks repaired, baseline 229 -> 164). Driven by
-``audits/2026-09-03_downstream-scan.md``, which measured per-check false-positive rates on two
+``audits/implemented/2026-09-03/11-downstream-scan.md``, which measured per-check false-positive rates on two
 fresh repos. Nothing was baselined to hide a finding and no severity was demoted; the drop is
 entirely three rules that stopped firing on shapes proven false there.
 

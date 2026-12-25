@@ -115,7 +115,7 @@ def psycopg(monkeypatch):
     cursor = MagicMock(name="cursor")
     cursor.description = None
     cursor.fetchall = MagicMock(return_value=[])
-    monkeypatch.setattr(execution._facade, "get_cursor", lambda **_k: cursor)
+    monkeypatch.setattr(execution._facade, "get_cursor", lambda *args, **_k: cursor)
     monkeypatch.setattr(execution._facade, "sleep", lambda _s: None)
 
     # A MagicMock rather than a recording lambda: the assertions below then inspect the CALL to

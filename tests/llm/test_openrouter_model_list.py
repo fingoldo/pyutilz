@@ -214,7 +214,7 @@ def test_ctrl_c_does_not_wait_for_the_requests_that_have_not_begun(serve, monkey
     """It waited for all of them: with 80 models and 4 threads for the other 76, which are minutes when the server is slow."""
     asked, together = [], threading.Barrier(4)
 
-    def fetch(model: str, *_arguments: Any) -> list[dict[str, Any]]:
+    def fetch(model: str, *_arguments: Any, **kwargs) -> list[dict[str, Any]]:
         asked.append(model)
         if len(asked) <= 4:
             together.wait(10)

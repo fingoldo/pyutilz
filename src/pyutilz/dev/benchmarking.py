@@ -232,7 +232,7 @@ def _max_abs_diff(a: Any, b: Any) -> float:
             return 0.0
         return float(np.abs(va[fa] - vb[fa]).max())
     except Exception as e:
-        logger.debug("_max_abs_diff: comparison failed (%s), treating as maximally different", e)
+        logger.warning("_max_abs_diff: comparison failed (%s), treating as maximally different", e)
         return float("inf")
 
 

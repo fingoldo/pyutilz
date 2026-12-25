@@ -59,7 +59,7 @@ def test_p03_default_path_skips_deep_memory_accounting(monkeypatch: pytest.Monke
     _pickle_frames(tmp_path)
     deep_flags: list[bool] = []
 
-    def _record(df: pd.DataFrame, deep: bool = False) -> int:
+    def _record(df: pd.DataFrame, deep: bool = False, **kwargs) -> int:
         deep_flags.append(deep)
         return 0
 

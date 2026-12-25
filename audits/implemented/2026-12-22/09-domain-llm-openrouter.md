@@ -42,7 +42,7 @@ Scope: `src/pyutilz/llm/openrouter_provider/` (all 9 modules), `openrouter_speec
 
 ### LLMC-3 (P3) An endpoint or model with no price is read as free by the price filters, although the docstring promises infinity - src/pyutilz/llm/openrouter_provider/_health.py:413
 - **Disposition**: RESOLVED - fixed in d4062f1: an unknown price is under no limit and comes last (tests/llm/test_openrouter_model_list.py::TestALimitForThePrice::test_lets_no_model_through_whose_price_is_unknown, tests/llm/test_openrouter_model_list.py::TestTheOrder::test_puts_what_is_not_known_last)
-- **Verification**: CONFIRMED - reproduced: 0.0 against a docstring that says infinity. Lowered to P3: catalogue rows normally carry a price. The fix breaks two tests that pin the opposite, `test_a_missing_price_reads_as_zero` and `test_an_empty_price_string_reads_as_zero` (tests/llm/test_openrouter_health_survivors_more.py:187-191); they must be rewritten with it. `_metric_raw` has the same default.
+- **Verification**: CONFIRMED - reproduced: 0.0 against a docstring that says infinity. Lowered to P3: catalogue rows normally carry a price. The fix breaks two tests that pin the opposite, a-missing-price-reads-as-zero and an-empty-price-string-reads-as-zero (tests/llm/test_openrouter_health_survivors_more.py:187-191); they must be rewritten with it. `_metric_raw` has the same default.
 - **Problem**: `_price_per_1m` defaults a missing pricing key to `"0"`, so an unpriced model becomes 0.0 and passes `max_input_per_1m` / `max_output_per_1m` in `list_openrouter_models` (lines 618-622). The docstring at lines 404-407 says the function returns "infinity if the pricing field is missing/unparsable".
   ```
   return float((r.get("pricing") or {}).get(pricing_key, "0") or "0") * 1_000_000

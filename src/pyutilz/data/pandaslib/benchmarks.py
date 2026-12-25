@@ -249,6 +249,7 @@ def benchmark_dataframe_feather_compression(res: List[Any], temp_folder: str, df
 
 def _run_all_formats(res: List[Any], temp_folder: str, df: pd.DataFrame, nrepeats: int) -> None:
     """Run the benchmark of every format and collect the rows in ``res``; a format that fails as a whole is logged and does not stop the others."""
+    errors: List[str] = []
     for func in (
         _facade.benchmark_dataframe_feather_compression,
         _facade.benchmark_dataframe_orc_compression,
@@ -260,6 +261,7 @@ def _run_all_formats(res: List[Any], temp_folder: str, df: pd.DataFrame, nrepeat
             func(res, temp_folder, df, nrepeats)
         except Exception as e:  # noqa: PERF203 -- per-iteration fault isolation is intentional (one benchmark failing shouldn't skip the rest)
             logger.error(e)
+            errors.append(f"{getattr(func, '__name__', func)}: {e}")
 
     # Parquet has different signature, handle separately
     try:
@@ -271,6 +273,9 @@ def _run_all_formats(res: List[Any], temp_folder: str, df: pd.DataFrame, nrepeat
         res.extend(parquet_results.itertuples(index=False, name=None))
     except Exception as e:
         logger.error(e)
+        errors.append(f"parquet: {e}")
+    if errors:
+        logger.error("%d benchmarked format(s) failed and have no rows: %s", len(errors), "; ".join(errors))
 
 
 def benchmark_dataframe_compression(
@@ -298,6 +303,7 @@ def benchmark_dataframe_compression(
         ensure_dir_exists(benchmark_dir_path)
     temp_folder = tempfile.mkdtemp(dir=benchmark_dir_path)
 
+    errors: List[str] = []  # the table is returned unstyled then
     res: Any = []
     try:
         with warnings.catch_warnings():  # for this run only: the filters belong to the caller
@@ -319,5 +325,6 @@ def benchmark_dataframe_compression(
             res = res.style.background_gradient(axis=None, subset=["mean_write_size", "mean_write_time", "mean_read_time"])
         except Exception as e:
             logger.exception(e)
+            errors.append(f"styling: {e}")
 
     return res

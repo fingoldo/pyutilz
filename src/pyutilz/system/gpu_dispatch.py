@@ -517,6 +517,9 @@ def cuda_memory_guard(
 ) -> Iterator[None]:
     """Context manager that asserts enough free VRAM before a GPU allocation.
 
+    Free VRAM is the driver's free memory PLUS the bytes cached in cupy's default pool, since cupy serves allocations
+    from its pool first; counting pooled memory as used raised MemoryError for allocations cupy could satisfy.
+
     Args:
         required_bytes: Expected peak allocation in bytes.
         device_id: Target CUDA device ordinal (``None`` -> current/default device).
@@ -526,9 +529,6 @@ def cuda_memory_guard(
             flushes only when the guard found memory tight (the driver's free memory alone was below the threshold);
             ``True`` always, ``False`` never. Flushing on EVERY exit emptied the process-wide pool, including blocks
             other threads were about to reuse, and sent every later allocation back to cudaMalloc/cudaFree.
-
-    Free VRAM is the driver's free memory PLUS the bytes cached in cupy's default pool, since cupy serves allocations
-    from its pool first; counting pooled memory as used raised MemoryError for allocations cupy could satisfy.
 
     Raises:
         MemoryError: If we can probe free VRAM and the threshold is not met.

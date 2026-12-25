@@ -103,7 +103,7 @@ def test_the_provider_warms_its_own_endpoint_cache_so_a_recorded_call_names_the_
     from pyutilz.llm.openrouter_provider import _provider
 
     monkeypatch.setattr(ep, "_CACHE", {})
-    monkeypatch.setattr(_provider, "_ensure_catalogue_warm_async", lambda: asyncio.sleep(0))
+    monkeypatch.setattr(_provider, "_ensure_catalogue_warm_async", lambda **kwargs: asyncio.sleep(0))
     monkeypatch.setattr(ep, "endpoint_prices", lambda model, timeout=10.0: ep._CACHE.setdefault(model, (time.monotonic(), parse_endpoint_prices(_quant_payload())))[1])
     p = _provider.OpenRouterProvider(api_key="k", model="vendor/model", provider_only=("deepinfra",), provider_allow_fallbacks=False)
     assert p.last_quantization is None
@@ -119,7 +119,7 @@ def test_a_failing_endpoint_fetch_never_breaks_the_call(monkeypatch):
     def boom(model, timeout=10.0):
         raise RuntimeError("network down")
 
-    monkeypatch.setattr(_provider, "_ensure_catalogue_warm_async", lambda: asyncio.sleep(0))
+    monkeypatch.setattr(_provider, "_ensure_catalogue_warm_async", lambda **kwargs: asyncio.sleep(0))
     monkeypatch.setattr(ep, "endpoint_prices", boom)
     p = _provider.OpenRouterProvider(api_key="k", model="vendor/model")
     asyncio.run(p._async_prepare())

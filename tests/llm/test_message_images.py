@@ -1,4 +1,4 @@
-"""One table of images for every way to send them: as a chat message, as an Anthropic block, as a Gemini part, and as a file for the Claude Code CLI.
+"""One table of images for every way to send them: as a chat message, as an Anthropic block, and as a Gemini part.
 
 An image that an API does not take is left out with a warning, because the API refuses the whole request for it.
 """
@@ -11,7 +11,7 @@ from typing import Any
 
 import pytest
 
-from pyutilz.llm._messages import build_anthropic_content, build_chat_messages, build_gemini_parts, images_on_disk
+from pyutilz.llm._messages import build_anthropic_content, build_chat_messages, build_gemini_parts
 
 PIXELS = b"\x89PNG\r\n\x1a\n\xfb\xff\xfe not really an image"
 CODED = base64.b64encode(PIXELS).decode()
@@ -41,15 +41,10 @@ def _gemini(images: list[str]) -> list[Any]:
     return [] if isinstance(parts, str) else [(part.inline_data.mime_type, part.inline_data.data) for part in parts[1:]]
 
 
-def _files(images: list[str]) -> list[Any]:
-    with images_on_disk(images) as (_prompt, paths):
-        return [(path.suffix, path.read_bytes()) for path in paths]
+SENDERS = {"chat": _chat, "anthropic": _anthropic, "gemini": _gemini}
 
-
-SENDERS = {"chat": _chat, "anthropic": _anthropic, "gemini": _gemini, "files": _files}
-
-JPEG = {"chat": ("image/jpeg", PIXELS), "anthropic": ("image/jpeg", PIXELS), "gemini": ("image/jpeg", PIXELS), "files": (".jpg", PIXELS)}
-PNG = {"chat": ("image/png", PIXELS), "anthropic": ("image/png", PIXELS), "gemini": ("image/png", PIXELS), "files": (".png", PIXELS)}
+JPEG = {"chat": ("image/jpeg", PIXELS), "anthropic": ("image/jpeg", PIXELS), "gemini": ("image/jpeg", PIXELS)}
+PNG = {"chat": ("image/png", PIXELS), "anthropic": ("image/png", PIXELS), "gemini": ("image/png", PIXELS)}
 
 #: name -> (the image, what each sender makes of it); a sender that is not named leaves it out
 IMAGES: dict[str, tuple[str, dict[str, Any]]] = {
@@ -63,13 +58,13 @@ IMAGES: dict[str, tuple[str, dict[str, Any]]] = {
     "percent-encoded base64": (f"data:image/png;base64,{CODED.replace('+', '%2B').replace('/', '%2F').replace('=', '%3D')}", PNG),
     "gif": (
         f"data:image/gif;base64,{CODED}",
-        {"chat": ("image/gif", PIXELS), "anthropic": ("image/gif", PIXELS), "files": (".gif", PIXELS)},
+        {"chat": ("image/gif", PIXELS), "anthropic": ("image/gif", PIXELS)},
     ),
-    "heic": (f"data:image/heic;base64,{CODED}", {"chat": ("image/heic", PIXELS), "gemini": ("image/heic", PIXELS), "files": (".heic", PIXELS)}),
-    "bmp": (f"data:image/bmp;base64,{CODED}", {"chat": ("image/bmp", PIXELS), "files": (".bmp", PIXELS)}),
+    "heic": (f"data:image/heic;base64,{CODED}", {"chat": ("image/heic", PIXELS), "gemini": ("image/heic", PIXELS)}),
+    "bmp": (f"data:image/bmp;base64,{CODED}", {"chat": ("image/bmp", PIXELS)}),
     "svg written out": (
         "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='1'/%3E",
-        {"chat": ("image/svg+xml", SVG.encode()), "files": (".svg", SVG.encode())},
+        {"chat": ("image/svg+xml", SVG.encode())},
     ),
     "on the web": (WEB, {"chat": WEB, "anthropic": WEB}),
     "text that is called base64": (f"data:image/png;base64,{SVG}", {}),

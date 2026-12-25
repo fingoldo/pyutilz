@@ -140,7 +140,7 @@ def test_managed_connection_commits_on_clean_exit(monkeypatch):
     from pyutilz.database import psycopg2_pool as pool_mod
 
     conn = _FakeConn()
-    monkeypatch.setattr(pool_mod, "get_connection", lambda dsn, pool_max=8: conn)
+    monkeypatch.setattr(pool_mod, "get_connection", lambda dsn, pool_max=8, **kwargs: conn)
     monkeypatch.setattr(pool_mod, "release_connection", lambda c: None)
 
     with pool_mod.managed_connection("dsn") as c:
@@ -155,7 +155,7 @@ def test_managed_connection_does_not_commit_on_exception(monkeypatch):
     from pyutilz.database import psycopg2_pool as pool_mod
 
     conn = _FakeConn()
-    monkeypatch.setattr(pool_mod, "get_connection", lambda dsn, pool_max=8: conn)
+    monkeypatch.setattr(pool_mod, "get_connection", lambda dsn, pool_max=8, **kwargs: conn)
     monkeypatch.setattr(pool_mod, "_pool", None)
 
     with pytest.raises(RuntimeError):
@@ -174,7 +174,7 @@ def test_managed_connection_does_not_commit_on_exception(monkeypatch):
 
 def test_read_db_settings_skips_unparseable_values_and_keeps_going(monkeypatch, caplog):
     rows = [("a", "12", "int"), ("b", "oops", "int"), ("c", True, "bool"), ("d", "1.5", "float"), ("e", "nope", "float")]
-    monkeypatch.setattr(db, "safe_execute", lambda sql, params=None: rows)
+    monkeypatch.setattr(db, "safe_execute", lambda sql, params=None, **kwargs: rows)
     monkeypatch.setattr(db, "last_db_settings_read_at", None, raising=False)
 
     g = {}
@@ -197,7 +197,7 @@ def test_read_db_settings_skips_unparseable_values_and_keeps_going(monkeypatch, 
 
 def test_create_range_partitions_bigint_degree_accepts_date(monkeypatch):
     statements = []
-    monkeypatch.setattr(db, "safe_execute", lambda sql, params=None: statements.append(sql))
+    monkeypatch.setattr(db, "safe_execute", lambda sql, params=None, **kwargs: statements.append(sql))
 
     # pre-fix: AttributeError: 'datetime.date' object has no attribute 'utctimetuple'
     db.create_postgres_range_partitions("orders", date(2024, 1, 5), date(2024, 1, 6), "day", bigint_degree=3)
@@ -209,7 +209,7 @@ def test_create_range_partitions_bigint_degree_accepts_date(monkeypatch):
 
 def test_create_range_partitions_bigint_degree_still_accepts_datetime(monkeypatch):
     statements = []
-    monkeypatch.setattr(db, "safe_execute", lambda sql, params=None: statements.append(sql))
+    monkeypatch.setattr(db, "safe_execute", lambda sql, params=None, **kwargs: statements.append(sql))
 
     db.create_postgres_range_partitions("orders", datetime(2024, 1, 5, tzinfo=timezone.utc), datetime(2024, 1, 5, tzinfo=timezone.utc), "day", bigint_degree=0)
 
@@ -383,7 +383,7 @@ def test_named_cursor_collision_closes_the_colliding_cursor(monkeypatch):
 
     calls = {"n": 0}
 
-    def fake_get_cursor(cursor_type=None, cursor_factory=None, cursor_name=None, itersize=None):
+    def fake_get_cursor(cursor_type=None, cursor_factory=None, cursor_name=None, itersize=None, **kwargs):
         if cursor_name is not None:
             calls["n"] += 1
             if calls["n"] == 1:

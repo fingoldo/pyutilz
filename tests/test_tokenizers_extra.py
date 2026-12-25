@@ -40,7 +40,7 @@ def test_tokenize_db_reviews_closes_cursor_and_pbar_on_exception():
     fake_pbar = Mock()
 
     with patch("pyutilz.database.db.safe_execute", return_value=fake_cur), patch("tqdm.notebook.tqdm", return_value=fake_pbar), patch(
-        "pyutilz.text.tokenizers.sentencize_text", side_effect=lambda text: text
+        "pyutilz.text.tokenizers.sentencize_text", side_effect=lambda text, **kwargs: text
     ):
         with pytest.raises(RuntimeError, match="boom while tokenizing"):
             tok.tokenize_db_reviews(sql="select 1", tokens={})
@@ -61,7 +61,7 @@ def test_tokenize_db_reviews_closes_cursor_and_pbar_on_fetch_exception():
     fake_pbar = Mock()
 
     with patch("pyutilz.database.db.safe_execute", return_value=fake_cur), patch("tqdm.notebook.tqdm", return_value=fake_pbar), patch(
-        "pyutilz.text.tokenizers.sentencize_text", side_effect=lambda text: text
+        "pyutilz.text.tokenizers.sentencize_text", side_effect=lambda text, **kwargs: text
     ):
         with pytest.raises(RuntimeError, match="server-side cursor died"):
             tok.tokenize_db_reviews(sql="select 1", tokens={})
@@ -172,7 +172,7 @@ def test_tokenize_db_reviews_closes_cursor_and_pbar_on_normal_completion():
     fake_pbar = Mock()
 
     with patch("pyutilz.database.db.safe_execute", return_value=fake_cur), patch("tqdm.notebook.tqdm", return_value=fake_pbar), patch(
-        "pyutilz.text.tokenizers.sentencize_text", side_effect=lambda text: text
+        "pyutilz.text.tokenizers.sentencize_text", side_effect=lambda text, **kwargs: text
     ):
         tok.tokenize_db_reviews(sql="select 1", tokens={})
 

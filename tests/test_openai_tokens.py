@@ -32,7 +32,7 @@ def fake_tiktoken(monkeypatch):
 
 class TestStringCount:
     def test_the_default_encoding_uses_the_shared_counter(self, monkeypatch):
-        monkeypatch.setattr(openai_tokens, "count_tokens", lambda s: 42)
+        monkeypatch.setattr(openai_tokens, "count_tokens", lambda s, **kwargs: 42)
         assert openai_tokens.num_tokens_from_string("anything", "cl100k_base") == 42
 
     def test_a_non_default_encoding_is_counted_by_tiktoken(self, fake_tiktoken):

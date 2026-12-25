@@ -256,7 +256,7 @@ class TestTheFiles:
     ) -> None:
         """Otherwise the function would exist twice, and the next try would refuse the file that the first one has left."""
 
-        def full_disk(path: Path, data: bytes) -> None:
+        def full_disk(path: Path, data: bytes, **kwargs) -> None:
             raise OSError(f"no space left for {path.name}")
 
         monkeypatch.setattr(_source_file, "replace_content", full_disk)

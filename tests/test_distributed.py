@@ -115,9 +115,9 @@ class TestVersioning:
 
         monkeypatch.setattr(distributed_module.db, "db_command", fake_db_command)
         monkeypatch.setattr(distributed_module.db, "safe_execute", lambda *_a, **_k: None)
-        monkeypatch.setattr(distributed_module.system, "get_system_info", lambda only_stats=False: {"host_name": "h", "os_machine_guid": "g", "os_serial": "s"})
+        monkeypatch.setattr(distributed_module.system, "get_system_info", lambda only_stats=False, **kwargs: {"host_name": "h", "os_machine_guid": "g", "os_serial": "s"})
         monkeypatch.setattr(distributed_module.pythonlib, "lookup_in_stack", lambda *_a, **_k: None)
-        monkeypatch.setattr(distributed_module.web, "get_external_ip", lambda: "0.0.0.0")
+        monkeypatch.setattr(distributed_module.web, "get_external_ip", lambda **kwargs: "0.0.0.0")
         monkeypatch.setattr(distributed_module._container, "node_id", None)
 
         distributed_module.register_scraper(scraper_name="s1", app_name="app")
@@ -260,7 +260,7 @@ class TestIdentityRaceCondition:
             if fetch_into is not None and table == "nodes":
                 fetch_into.node_id = _current_identity.node_id
 
-        def fake_get_system_info(only_stats=False):
+        def fake_get_system_info(only_stats=False, **kwargs):
             return {"host_name": "h", "os_machine_guid": "g", "os_serial": "s"}
 
         def fake_safe_execute(sql, data=None, **kwargs):
@@ -278,7 +278,7 @@ class TestIdentityRaceCondition:
         monkeypatch.setattr(distributed_module.db, "safe_execute", fake_safe_execute)
         monkeypatch.setattr(distributed_module.system, "get_system_info", fake_get_system_info)
         monkeypatch.setattr(distributed_module.pythonlib, "lookup_in_stack", lambda *_a, **_k: None)
-        monkeypatch.setattr(distributed_module.web, "get_external_ip", lambda: "0.0.0.0")
+        monkeypatch.setattr(distributed_module.web, "get_external_ip", lambda **kwargs: "0.0.0.0")
 
         # Reset shared container so each run starts unregistered.
         distributed_module._container.node_id = None
@@ -397,7 +397,6 @@ class TestRegisterScraperFlow:
         fake = _RecordingDB(yields=("select", "insert"))
         monkeypatch.setattr(dist, "db", fake)
         monkeypatch.setattr(dist, "_container", type("C", (), {"node_id": None})())
-        monkeypatch.setattr(dist, "heartbeats", [], raising=False)
         beats: list = []
         monkeypatch.setattr(dist, "heartbeat_scraper", lambda **kw: beats.append(kw))
 
@@ -527,7 +526,7 @@ class TestRegisterScraperFallbacks:
 
         monkeypatch.setattr(dist.pythonlib, "lookup_in_stack", lookup)
         external: list = []
-        monkeypatch.setattr(dist.web, "get_external_ip", lambda: external.append(1) or "8.8.8.8")
+        monkeypatch.setattr(dist.web, "get_external_ip", lambda **kwargs: external.append(1) or "8.8.8.8")
         monkeypatch.setattr(dist, "_resolve_node_id", lambda info, scraper_name: 7)
         monkeypatch.setattr(dist.system, "get_system_info", lambda **kw: {"host_name": "h"})
         monkeypatch.setattr(dist, "db", _RecordingDB())

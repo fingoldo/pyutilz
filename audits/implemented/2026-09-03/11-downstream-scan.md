@@ -27,7 +27,7 @@ five "blind on 3.8" repairs are not exercised by this run; the `redundant_test_f
 
 ## Counts by check and severity
 
-### py-ci-shared/src (43 files) -- 26 findings
+#### py-ci-shared/src (43 files) -- 26 findings
 
 | Sev | Check | N |
 |---|---|---|
@@ -42,7 +42,7 @@ five "blind on 3.8" repairs are not exercised by this run; the `redundant_test_f
 | Low | duplicate_function_body_subset | 1 |
 | Low | todo_hygiene | 1 |
 
-### py-ci-shared/tests (36 files) -- 73 findings
+#### py-ci-shared/tests (36 files) -- 73 findings
 
 | Sev | Check | N |
 |---|---|---|
@@ -55,7 +55,7 @@ five "blind on 3.8" repairs are not exercised by this run; the `redundant_test_f
 | P2 | tautological_is_not_none_only_test | 2 |
 | Low | comment_names_missing_symbol | 1 |
 
-### mlframe/src (1728 files) -- 2885 findings
+#### mlframe/src (1728 files) -- 2885 findings
 
 | Sev | Check | N |
 |---|---|---|
@@ -93,7 +93,7 @@ five "blind on 3.8" repairs are not exercised by this run; the `redundant_test_f
 | P2 | readonly_to_numpy_mutation | 1 |
 | Low | redundant_test_fit_call | 1 |
 
-### mlframe/tests (2580 files) -- 5591 findings
+#### mlframe/tests (2580 files) -- 5591 findings
 
 | Sev | Check | N |
 |---|---|---|
@@ -129,7 +129,7 @@ five "blind on 3.8" repairs are not exercised by this run; the `redundant_test_f
 
 99 findings, every one triaged individually (no sampling).
 
-### Real defects
+#### Real defects
 
 | Where | Check | Why it matters |
 |---|---|---|
@@ -142,7 +142,7 @@ five "blind on 3.8" repairs are not exercised by this run; the `redundant_test_f
 | `src/py_ci_shared/docs_inventory_parity.py:141,213` | docstring_args_incomplete (Low) | Two `Args:` sections omitted parameters. **Fixed** - see below. |
 | `tests/test_code_audit_meta.py:165`, `tests/test_content_hash_version_bump_gate.py:168`, `tests/test_loc_budget.py:152`, `tests/test_readme_env_var_parity.py:253` | nondiscriminating_test (P1) | Four `test_double_registration_is_a_noop*` tests contain no assertion at all. They stay green whatever the second registration does, including starting to raise a different exception or ceasing to be a no-op. Cheap fix: assert the registry length is unchanged. |
 
-### Reviewed false positives
+#### Reviewed false positives
 
 | Check | N | FP | Why it misfired |
 |---|---|---|---|
@@ -161,7 +161,7 @@ five "blind on 3.8" repairs are not exercised by this run; the `redundant_test_f
 
 Reviewed-false rate across py-ci-shared: 74 of 99.
 
-### Changes made in py-ci-shared
+#### Changes made in py-ci-shared
 
 One file edited, `src/py_ci_shared/docs_inventory_parity.py` (CRLF preserved; file re-parsed clean afterwards):
 
@@ -176,7 +176,7 @@ Nothing else was touched. No git operation was run in any repo.
 sampled 5-10 findings each and, where the misfire was mechanical, measured over the whole
 population programmatically.
 
-### Real defects worth acting on
+#### Real defects worth acting on
 
 | Where | Check | Why it matters |
 |---|---|---|
@@ -197,7 +197,7 @@ population programmatically.
 
 Individually-actionable defects outside the two suite-wide classes: about 40 of 8476.
 
-### High-volume checks judged mostly noise on mlframe
+#### High-volume checks judged mostly noise on mlframe
 
 | Check | N (src+tests) | Sampled FP | Why it misfired |
 |---|---|---|---|
@@ -215,7 +215,7 @@ Individually-actionable defects outside the two suite-wide classes: about 40 of 
 
 ## Verdict on the scanners
 
-### Ready to point at another repo as-is
+#### Ready to point at another repo as-is
 
 - `mojibake` - 57/57 verified true on mlframe, zero findings on the clean repo. Highest-precision check in the suite; the `_MIN_RUN_LENGTH = 3` repair is holding.
 - `unpicklable_resource_state` - 8/8 real, exactly the pickle-breaking shape, no misfires.
@@ -226,7 +226,7 @@ Individually-actionable defects outside the two suite-wide classes: about 40 of 
 - `duplicate_function_body` - earned its keep on the small repo (found the `_line_of` / `_balanced` / `_refresh_requested` triples immediately); on a 1700-file tree it needs a body-size floor to stay readable.
 - `non_neutral_except_fallback` - both py-ci-shared hits were real fail-open gates. Add an optional-dependency-probe exemption before pointing it at a repo with GPU/numba fallbacks.
 
-### Need work before the next repo
+#### Need work before the next repo
 
 1. **`getattr_unknown_attribute` - 303 findings, 13 of 13 sampled false, no true positive observed in either repo.** The premise ("an attribute of no class in this tree") cannot hold for code touching stdlib, third-party or dynamically-configured objects, which is all real code. It should require what `getattr_literal_on_known_dataclass` requires: a receiver whose class is defined in the scanned tree. As shipped it is the largest noise source among the P1s and should probably be OPT-IN until fixed.
 2. **`parameter_aliasing_mutation` - 11 of 11 false, and they are the suite's only P0s.** Three separate gaps: `x += 1` on a scalar counted as in-place mutation; no branch-exclusivity analysis; no notion of an intentionally shared preallocated buffer. A P0 with a 100% false-positive rate is worse than no check, because it burns the severity.
@@ -237,7 +237,7 @@ Individually-actionable defects outside the two suite-wide classes: about 40 of 
 7. **`todo_hygiene` and `comment_names_missing_symbol`** - both flagged prose that quotes an example rather than makes a claim. A backticked-example exclusion would clear both of their only findings here.
 8. **`broad_except_swallow` (725) and `unthrottled_hot_loop_log` (240)** - not wrong, but unrankable at that volume. Both would benefit from suppressing sites already annotated (`# noqa: BLE001`, an explicit comment) and, for the loop one, from a bound on the loop's plausible iteration count.
 
-### Cross-cutting observation
+#### Cross-cutting observation
 
 The clean repo's 99 findings split roughly 25 real to 74 reviewed-false. mlframe's 8476 reduce to
 about 40 individually-actionable defects plus two genuinely suite-wide classes (57 corrupted
@@ -254,7 +254,7 @@ the line to hold when adding check number 96.
 py-ci-shared/src's 2 read in full, and 30 of mlframe/src's 446 plus 30 of its 240 sampled at random
 and read site by site.
 
-### Measured false-positive rates
+#### Measured false-positive rates
 
 | Check | Tree | Sample | Reviewed false | Rate |
 |---|---|---|---|---|
@@ -269,7 +269,7 @@ story. The optional-dependency-probe exemption is real and is the single largest
 loop-iteration bound is real but only settles a small slice; the bigger loop shape turned out to be
 control flow, not size, plus one outright scanner bug.
 
-### What the false positives had in common
+#### What the false positives had in common
 
 `non_neutral_except_fallback`: (a) the guarded body contains an `import` -- an absent or unusable
 optional dependency is a permanent, expected condition and the substituted flag IS the answer.
@@ -287,7 +287,7 @@ sibling `return`/`raise` exits past, or a sibling `break` exits past when that i
 loop; a loop over a source-visible collection; and `stop_flag.wait(interval)`, which paces a monitor
 thread exactly as `sleep(interval)` does.
 
-### After
+#### After
 
 | Check | pyutilz/src | py-ci-shared/src | mlframe/src |
 |---|---|---|---|

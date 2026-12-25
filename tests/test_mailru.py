@@ -121,7 +121,7 @@ def test_the_agent_header_is_set_because_the_cdn_refuses_requests_without_one(mo
     captured: Dict[str, Any] = {}
     _stub_json(monkeypatch, {"dispatcher": {"body": {"weblink_get": [{"url": "https://host/x"}]}}})
 
-    def _fake_urlopen(request: Any, timeout: int = 0) -> http.client.HTTPResponse:  # unused-ok: fake keeps the real API signature (timeout accepted, nothing to wait on in-memory)
+    def _fake_urlopen(request: Any, timeout: int = 0, **kwargs) -> http.client.HTTPResponse:  # unused-ok: fake keeps the real API signature (timeout accepted, nothing to wait on in-memory)
         captured["headers"] = dict(request.headers)
         return _reply(b"content")
 
@@ -164,7 +164,7 @@ class TestRequestsPinnedExactly:
             def read(self) -> bytes:
                 return b"{}"
 
-        def _fake_urlopen(request: Any, timeout: int = 0) -> _Body:  # unused-ok: fake keeps the real API signature
+        def _fake_urlopen(request: Any, timeout: int = 0, **kwargs) -> _Body:  # unused-ok: fake keeps the real API signature
             sent.append(request)
             return _Body()
 
@@ -189,7 +189,7 @@ class TestRequestsPinnedExactly:
         assert timeouts == [60]
 
         seen: List[int] = []
-        monkeypatch.setattr(mailru, "urlopen_checked", lambda request, timeout=0: seen.append(timeout) or _reply())
+        monkeypatch.setattr(mailru, "urlopen_checked", lambda request, timeout=0, **kwargs: seen.append(timeout) or _reply())
         _stub_json(monkeypatch, {"dispatcher": {"body": {"weblink_get": [{"url": "https://host/x"}]}}})
         mailru.open_public_file(FOLDER, "a.tar.gz")
         assert seen == [600]
@@ -243,7 +243,7 @@ class TestPagingStopCondition:
             def read(self) -> bytes:
                 return b"{}"
 
-        monkeypatch.setattr(mailru, "urlopen_checked", lambda request, timeout=0: seen.append(timeout) or _Body())
+        monkeypatch.setattr(mailru, "urlopen_checked", lambda request, timeout=0, **kwargs: seen.append(timeout) or _Body())
         mailru._get_json("https://example.test/")
         assert seen == [60]
 
@@ -305,7 +305,7 @@ class TestTheBodyOfAFile:
         _stub_json(monkeypatch, {"dispatcher": {"body": {"weblink_get": [{"url": "https://host/x"}]}}})
 
         def _open(response: http.client.HTTPResponse) -> Any:
-            monkeypatch.setattr(mailru, "urlopen_checked", lambda request, timeout=0: response)
+            monkeypatch.setattr(mailru, "urlopen_checked", lambda request, timeout=0, **kwargs: response)
             return mailru.open_public_file(FOLDER, "a.tar.gz")
 
         return _open
