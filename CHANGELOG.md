@@ -119,6 +119,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `ClaudeCodeProvider(on_rate_limit="raise")` raises `ClaudeCodeRateLimitError` (with `reset_in_seconds`) at the subscription's usage limit instead of sleeping until the reset, so a caller with many calls to make can stop; `"wait"` stays the default. `backend="cli"` / `"sdk"` picks the transport (default: the SDK when a supported version is installed).
+- `ClaudeCodeProvider.last_call_summary()`: the fields of `OpenRouterProvider.last_call_summary()` for a Claude Code call, with the model that answered, the whole prompt in tokens and its cached parts, how the answer ended, and the metered cost split by model. A failed call keeps the cost the CLI reported for it, and an unreported figure is None (`attempt_archive` filed it as a cost of 0).
+
 - `pyutilz.dev.carve_by_name`: moves the functions whose names fit a pattern, with everything they need, into a new module beside the old one.
 - `OpenRouterDecisionsClient.possibly_billed_attempts` counts the attempts whose answer was lost, which may be on the bill.
 - `OpenAIProvider`, `GeminiProvider` and `XAIProvider` warn once when the vendor has announced that it switches the model off.
@@ -190,6 +193,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `ClaudeCodeProvider`: every prompt reached the model with a line holding `-` in front of it, because the CLI takes that argument as text and not as "read stdin". When stdin arrived empty, the model answered the dash; now the CLI refuses such a call.
+- `ClaudeCodeProvider` (SDK path): the CLI sent every prompt a second time, to Haiku, to write a title for a session that is not kept, and that call was billed with the answer. It is switched off.
+- `ClaudeCodeProvider`: a failed call raises `ClaudeCodeCallError`, which `except LLMProviderError` catches. It was a bare `RuntimeError`, or a bare `Exception` from the SDK (it is still a `RuntimeError`).
+- `ClaudeCodeProvider` (SDK path) is confined as the CLI path is: it runs in an empty temporary directory, so the `CLAUDE.md` files of the caller's repository no longer go into every prompt; permissions are refused instead of bypassed; no session is stored; and an error or a cancel ends the CLI's whole process tree instead of leaving it running on Windows.
+- `ClaudeCodeProvider`: with an installed claude-code-sdk version it has no patches for, the CLI backend is used. The unpatched SDK was used before, which puts both prompts in the command line.
+- `ClaudeCodeProvider` no longer starts a `claude.cmd` lying in the current directory, where Windows looks first, and finds a native install under `~/.local/bin` that PATH does not name.
+- `ClaudeCodeProvider`: a line of the CLI's output that is valid JSON but no event ended a paid call with an `AttributeError`; it is skipped.
 - `kernel_tuning` cache: a host without cupy (or without an optional distribution) is no longer logged as a warning; it is a debug record.
 - Modules import stdlib and third-party libraries directly, so security gates see their calls; a failed CUDA probe is retried instead of being cached for the process
 - `jsonlib.dumps` writes integers beyond 64 bits instead of raising with orjson.

@@ -90,6 +90,26 @@ class LLMUnparseableResponseError(LLMProviderError):
         self.body_excerpt = body_excerpt
 
 
+class ClaudeCodeCallError(LLMProviderError, RuntimeError):
+    """A Claude Code call ended without an answer: the CLI reported an error or exited without a result, its SDK failed, or the attempts ran out.
+
+    Also a ``RuntimeError``, the bare type these failures were raised as, which ``except LLMProviderError`` did not catch. ``details["result_event"]`` holds the
+    CLI's ``result`` event when it sent one: a call that failed can have been paid for, and the event carries its cost.
+    """
+
+
+class ClaudeCodeRateLimitError(ClaudeCodeCallError):
+    """The subscription's usage limit is reached. Raised instead of waiting for the reset when the provider was built with ``on_rate_limit="raise"``.
+
+    ``reset_in_seconds`` is the wait until the reset the CLI's message names, None when it names none; ``details`` carries it too, for a handler that logs
+    the details of every provider error alike.
+    """
+
+    def __init__(self, message: str, details: dict | None = None, reset_in_seconds: int | None = None):
+        super().__init__(message, {**(details or {}), "reset_in_seconds": reset_in_seconds})
+        self.reset_in_seconds = reset_in_seconds
+
+
 class ClaudeCodeModelMismatchError(LLMProviderError, RuntimeError):
     """Raised when a Claude Code session answers with another model than the one requested.
 

@@ -99,7 +99,7 @@ class TestProv28Prov29ClaudeCodeThinkingAndLimits:
         assert await p._generate_cli("hi", effort="xhigh") == "ok"
         cmd = seen["cmd"]
         assert cmd[cmd.index("--effort") + 1] == "xhigh"
-        assert cmd[-3:] == ["--tools", "", "-"], "--tools stays last before the stdin marker"
+        assert cmd[-2:] == ["--tools", ""], "--tools stays last"
 
     @pytest.mark.parametrize(("model", "out", "ctx"), [("opus", 128_000, 1_000_000), ("haiku", 64_000, 200_000), ("claude-opus-5-5", 128_000, 1_000_000)])
     def test_limits_follow_the_model(self, model: str, out: int, ctx: int) -> None:

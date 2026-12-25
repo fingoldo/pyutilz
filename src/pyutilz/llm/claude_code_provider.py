@@ -1,13 +1,14 @@
 """Claude Code provider - uses your Max subscription through Claude Code.
 
-Supports two backends:
-1. SDK (preferred) -- uses claude-code-sdk Python package, works from nested sessions
-2. CLI fallback -- spawns `claude` CLI subprocess (breaks inside VSCode extension)
+Two backends, chosen with ``backend=``:
+1. ``"sdk"`` -- the claude-code-sdk Python package; the default when a supported version is installed
+2. ``"cli"`` -- the `claude` CLI started directly; bounded by ``timeout``, which the SDK path is not
 """
 
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import os
 import shutil
@@ -16,12 +17,14 @@ import tempfile
 import random
 import threading
 from datetime import datetime, timedelta
+from types import MappingProxyType, SimpleNamespace
 from typing import Any, AsyncIterator
 
 from pyutilz.llm._messages import images_on_disk
 from pyutilz.llm import _reasoning
 from pyutilz.dev.logginglib import ONCE, log_throttle
-from pyutilz.llm.base import LLMProvider, PerCallAttr
+from pyutilz.llm.base import LLMProvider
+from pyutilz.llm._claude_code_accounting import UsageAccountingMixin
 from pyutilz.llm._thinking import claude_code_thinking_tokens  # re-exported: callers import it from here
 from pyutilz.llm._thinking import claude_code_effort
 from pyutilz.llm._claude_models import CLAUDE_CODE_ALIASES, ClaudeModelSpec, claude_model_spec
@@ -31,12 +34,12 @@ from pyutilz.llm._retry import MAX_RETRY_ATTEMPTS
 # here, where it is raised, so existing `from ...claude_code_provider import ClaudeCodeToolUseError`
 # imports keep resolving.
 from pyutilz.llm.exceptions import ClaudeCodeToolUseError  # also re-exported for back-compat; no noqa needed, the name is raised below
+from pyutilz.llm.exceptions import ClaudeCodeCallError, ClaudeCodeRateLimitError, LLMProviderError
 
 logger = logging.getLogger(__name__)
 
 # Carved out 2026-09-07 (see claude_code_cli's docstring); re-exported here so existing importers
 # of these names keep working.
-from pyutilz.llm.claude_code_cli import usage_thinking_tokens
 from pyutilz.llm._claude_code_guards import _assert_argv_shell_safe, _assert_batch_launcher_safe, _assert_model_served, _check_attempt_budget, _strip_json_fence
 from pyutilz.llm.claude_code_cli import (  # re-export, placed after the logger it shares
     DEFAULT_THINKING_DISPLAY,
@@ -58,8 +61,9 @@ from pyutilz.llm.claude_code_cli import (  # re-export, placed after the logger 
     _TIMEZONE_PATTERN,  # noqa: F401 -- re-export, as above
     cli_argv,
     flag_rejected,
+    keep_result_fields,
     run_cli,
-    usage_int,
+    sdk_failure,
     system_prompt_argv_to_file,
     write_system_prompt_file,
 )
@@ -79,7 +83,7 @@ try:
     if _CCSDK_VERSION not in _SUPPORTED_SDK_VERSIONS:
         logger.error(
             "claude-code-sdk version %s is NOT in supported set %s. "
-            "Monkey-patches SKIPPED -- using unpatched SDK. "
+            "Monkey-patches SKIPPED -- using the CLI backend: an unpatched SDK puts both prompts in the command line. "
             "Review and update patches in claude_code_provider.py for this version.",
             _CCSDK_VERSION, sorted(_SUPPORTED_SDK_VERSIONS),
         )
@@ -89,12 +93,15 @@ try:
         from claude_code_sdk._internal import client as _cc_client
         _orig_parse = _mp.parse_message
         def _patched_parse(data):
-            """Wrap ``message_parser.parse_message`` so unknown SDK message types (e.g. ``rate_limit_event``) return None instead of raising ``MessageParseError``."""
+            """Wrap ``message_parser.parse_message``: an unknown message type (e.g. ``rate_limit_event``) gives None, a result message keeps the fields the SDK drops."""
             try:
-                return _orig_parse(data)
+                message = _orig_parse(data)
             except _mp.MessageParseError as exc:
                 logger.warning("_patched_parse: SDK message parse failed, message dropped: %s: %s", type(exc).__name__, exc)
                 return None
+            if isinstance(message, ResultMessage):
+                keep_result_fields(message, data)
+            return message
         _mp.parse_message = _patched_parse
         _cc_client.parse_message = _patched_parse
 
@@ -105,12 +112,12 @@ try:
         _orig_build = _sc.SubprocessCLITransport._build_command
 
         def _patched_build(self):
-            """Wrap ``SubprocessCLITransport._build_command`` to pass the prompt via ``--print -`` (stdin) instead of an inline argv element, avoiding Windows' command-line length limit for non-streaming calls."""
+            """Wrap ``SubprocessCLITransport._build_command`` to leave the prompt out of argv (it goes to stdin), avoiding Windows' command-line length limit for non-streaming calls."""
             cmd = _orig_build(self)
             if not self._is_streaming and "--print" in cmd:
                 try:
-                    idx = cmd.index("--print")
-                    cmd = [*cmd[:idx], "--print", "-"]
+                    # No "-" after it: the CLI takes that as a prompt of its own, not as "read stdin" (see ``cli_argv``).
+                    cmd = [*cmd[: cmd.index("--print")], "--print"]
                 except ValueError:
                     pass
             cmd = system_prompt_argv_to_file(cmd)
@@ -188,9 +195,21 @@ try:
                 raise
         _sc.SubprocessCLITransport._read_messages_impl = _patched_read_messages  # type: ignore[method-assign]
 
+        # -- PATCH 5: the same executable as the CLI backend (never one of the current directory), and its whole process tree ended --
+        _sc.SubprocessCLITransport._find_cli = lambda self: _find_claude_executable()  # type: ignore[method-assign]
+        _orig_close = _sc.SubprocessCLITransport.close
+
+        async def _patched_close(self):
+            """Wrap ``SubprocessCLITransport.close``: an npm install on Windows is started through cmd.exe, and ending that alone leaves the CLI running."""
+            process = self._process
+            if os.name == "nt" and process is not None and process.returncode is None:
+                _kill_process_tree(SimpleNamespace(pid=process.pid, poll=lambda: process.returncode, kill=process.kill))  # type: ignore[arg-type]
+            await _orig_close(self)
+        _sc.SubprocessCLITransport.close = _patched_close  # type: ignore[method-assign]
+
         _PATCHES_APPLIED = True
 
-    _HAS_SDK = True
+    _HAS_SDK = _PATCHES_APPLIED
 except ImportError:
     _HAS_SDK = False
     _PATCHES_APPLIED = False
@@ -221,11 +240,21 @@ def _kill_proc_holder(proc_holder: list) -> None:
         _kill_process_tree(child)
 
 
-class ClaudeCodeProvider(_reasoning.ReasoningCaptureMixin, LLMProvider):
+BACKENDS = (None, "sdk", "cli")
+ON_RATE_LIMIT = ("wait", "raise")
+
+
+class ClaudeCodeProvider(UsageAccountingMixin, _reasoning.ReasoningCaptureMixin, LLMProvider):
     """LLM provider that uses Claude Code for LLM calls (your Max subscription).
 
-    Two backends: SDK (preferred, via `claude-code-sdk`) or CLI fallback.
+    ``backend`` picks the transport: ``"sdk"``, ``"cli"``, or None for the SDK when a supported version is installed and the CLI otherwise. ``on_rate_limit`` says
+    what happens at the subscription's usage limit: ``"wait"`` sleeps until the reset the CLI names (hours) and repeats the call, ``"raise"`` raises
+    :class:`~pyutilz.llm.exceptions.ClaudeCodeRateLimitError`, so a caller with many calls to make can stop.
     """
+
+    # Class-level, so that a bare instance (tests build one with __new__) has them.
+    backend: str | None = None
+    on_rate_limit: str = "wait"
 
     # Class-level default so a bare instance (tests build one with __new__ and set the fields
     # they care about) has a sane value: an int rebound with += becomes an instance attribute on
@@ -237,19 +266,6 @@ class ClaudeCodeProvider(_reasoning.ReasoningCaptureMixin, LLMProvider):
 
     #: Set once, for the whole process, when an installed CLI rejects ``--thinking-display`` (older than 2.1.296): later calls do not send it.
     _thinking_display_unsupported = False
-
-    # Per-call "last successful call" state -- contextvar-backed via PerCallAttr, NOT plain
-    # instance attributes (2026-09-03 audit F08). generate_batch() fires N concurrent
-    # self.generate() calls on ONE shared, factory-cached provider; as plain attributes the
-    # ResultMessage and its cost/cache figures leaked between in-flight calls, so a call could
-    # bill another call's cost twice or fall back to tiktoken estimates for its own.
-    _last_usage: PerCallAttr = PerCallAttr(lambda: {"input_tokens": 0, "output_tokens": 0, "reasoning_tokens": 0})
-    _last_result_message: PerCallAttr = PerCallAttr(lambda: None)
-    last_cost_usd: PerCallAttr = PerCallAttr(lambda: 0.0)
-    last_cache_creation_input_tokens: PerCallAttr = PerCallAttr(lambda: 0)
-    last_cache_read_input_tokens: PerCallAttr = PerCallAttr(lambda: 0)
-    last_session_id: PerCallAttr = PerCallAttr(lambda: None)
-    last_num_turns: PerCallAttr = PerCallAttr(lambda: None)
 
     _PERCALL_METADATA_ATTRS: tuple[str, ...] = (
         *LLMProvider._PERCALL_METADATA_ATTRS,
@@ -265,9 +281,19 @@ class ClaudeCodeProvider(_reasoning.ReasoningCaptureMixin, LLMProvider):
         max_concurrent: int = 1,
         timeout: int = 2400,
         thinking_display: str | None = DEFAULT_THINKING_DISPLAY,
+        on_rate_limit: str = "wait",
+        backend: str | None = None,
     ):
         if thinking_display is not None and thinking_display not in THINKING_DISPLAYS:
             raise ValueError(f"thinking_display must be one of {THINKING_DISPLAYS} or None, got {thinking_display!r}")
+        if on_rate_limit not in ON_RATE_LIMIT:
+            raise ValueError(f"on_rate_limit must be one of {ON_RATE_LIMIT}, got {on_rate_limit!r}")
+        if backend not in BACKENDS:
+            raise ValueError(f"backend must be one of {BACKENDS}, got {backend!r}")
+        if backend == "sdk" and not _HAS_SDK:
+            raise ImportError("backend='sdk' needs claude-code-sdk in a version this provider patches; install one, or use backend='cli'")
+        self.on_rate_limit = on_rate_limit
+        self.backend = backend
         # What the CLI is asked to put in the thinking blocks of its stream: a SUMMARY of the reasoning (the raw tokens are not available
         # on this path). None sends no flag, which is the old behaviour: empty thinking blocks.
         self.thinking_display = thinking_display
@@ -293,30 +319,6 @@ class ClaudeCodeProvider(_reasoning.ReasoningCaptureMixin, LLMProvider):
         self.total_cost_usd = 0.0
         self.total_cache_creation_input_tokens = 0
         self.total_cache_read_input_tokens = 0
-
-    def get_session_cost(self) -> dict:
-        """Return cost data, sourced from ResultMessage.usage when SDK path
-        ran, falling back to tiktoken estimates for the CLI path.
-
-        ``total_cost_usd`` is what Claude's SDK reports for this session,
-        even on Max subscription -- subscription users still pay nothing
-        out-of-pocket, but the underlying API cost is informative for
-        understanding session burn against weekly limits.
-        """
-        return {
-            "calls": self._call_count,
-            "successful_calls": self._successful_call_count,
-            "prompt_tokens": self.total_prompt_tokens,
-            "cache_hit_tokens": self.total_cache_read_input_tokens,
-            "cache_miss_tokens": max(0, self.total_prompt_tokens - self.total_cache_read_input_tokens),
-            "cache_creation_input_tokens": self.total_cache_creation_input_tokens,
-            "cache_read_input_tokens": self.total_cache_read_input_tokens,
-            "completion_tokens": self.total_completion_tokens,
-            "reasoning_tokens": self.total_reasoning_tokens,
-            "input_cost_usd": 0.0,
-            "output_cost_usd": 0.0,
-            "total_cost_usd": self.total_cost_usd,
-        }
 
     @property
     def _spec(self) -> ClaudeModelSpec:
@@ -424,7 +426,7 @@ class ClaudeCodeProvider(_reasoning.ReasoningCaptureMixin, LLMProvider):
             attempt += 1
             _check_attempt_budget(attempt, max_attempts)
             try:
-                transport = self._generate_sdk if _HAS_SDK else self._generate_cli
+                transport = self._generate_sdk if _HAS_SDK and self.backend != "cli" else self._generate_cli
                 result = await transport(prompt, system, **transport_kwargs)
                 if json_mode:
                     result = _strip_json_fence(result)
@@ -475,11 +477,13 @@ class ClaudeCodeProvider(_reasoning.ReasoningCaptureMixin, LLMProvider):
         return timeout_attempts
 
     async def _pause_for_rate_limit(self, e: Exception) -> None:
-        """Sleep until the rate-limit window reported by ``e`` resets (one hour when the reset time cannot be parsed)."""
+        """Sleep until the rate-limit window reported by ``e`` resets (one hour when the reset time cannot be parsed), or raise when built with ``on_rate_limit="raise"``."""
         error_msg = str(e)
         stderr = getattr(e, "stderr", "")
         full_msg = f"{error_msg} {stderr}"
         wait_seconds = _parse_reset_wait_seconds(full_msg)
+        if self.on_rate_limit == "raise":
+            raise ClaudeCodeRateLimitError(error_msg, getattr(e, "details", None), reset_in_seconds=wait_seconds) from e
         if wait_seconds is None:
             wait_seconds = 3600
             logger.warning(
@@ -495,52 +499,6 @@ class ClaudeCodeProvider(_reasoning.ReasoningCaptureMixin, LLMProvider):
                 reset_dt.strftime("%H:%M:%S"), wait_seconds, error_msg[:200],
             )
         await asyncio.sleep(wait_seconds)
-
-    def _record_call_usage(self, prompt: str, system: str | None, result: str) -> None:
-        """Record token counts, cost and session metadata for a finished call (SDK ResultMessage when present, else tiktoken)."""
-        # Prefer the SDK's ResultMessage usage / cost over a
-        # tiktoken estimate (wrong tokenizer for Claude). Falls
-        # back to tiktoken on the CLI path or if the SDK didn't
-        # surface a ResultMessage with usage.
-        rm = getattr(self, "_last_result_message", None)
-        rm_usage = getattr(rm, "usage", None) if rm is not None else None
-        if rm_usage is not None:
-            in_tok = usage_int(rm_usage, "input_tokens")
-            out_tok = usage_int(rm_usage, "output_tokens")
-            cache_create = usage_int(rm_usage, "cache_creation_input_tokens")
-            cache_read = usage_int(rm_usage, "cache_read_input_tokens")
-            cost = float(getattr(rm, "total_cost_usd", 0.0) or 0.0)
-            sid = getattr(rm, "session_id", None)
-            nturns = getattr(rm, "num_turns", None)
-            self.last_cache_creation_input_tokens = cache_create
-            self.last_cache_read_input_tokens = cache_read
-            self.total_cache_creation_input_tokens += cache_create
-            self.total_cache_read_input_tokens += cache_read
-            self.last_cost_usd = cost
-            self.total_cost_usd += cost
-            if isinstance(sid, str):
-                self.last_session_id = sid
-            if isinstance(nturns, int):
-                self.last_num_turns = nturns
-        else:
-            from pyutilz.llm.token_counter import count_tokens as _count_tok
-            in_tok = _count_tok(prompt) + _count_tok(system or "")
-            out_tok = _count_tok(result)
-            self.last_cache_creation_input_tokens = 0
-            self.last_cache_read_input_tokens = 0
-        # The billed count when the result carries it (the CLI withholds the thinking TEXT, so an estimate from it is 0).
-        reported = usage_thinking_tokens(rm_usage) if rm_usage is not None else None
-        reasoning_tok = reported if reported is not None else _reasoning.estimate_tokens(self.last_reasoning_text)
-        self._last_usage = {
-            "input_tokens": in_tok,
-            "output_tokens": out_tok,
-            "reasoning_tokens": reasoning_tok,
-            "cache_creation_input_tokens": self.last_cache_creation_input_tokens,
-            "cache_read_input_tokens": self.last_cache_read_input_tokens,
-        }
-        self.total_prompt_tokens += in_tok
-        self.total_completion_tokens += out_tok
-        self.total_reasoning_tokens += reasoning_tok
 
     def _thinking_transport_kwargs(self, thinking: bool | str | int | None) -> dict[str, Any]:
         """``thinking_tokens`` (MAX_THINKING_TOKENS) and/or ``effort`` (``--effort``) for a ``thinking=`` request.
@@ -570,6 +528,8 @@ class ClaudeCodeProvider(_reasoning.ReasoningCaptureMixin, LLMProvider):
         'CLAUDE_AGENT_SDK_VERSION',
         'ANTHROPIC_API_KEY',
     })
+    #: Set for every child: on the SDK path the CLI otherwise sends the whole prompt to Haiku too, for the title of a session that is not kept, and bills that call.
+    _CHILD_ENV = MappingProxyType({"CLAUDE_CODE_DISABLE_TERMINAL_TITLE": "1"})
 
     async def _generate_sdk(
         self,
@@ -588,50 +548,58 @@ class ClaudeCodeProvider(_reasoning.ReasoningCaptureMixin, LLMProvider):
         """One SDK call; ``thinking_display`` goes to the CLI as ``--thinking-display`` when set."""
         async with self.semaphore:
             self._reset_per_call_state()
-            override_env = {k: "" for k in self._NESTED_BLOCK_VARS if k in os.environ}
+            override_env = {**self._CHILD_ENV, **{k: "" for k in self._NESTED_BLOCK_VARS if k in os.environ}}
             if thinking_tokens is not None:
                 override_env["MAX_THINKING_TOKENS"] = str(thinking_tokens)
 
-            opts = self._build_sdk_options(system, effort, override_env, thinking_display)
+            # Empty, for the reasons `_generate_cli_once` gives, and one more: the CLI reads the CLAUDE.md files of its directory and of those above it into the prompt.
+            child_cwd = tempfile.mkdtemp(prefix="claude-cwd-")
+            opts = self._build_sdk_options(system, effort, override_env, thinking_display, child_cwd)
 
             logger.info("SDK call: model=%s prompt=%d system=%d", self.model, len(prompt), len(system or ""))
+            stream = cc_query(prompt=prompt, options=opts)
+            try:
+                return await self._read_sdk_stream(prompt, stream)
+            except (LLMProviderError, OSError):
+                raise
+            except Exception as exc:
+                raise sdk_failure(exc) from exc
+            finally:
+                # An error raised inside the loop leaves the generator suspended, and the CLI running until the garbage collector closes it.
+                if inspect.isasyncgen(stream):
+                    await stream.aclose()
+                shutil.rmtree(child_cwd, ignore_errors=True)
 
-            result_text = None
-            msg_count = 0
-            msg_types = []
-            async for msg in cc_query(prompt=prompt, options=opts):
-                msg_count += 1
-                if msg is None:
-                    # The SDK's async iterator is typed as never yielding None; the guard is
-                    # defensive because a None here would crash the isinstance chain below.
-                    msg_types.append("None")  # type: ignore[unreachable]
-                    continue
-                msg_types.append(type(msg).__name__)
-                msg_type = type(msg).__name__
+    async def _read_sdk_stream(self, prompt: str, stream: Any) -> str:
+        """The answer of one SDK message stream; the usage, the model that answered and the reasoning become this call's metadata."""
+        result_text = None
+        msg_types: list[str] = []
+        async for msg in stream:
+            msg_type = "None" if msg is None else type(msg).__name__  # `_patched_parse` gives None for a message the SDK does not know
+            msg_types.append(msg_type)
+            if msg is None:
+                continue
+            if isinstance(msg, ResultMessage):
+                # The real usage, cost and session metadata, rather than a tiktoken estimate by a wrong tokenizer; an error result carries them too.
+                self._last_result_message = msg
+                if getattr(msg, "is_error", False) is True:
+                    # An API error surfaced as result text used to be returned as the answer. Raised as text
+                    # so a rate-limit notice still reaches generate()'s rate-limit wait.
+                    raise ClaudeCodeCallError(f"Claude Code reported an error: {msg.result or msg.subtype}")
+                if isinstance(msg.result, str) and msg.result:
+                    result_text = msg.result
+            elif msg_type == "AssistantMessage":
+                self.last_served_model = getattr(msg, "model", None)
+                _assert_model_served(self.model, self.last_served_model)
+                text = self._assistant_message_text(msg)
+                if text is not None:
+                    result_text = text if result_text is None else result_text + text
+        return self._finalize_sdk_text(prompt, result_text, len(msg_types), msg_types)
 
-                if isinstance(msg, ResultMessage):
-                    if getattr(msg, "is_error", False) is True:
-                        # An API error surfaced as result text used to be returned as the answer. Raised as text
-                        # so a rate-limit notice still reaches generate()'s rate-limit wait.
-                        self._last_result_message = msg
-                        raise RuntimeError(f"Claude Code reported an error: {msg.result or msg.subtype}")
-                    if isinstance(msg.result, str) and msg.result:
-                        result_text = msg.result
-                    # Capture the real usage / cost / session metadata from the SDK rather than inferring with tiktoken
-                    # against a wrong tokenizer.
-                    self._last_result_message = msg
-                elif msg_type == "AssistantMessage":
-                    _assert_model_served(self.model, getattr(msg, "model", None))
-                    text = self._assistant_message_text(msg)
-                    if text is not None:
-                        if result_text is None:
-                            result_text = text
-                        else:
-                            result_text += text
-            return self._finalize_sdk_text(prompt, result_text, msg_count, msg_types)
-
-    def _build_sdk_options(self, system: str | None, effort: str | None, override_env: dict[str, str], thinking_display: str | None = None) -> ClaudeCodeOptions:
-        """Build the SDK options for one call: no system-prompt folding, no tools, no ambient MCP servers."""
+    def _build_sdk_options(
+        self, system: str | None, effort: str | None, override_env: dict[str, str], thinking_display: str | None = None, cwd: str | None = None
+    ) -> ClaudeCodeOptions:
+        """Build the SDK options for one call: no system-prompt folding, no tools, no ambient MCP servers, no permissions, no stored session."""
         # The system prompt stays where it belongs. 2026-09-07: this used to fold it into
         # the user message above 6000 combined characters -- so on every real call, the
         # system prompt here being tens of kilobytes -- and set system to "". That throws
@@ -643,17 +611,25 @@ class ClaudeCodeProvider(_reasoning.ReasoningCaptureMixin, LLMProvider):
         opts = ClaudeCodeOptions(
             model=self.model,
             system_prompt=system or "",
-            permission_mode="bypassPermissions",
             max_turns=1,
             env=override_env,
+            cwd=cwd,
             # "strict-mcp-config" (a valueless CLI flag: the SDK emits `--strict-mcp-config` for a
             # None value) makes the session use ONLY MCP servers passed via --mcp-config -- none are
             # passed here, so no MCP server at all is loaded. Without it, every MCP server configured
-            # in the INVOKING USER's global/project config is loaded into this session, and since
-            # permissions are bypassed its tools would be auto-approved. `--tools ""` does not cover
-            # them: it scopes only the built-in tool set. This provider is text-generation-only, so
-            # no ambient MCP configuration is ever wanted.
-            extra_args={"tools": "", "strict-mcp-config": None, **({"effort": effort} if effort else {}), **({"thinking-display": thinking_display} if thinking_display else {})},
+            # in the INVOKING USER's global/project config is loaded into this session, and `--tools ""`
+            # does not cover them: it scopes only the built-in tool set. This provider is
+            # text-generation-only, so no ambient MCP configuration is ever wanted. The rest is what
+            # `cli_argv` sends, for the reasons given there: permissions used to be BYPASSED here.
+            extra_args={
+                "restricted": None,
+                "permission-prompts": "none",
+                "no-session-persistence": None,
+                "strict-mcp-config": None,
+                **({"effort": effort} if effort else {}),
+                **({"thinking-display": thinking_display} if thinking_display else {}),
+                "tools": "",
+            },
         )
 
         _tools_val = opts.extra_args.get("tools") if opts.extra_args else None
@@ -700,7 +676,7 @@ class ClaudeCodeProvider(_reasoning.ReasoningCaptureMixin, LLMProvider):
         """Return the stripped answer, raising when the SDK produced no result at all."""
         if result_text is None:
             logger.error("SDK produced no result after %d messages: %s", msg_count, msg_types)
-            raise RuntimeError("Claude Code SDK produced no result")
+            raise ClaudeCodeCallError("Claude Code SDK produced no result")
         stripped = result_text.strip()
         if not stripped:
             logger.warning("SDK returned empty response: model=%s prompt_len=%d msgs=%d types=%s", self.model, len(prompt), msg_count, msg_types)
@@ -755,8 +731,6 @@ class ClaudeCodeProvider(_reasoning.ReasoningCaptureMixin, LLMProvider):
                 system_prompt_file = write_system_prompt_file(system)
                 cmd.extend(["--system-prompt-file", system_prompt_file])
 
-            cmd.append("-")
-
             # On Windows the resolved executable may be `claude.cmd`, which CreateProcess runs
             # through the shell parser whatever `shell=False` says -- so the nosec below depends
             # on argv carrying no untrusted text, not on shell=False alone. That property holds
@@ -766,7 +740,7 @@ class ClaudeCodeProvider(_reasoning.ReasoningCaptureMixin, LLMProvider):
 
             logger.debug("Running Claude CLI: %s...", cmd[0])
 
-            sub_env = {k: v for k, v in os.environ.items() if k not in self._NESTED_BLOCK_VARS}
+            sub_env = {**{k: v for k, v in os.environ.items() if k not in self._NESTED_BLOCK_VARS}, **self._CHILD_ENV}
             if thinking_tokens is not None:
                 sub_env["MAX_THINKING_TOKENS"] = str(thinking_tokens)
 
@@ -794,15 +768,10 @@ class ClaudeCodeProvider(_reasoning.ReasoningCaptureMixin, LLMProvider):
                 returncode, stdout, stderr, result_event = await loop.run_in_executor(
                     None, run_cli, cmd, prompt, sub_env, child_cwd, self.timeout, proc_holder, cancel_evt
                 )
-                # Set here rather than inside ``run_cli``: that runs in an executor thread with its
-                # own (empty) context, so a PerCallAttr write there would be invisible to the caller.
-                if result_event is not None:
-                    self._last_result_message = _CliResultMessage(result_event)
-                    # The reasoning summary the CLI put in its thinking blocks (empty unless ``--thinking-display`` was sent), served as
-                    # ``last_reasoning_text`` like every other provider's reasoning.
-                    self._reasoning_fragments = _reasoning.collect([], self._last_result_message.thinking_text)
-                    _assert_model_served(self.model, self._last_result_message.served_model)
+                self._keep_cli_result(result_event)
+                _assert_model_served(self.model, self.last_served_model)
             except RuntimeError as exc:
+                self._keep_cli_result(getattr(exc, "details", {}).get("result_event"))
                 # An older CLI that does not know ``--thinking-display`` exits with "unknown option" and no result event, which ``run_cli`` reports
                 # as "produced no result. stderr: ..."; that, and only that, is repeated without the flag.
                 if thinking_display and flag_rejected(str(exc)):
@@ -821,9 +790,21 @@ class ClaudeCodeProvider(_reasoning.ReasoningCaptureMixin, LLMProvider):
 
             if returncode != 0:
                 error_msg = stderr or stdout or "Unknown error"  # audit-exempt: default_via_or -- empty stderr means no stderr text; falling through to stdout is intended
-                raise RuntimeError(f"Claude CLI failed (code {returncode}): {error_msg}")
+                raise ClaudeCodeCallError(f"Claude CLI failed (code {returncode}): {error_msg}")
 
             return stdout.strip()  # type: ignore[no-any-return]  # stdout comes from an asyncio subprocess pipe read decoded through an untyped helper
+
+    def _keep_cli_result(self, event: dict | None) -> None:
+        """Serve the CLI's ``result`` event as this call's metadata: usage, cost, the model that answered and the reasoning summary. A failed call has them too.
+
+        Not done inside ``run_cli``: that runs in an executor thread with its own (empty) context, so a PerCallAttr write there would be invisible to the caller.
+        """
+        if event is None:
+            return
+        message = _CliResultMessage(event)
+        self._last_result_message = message
+        self.last_served_model = message.served_model
+        self._reasoning_fragments = _reasoning.collect([], message.thinking_text)
 
     async def generate_json(
         self,
