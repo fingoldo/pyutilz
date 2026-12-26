@@ -18,6 +18,7 @@ import shutil
 from typing import Any, Dict, List, Optional, Tuple
 
 from pyutilz.core import jsonlib
+from pyutilz.core._log_throttle import ONCE, log_throttle
 
 from . import journal
 from ._common import logger
@@ -113,7 +114,8 @@ def _copy_foreign(directory: str, host_dir: str) -> None:
             shutil.copy2(os.path.join(directory, name), temporary)
             os.replace(temporary, target)
         except OSError as e:
-            logger.warning("kernel_tuning_cache: %s cannot be copied to %s: %s", name, host_dir, e)
+            if log_throttle(f"kernel_tuning_old_layout:copy:{target}", ONCE):
+                logger.warning("kernel_tuning_cache: %s cannot be copied to %s: %s", name, host_dir, e)
         finally:
             with contextlib.suppress(OSError):  # swallow-ok: gone already when it has become the target
                 os.remove(temporary)
@@ -138,7 +140,8 @@ def _remove_carried(directory: str, host_dir: str) -> None:
                 if ours or (root == directory and os.path.isfile(copy) and filecmp.cmp(path, copy, shallow=False)):
                     os.remove(path)
             except OSError as e:
-                logger.warning("kernel_tuning_cache: %s cannot be removed: %s", path, e)
+                if log_throttle(f"kernel_tuning_old_layout:remove:{directory}", ONCE):
+                    logger.warning("kernel_tuning_cache: %s cannot be removed, nor perhaps others like it: %s", path, e)
         with contextlib.suppress(OSError):  # swallow-ok: not empty, so something in it is kept
             os.rmdir(root)
     if os.path.isdir(directory):
