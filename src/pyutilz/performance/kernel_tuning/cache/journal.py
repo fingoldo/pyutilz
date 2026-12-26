@@ -157,7 +157,10 @@ def version(host_dir: str) -> Tuple[int, int]:
     """Size and time of the journal of ``host_dir``, which differ after every write; (0, 0) when there is none."""
     try:
         found = os.stat(journal_path(host_dir))
-    except OSError:  # audit-exempt: non_neutral_except_fallback -- no journal yet: the first write makes one, and with it another answer
+    except FileNotFoundError:  # best-effort: no journal yet; the first write makes one, and with it another answer
+        return 0, 0
+    except OSError as e:  # audit-exempt: non_neutral_except_fallback -- the answer differs from every real one, so the caller reads the journal again
+        logger.warning("kernel_tuning_cache: %s cannot be looked at: %s", journal_path(host_dir), e)
         return 0, 0
     return found.st_size, found.st_mtime_ns
 

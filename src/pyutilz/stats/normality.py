@@ -244,7 +244,7 @@ def anderson_darling_normal(x: np.ndarray) -> tuple:
         m1 += d
         s2 += d * d
     m1 /= n  # what the rounded ``mu`` is off by
-    s2 = (s2 - n * m1 * m1) / (n - 1.0)
+    s2 = (s2 - n * m1 * m1) / (n - 1.0)  # moment-ok: sums of x - mu, so m1 is no more than the rounding of mu
     if s2 <= 0.0:
         return (np.nan, np.nan)
     sd = math.sqrt(s2)
