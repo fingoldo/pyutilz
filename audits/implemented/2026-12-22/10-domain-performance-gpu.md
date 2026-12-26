@@ -212,7 +212,7 @@
 - **Suggested fix**: Collect exceptions per thread and return inf (with the same warning) if any thread failed. Regression test: a backend that raises on its later calls with concurrency 4 returns inf.
 
 ### KTC-28 (P3) _atomic_write_json raises and leaves a temp file on anything but OSError - src/pyutilz/performance/kernel_tuning/cache/cache_persistence.py:74-83
-- **Disposition**: RESOLVED - fixed in 03350f2: the payload is serialised before a file is made, and a folder that cannot be made is reported like any other failed write (tests/performance/kernel_tuning/test_cache_persistence.py::TestAtomicWrite).
+- **Disposition**: RESOLVED - fixed in 03350f2: the payload is serialised before a file is made, and a folder that cannot be made is reported like any other failed write (tests/performance/kernel_tuning/test_cache_persistence.py::TestWrite).
 - **Verification**: CONFIRMED - reproduced: a payload with a non-JSON value raised TypeError and left `x.json.<pid>.<rand>.tmp` behind.
 - **Problem**: `dumps` runs inside the open file, and only OSError is handled and cleaned up. `os.makedirs` at line 74 is outside the `try`, so an unwritable cache directory raises too, although the docstring says a failed cache write 'must never break dispatch'.
 - **Failure scenario**: A tuner returns a region with a numpy scalar, or the cache volume is read-only: `update()` raises, and the temp files are never collected because the readers and GC match only `*.json`.

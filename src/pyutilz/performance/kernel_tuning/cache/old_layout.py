@@ -124,7 +124,8 @@ def convert_old_layout(root: Optional[str] = None, *, remove: bool = False) -> D
     """
     from .cache_base import cache_dir, host_dir_of
 
-    root = root or cache_dir()
+    if root is None:
+        root = cache_dir()
     counts = {}
     for name in sorted(os.listdir(root)):
         directory = os.path.join(root, name)

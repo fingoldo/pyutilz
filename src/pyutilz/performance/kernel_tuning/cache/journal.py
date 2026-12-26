@@ -101,7 +101,7 @@ def _locked(host_dir: str) -> Iterator[bool]:
             yield owned
         finally:
             if owned:
-                with contextlib.suppress(OSError):  # closing the file releases it as well
+                with contextlib.suppress(OSError):  # swallow-ok: closing the file releases it as well
                     _unlock(f)
 
 
@@ -120,7 +120,7 @@ def _parsed(data: bytes) -> List[Dict[str, Any]]:
     return out
 
 
-def _read_bytes(path: str, retries: int = 5) -> bytes:
+def _read_bytes(path: str, retries: int = 5, backoff: float = 0.01) -> bytes:
     """The content of ``path``, empty when there is none. On Windows the file cannot be opened in the instant in which it is replaced, hence the retries."""
     for attempt in range(retries):
         try:
@@ -132,7 +132,7 @@ def _read_bytes(path: str, retries: int = 5) -> bytes:
             if attempt == retries - 1:
                 logger.warning("kernel_tuning_cache: %s cannot be read, its tunings are not used: %s", path, e)
             else:
-                time.sleep(0.01 * (attempt + 1))
+                time.sleep(backoff * (attempt + 1))
     return b""
 
 

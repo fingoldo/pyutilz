@@ -7,7 +7,6 @@ Split out of ``cache_class.py``; mixed into the class there, so every method kee
 from __future__ import annotations
 
 import contextlib
-import functools
 import hashlib
 from pyutilz.core import jsonlib
 import os
@@ -20,7 +19,6 @@ from ._common import _CacheState, logger
 from .cache_base import _NO_CODE_VERSION, _pid_alive, _sweep_budget_seconds, hw_fingerprint
 
 
-@functools.lru_cache(maxsize=1)
 def _pid_scope() -> str:
     """Names the set of processes among which a pid means something: this machine since it was started and, on Linux, this container.
 

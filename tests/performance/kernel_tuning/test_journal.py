@@ -159,7 +159,7 @@ class TestCompaction:
         monkeypatch.setattr(journal, "_MIN_COMPACT_BYTES", 1000)
         rewrites = []
         real = journal._compact
-        monkeypatch.setattr(journal, "_compact", lambda path: rewrites.append(1) or real(path))
+        monkeypatch.setattr(journal, "_compact", lambda *a, **k: rewrites.append(1) or real(*a, **k))
         for number in range(200):
             journal.append(host, [_tuning(f"kernel {number}")])
         assert len(journal.read_tunings(host)) == 200
