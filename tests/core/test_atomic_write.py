@@ -257,7 +257,7 @@ class TestReplaceContent:
         path.write_bytes(b"old")
 
         def rights(*change: str) -> str:
-            return subprocess.run(["icacls", str(path), *change], capture_output=True, check=True, text=True, errors="replace").stdout
+            return subprocess.run(["icacls", str(path), *change], capture_output=True, check=True, text=True, errors="replace").stdout  # noqa: S607 - from PATH
 
         inherited = rights()
         rights("/inheritance:d")

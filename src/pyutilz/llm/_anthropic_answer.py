@@ -66,6 +66,9 @@ class StreamedMessage:
     def add(self, event: Any) -> None:
         """Take in the next event.
 
+        Args:
+            event: One event of the stream.
+
         Raises:
             ValueError: it is no object.
         """
@@ -124,6 +127,12 @@ def is_streamed(response: Any) -> bool:
 
 async def message_in_one_piece(response: Any) -> dict[str, Any]:
     """The message in a reply that is no stream.
+
+    Args:
+        response: The HTTP reply.
+
+    Returns:
+        The message as a dictionary.
 
     Raises:
         anthropic.APIStatusError: the reply has an error in the place of a message, although its status is 200.

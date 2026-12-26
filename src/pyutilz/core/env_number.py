@@ -35,6 +35,9 @@ def env_number(name: str, default: float, *, minimum: float = 0.0) -> float:
         name: the variable.
         default: the answer when the variable is unset or empty, and, with a warning, when it holds no finite number or one below ``minimum``.
         minimum: the smallest number that makes sense.
+
+    Returns:
+        The number, or ``default``.
     """
     raw = os.environ.get(name, "").strip()
     if not raw:

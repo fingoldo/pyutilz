@@ -113,6 +113,12 @@ class CIReport:
 def _gh(args: Sequence[str]) -> str:
     """What the `gh` CLI prints for ``args``.
 
+    Args:
+        args: The arguments of ``gh``.
+
+    Returns:
+        Its standard output.
+
     Raises:
         FileNotFoundError: `gh` is not installed.
         subprocess.CalledProcessError: It reported a failure; what it said is in ``stderr``.

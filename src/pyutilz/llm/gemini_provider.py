@@ -437,6 +437,13 @@ class GeminiProvider(LLMProvider):
     async def _response_to(self, contents: Any, config: Any) -> Any:
         """What the API answers to one request, as an object of the SDK.
 
+        Args:
+            contents: The contents of the request.
+            config: The generation config.
+
+        Returns:
+            The response object.
+
         Raises:
             LLMUnparseableResponseError: the status is 200, but the body is empty or no JSON, such as the page of a proxy. The SDK makes a response with
                 nothing in it out of an empty one. A prompt that is blocked has a reason in its feedback, and tokens that were read.

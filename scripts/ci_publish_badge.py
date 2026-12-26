@@ -39,7 +39,7 @@ def _environment(token: str) -> Dict[str, str]:
 
 def git(folder: Path, env: Dict[str, str], *arguments: str, check: bool = True) -> int:
     """Run git in ``folder`` and return its exit code; with ``check`` an error raises."""
-    return subprocess.run(["git", *arguments], cwd=folder, env=env, check=check).returncode  # nosec B603 B607 - no shell, git from the runner's PATH
+    return subprocess.run(["git", *arguments], cwd=folder, env=env, check=check).returncode  # noqa: S607  # nosec B603 B607 - no shell, git from the runner's PATH
 
 
 def publish_once(source: Path, remote: str, message: str, env: Dict[str, str]) -> bool:

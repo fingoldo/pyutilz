@@ -63,7 +63,8 @@ def _claude_in_path_folders() -> Iterator[str]:
 def _install_locations() -> "tuple[str, ...]":
     """Where the npm and the native installers put the CLI, for a process whose PATH does not name the folder."""
     home = os.path.expanduser("~")
-    if sys.platform != "win32":
+    platform = sys.platform  # read into a name, so that mypy checks both branches on every platform
+    if platform != "win32":
         folders = (os.path.join(home, ".local", "bin"), os.path.join(home, ".npm-global", "bin"), os.path.join(home, "node_modules", ".bin"), os.path.join(home, ".yarn", "bin"))
         return tuple(os.path.join(folder, "claude") for folder in (*folders, "/usr/local/bin"))
     npm_prefix = os.environ.get("APPDATA", "")

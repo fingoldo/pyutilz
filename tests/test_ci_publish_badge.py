@@ -33,7 +33,7 @@ def script(monkeypatch):
 @pytest.fixture
 def remote(tmp_path):
     folder = tmp_path / "remote.git"
-    subprocess.run(["git", "init", "--quiet", "--bare", str(folder)], check=True, env=_git_env())
+    subprocess.run(["git", "init", "--quiet", "--bare", str(folder)], check=True, env=_git_env())  # noqa: S607 - from PATH
     return folder
 
 
@@ -47,7 +47,7 @@ def _branch(remote):
     """The files on the branch with their text, and the messages of its commits, the newest first."""
 
     def git(*arguments):
-        return subprocess.run(["git", *arguments], cwd=remote, check=True, capture_output=True, text=True, encoding="utf-8", env=_git_env()).stdout
+        return subprocess.run(["git", *arguments], cwd=remote, check=True, capture_output=True, text=True, encoding="utf-8", env=_git_env()).stdout  # noqa: S607 - from PATH
 
     files = git("ls-tree", "--name-only", "badges").split()
     return {name: git("show", f"badges:{name}") for name in files}, git("log", "--format=%s", "badges").splitlines()

@@ -279,7 +279,7 @@ def test_the_offline_switch_is_spelled_like_every_other_one(tmp_path, monkeypatc
     assert CachedHttpClient(tmp_path, offline_env_var="MY_OFFLINE").offline() is on
 
 
-@pytest.mark.parametrize("reply", [_refusal(404), _refusal(429, Retry_After="999"), lambda: _full(b"{bad"), lambda: _full(b"x" * 99), urllib.error.URLError("no route")], ids=repr)
+@pytest.mark.parametrize("reply", [_refusal(404), _refusal(429, Retry_After="999"), lambda: _full(b"{bad"), lambda: _full(b"x" * 99), urllib.error.URLError("no route")], ids=["404", "429", "bad_json", "too_long", "no_route"])
 def test_no_log_line_shows_the_key_in_the_address(client, serve, caplog, monkeypatch, reply):
     key = "k3y" * 11  # pragma: allowlist secret
     serve(reply)

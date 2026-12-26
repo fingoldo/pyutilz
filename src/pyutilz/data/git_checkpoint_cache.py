@@ -104,6 +104,10 @@ def write_bytes_checkpoint(cache_path: Path, checkpoint_path: Path) -> None:
     A no-op if ``cache_path`` does not exist yet or is empty: :func:`read_bytes_with_checkpoint_fallback` takes an empty file for a lost
     one, so it must not replace the checkpoint that it would be restored from.
 
+    Args:
+        cache_path: The file to take the snapshot of.
+        checkpoint_path: Where the compressed snapshot goes.
+
     Raises:
         sqlite3.DatabaseError: the database is damaged, or another connection keeps it locked for several seconds. The checkpoint stays as it was.
     """

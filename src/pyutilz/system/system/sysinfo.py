@@ -109,6 +109,9 @@ _MACHINE_IDS = {
 def _own_machine_id() -> str:
     """The id that the operating system has for this machine, blank (with a warning) when it has none to give.
 
+    Returns:
+        The id, or a blank string.
+
     Raises:
         subprocess.TimeoutExpired: The answer took too long. It is not replaced by another id: the same machine would then be registered as a new one, only
             because it was busy at that moment.

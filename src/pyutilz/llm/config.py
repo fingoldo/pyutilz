@@ -126,6 +126,13 @@ def clean_api_key(provider: str, api_key: str) -> str:
     No HTTP header can hold one, nor any control character, nor a letter beyond ASCII. With such a key every request would fail like a broken connection
     and be repeated for hours, and some clients show the key in their error.
 
+    Args:
+        provider: The name of the provider, for the error text.
+        api_key: The key as it was read.
+
+    Returns:
+        The key without surrounding white space.
+
     Raises:
         ValueError: there is one inside of the key. The text does not show the key.
     """
@@ -140,6 +147,15 @@ def clean_api_key(provider: str, api_key: str) -> str:
 
 def resolve_api_key(provider: str, variable: str, api_key: Optional[str], stored: Any) -> str:
     """The key for ``provider``: ``api_key`` when the caller gave one, else ``stored``, the ``SecretStr`` that the settings hold, or None.
+
+    Args:
+        provider: The name of the provider.
+        variable: The environment variable named in the error text.
+        api_key: The caller's key, or None.
+        stored: The key from the settings, or None.
+
+    Returns:
+        The cleaned key.
 
     Raises:
         ValueError: there is no key, and the text says where one is looked for; or the key cannot be one, see :func:`clean_api_key`.

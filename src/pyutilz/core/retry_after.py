@@ -25,6 +25,9 @@ def retry_after_seconds(raw: object, *, max_seconds: Optional[float] = None, acc
         accept_http_date: also read the form with a date, ``Wed, 21 Oct 2026 07:28:00 GMT``. Off by default, because the wait is then as long as the
             two clocks differ. A date that has passed gives 0.
         now: the current time as a Unix timestamp; by default the system clock.
+
+    Returns:
+        The seconds, or None.
     """
     if raw is None:
         return None

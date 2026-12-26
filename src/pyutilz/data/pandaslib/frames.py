@@ -484,6 +484,12 @@ def share_dataframe(df: pd.DataFrame) -> pd.DataFrame:
 
     Every column needs a plain numpy dtype: numbers, booleans, dates without a time zone.
 
+    Args:
+        df: The frame to copy.
+
+    Returns:
+        The copy in shared memory.
+
     Raises:
         TypeError: a column holds Python objects or has a dtype of pandas' own (text, categories, nullable numbers, dates with a time zone). Such values
             do not lie in one flat buffer; convert the column (to category codes, for example) or leave it out.
@@ -533,6 +539,13 @@ def _constant_mask(df: pd.DataFrame, caller: str) -> np.ndarray:
 
 def _labels_where(df: pd.DataFrame, mask: np.ndarray) -> list:
     """The labels of the columns that ``mask`` selects by position, each label once.
+
+    Args:
+        df: The frame whose columns are labelled.
+        mask: One boolean per column.
+
+    Returns:
+        The labels of the selected columns.
 
     Raises:
         ValueError: a label belongs to a selected column and to one that is not, so it cannot stand for the first alone.

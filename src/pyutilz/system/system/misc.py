@@ -210,6 +210,9 @@ def get_max_affordable_workers_count(reservedCores: int = 1, ram_per_worker_gb: 
         reservedCores: Physical cores that stay free for other use; every other one gets a worker.
         ram_per_worker_gb: The memory that one worker needs, in GB. It limits the number to what the memory that is free now can hold;
             without it only the cores count.
+
+    Returns:
+        The number of workers.
     """
     import psutil
 
@@ -336,6 +339,12 @@ def _watched_gpus(gpu_ids: list) -> _List[_Tuple[_Any, _Any]]:
     """``(id, GPU)`` for every GPU to look at, with the readings that GPUtil has now: those of ``gpu_ids`` that exist, or all of them when it is empty.
 
     The ids are the numbers that CUDA gives the GPUs in this process, as everywhere else in this package; GPUtil has those of nvidia-smi.
+
+    Args:
+        gpu_ids: The CUDA ids to look at; empty means all.
+
+    Returns:
+        The ``(id, GPU)`` pairs.
 
     Raises:
         ImportError: GPUtil is not installed.

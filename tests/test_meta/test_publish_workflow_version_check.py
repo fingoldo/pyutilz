@@ -53,7 +53,7 @@ def _bash_can_read_repo() -> bool:
     exception escapes before a result is ever stored.
     """
     try:
-        probe = subprocess.run(["bash", "-c", 'V=$(echo ok); test -f pyproject.toml && test "$V" = ok'], cwd=str(_REPO_ROOT), capture_output=True, timeout=30, check=False)
+        probe = subprocess.run(["bash", "-c", 'V=$(echo ok); test -f pyproject.toml && test "$V" = ok'], cwd=str(_REPO_ROOT), capture_output=True, timeout=30, check=False)  # noqa: S607 - from PATH
     except subprocess.TimeoutExpired:
         return False  # a bash that cannot answer `echo ok` in 30 s (cold WSL, host under load) is not usable here
     return probe.returncode == 0
@@ -76,7 +76,7 @@ def _run_check_script(script: str, ref_name: str) -> subprocess.CompletedProcess
     env = dict(os.environ)
     env["GITHUB_REF_NAME"] = ref_name
     return subprocess.run(
-        ["bash", "-c", script],
+        ["bash", "-c", script],  # noqa: S607 - from PATH
         cwd=str(_REPO_ROOT),
         env=env,
         capture_output=True,

@@ -109,7 +109,7 @@ def test_the_pin_carries_every_module_we_import():
     package_dir = Path(py_ci_shared.__file__).resolve().parent
     checkout = package_dir.parent.parent  # src/py_ci_shared -> the checkout root, when the package is a git checkout
     listing = subprocess.run(  # nosec B603 B607 - fixed argv against the checkout that owns the imported package
-        ["git", "ls-tree", "--name-only", f"{sha}:src/py_ci_shared"], cwd=str(checkout), capture_output=True, text=True, check=False, env=_git_env()
+        ["git", "ls-tree", "--name-only", f"{sha}:src/py_ci_shared"], cwd=str(checkout), capture_output=True, text=True, check=False, env=_git_env()  # noqa: S607 - from PATH
     )
     if listing.returncode != 0:
         # CI installs from the pin into site-packages, where the installed package IS the pinned commit; the import check covers it.

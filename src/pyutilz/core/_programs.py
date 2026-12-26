@@ -38,6 +38,9 @@ def find_program(name: str, also_in: Sequence[str] = ()) -> Optional[str]:
     Args:
         name: The bare name, without a folder and on Windows without an ending.
         also_in: Folders to search after those of PATH.
+
+    Returns:
+        The path, or None.
     """
     if os.path.basename(name) != name:
         raise ValueError(f"find_program looks up a bare name, not {name!r}")
@@ -58,6 +61,13 @@ def run_program(argv: Sequence[str], timeout: float) -> "subprocess.CompletedPro
 
     The program gets no input, so that one which asks for a password ends instead of waiting for the terminal. Outside Windows it answers in English whatever
     the language of the user is, because whoever reads the answer looks for English labels.
+
+    Args:
+        argv: The program and its arguments.
+        timeout: Seconds after which the program is ended.
+
+    Returns:
+        The finished process.
 
     Raises:
         subprocess.TimeoutExpired: The program took longer than ``timeout`` seconds; it has been ended.

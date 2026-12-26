@@ -147,8 +147,8 @@ def install(wheel: Wheel, extra: str, folder: Path) -> Path:
     python = environment / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
     brackets = "" if extra == CORE else f"[{extra}]"
     requirement = f"pyutilz{brackets} @ {wheel.path.resolve().as_uri()}"
-    subprocess.run(["uv", "venv", "--quiet", "--python", sys.executable, str(environment)], check=True)  # nosec B603 B607 - uv from the runner's PATH
-    subprocess.run(["uv", "pip", "install", "--quiet", "--python", str(python), requirement], check=True)  # nosec B603 B607 - as above
+    subprocess.run(["uv", "venv", "--quiet", "--python", sys.executable, str(environment)], check=True)  # noqa: S607  # nosec B603 B607 - uv from the runner's PATH
+    subprocess.run(["uv", "pip", "install", "--quiet", "--python", str(python), requirement], check=True)  # noqa: S607  # nosec B603 B607 - as above
     return python
 
 

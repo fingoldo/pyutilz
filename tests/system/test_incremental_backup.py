@@ -376,7 +376,7 @@ def test_a_task_script_hands_every_value_on_unchanged(tmp_path: Path) -> None:
     env = {"URL": "https://h/p%40ss?a=1&b=%2F", "SAID": 'he said "x & y" 100%'}
     script = tmp_path / "task.cmd"
     script.write_bytes(ib.task_script(home, ["show.py", *argv], home / "t & t.log", env).encode("ascii"))
-    subprocess.run(["cmd.exe", "/d", "/c", str(script)], check=True, timeout=60)
+    subprocess.run(["cmd.exe", "/d", "/c", str(script)], check=True, timeout=60)  # noqa: S607 - from PATH
     assert json.loads((home / "t & t.log").read_text(encoding="ascii")) == [str(home), argv, env["URL"], env["SAID"]]
 
 

@@ -48,9 +48,9 @@ class CsrIndPtrConstructor:
 
         Args:
             dtype: dtype of the resulting matrix's data array.
-            shape: (rows, columns) of the result. Without it the shape ends at the largest index, so empty trailing rows or columns are lost.
             clear_source: if True, empty the internal buffers after building, leaving the
                 instance reusable for the next matrix.
+            shape: (rows, columns) of the result. Without it the shape ends at the largest index, so empty trailing rows or columns are lost.
 
         Returns:
             The built scipy csr_matrix.
@@ -94,9 +94,9 @@ class CsrRowColConstructor:
 
         Args:
             dtype: dtype of the resulting matrix's data array.
-            shape: (rows, columns) of the result. Without it the shape ends at the largest index, so empty trailing rows or columns are lost.
             clear_source: if True, empty the internal buffers after building, leaving the
                 instance reusable for the next matrix.
+            shape: (rows, columns) of the result. Without it the shape ends at the largest index, so empty trailing rows or columns are lost.
 
         Returns:
             The built scipy csr_matrix.

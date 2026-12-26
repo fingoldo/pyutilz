@@ -57,6 +57,12 @@ def _can_be_made_again(exc: BaseException) -> bool:
 async def _read_batch(request: Awaitable[Any]) -> Any:
     """The batch that the API describes in its reply to ``request``.
 
+    Args:
+        request: The call that is to be awaited.
+
+    Returns:
+        The batch.
+
     Raises:
         LLMUnparseableResponseError: what came with a status of 200 is no batch, but the page of a proxy or half a reply. The SDK gives a text back as it is.
     """

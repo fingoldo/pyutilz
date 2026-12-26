@@ -36,10 +36,11 @@ try:
 except ImportError:  # optional extra 'database': absent in a core-only install
     psycopg2 = None
 
+register_vector: Any
 try:
-    from pgvector.psycopg2 import register_vector
+    from pgvector.psycopg2 import register_vector  # type: ignore[no-redef]
 except ImportError:
-    register_vector = None  # type: ignore[assignment]
+    register_vector = None
 
 from pyutilz.core._optional import require
 from pyutilz.database._keepalives import TCP_KEEPALIVES
