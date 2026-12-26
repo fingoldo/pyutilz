@@ -29,7 +29,7 @@ import inspect
 import logging
 import textwrap
 from functools import lru_cache
-from typing import Any, Callable
+from typing import Any, Callable, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -67,6 +67,13 @@ def _find_named_def(tree: ast.AST, name: Any) -> Any:
 _JIT_DECORATORS = frozenset({"jit", "njit", "vectorize", "guvectorize"})
 
 
+def _last_name(node: ast.expr) -> Optional[str]:
+    """``njit`` for ``njit`` and for ``numba.njit``, None for anything but a name. Read off the tree: before Python 3.9 there is no text of a node to split."""
+    if isinstance(node, ast.Attribute):
+        return node.attr
+    return node.id if isinstance(node, ast.Name) else None
+
+
 def _decorator_call_args(target: Any) -> list:
     """Canonical text of every argument of the jit decorators, folded into the hash.
 
@@ -75,7 +82,7 @@ def _decorator_call_args(target: Any) -> list:
     """
     deco_args: list = []
     for deco in target.decorator_list:
-        if isinstance(deco, ast.Call) and _canonical(deco.func).rsplit(".", 1)[-1] in _JIT_DECORATORS:
+        if isinstance(deco, ast.Call) and _last_name(deco.func) in _JIT_DECORATORS:
             deco_args += [_canonical(a) for a in deco.args]
             deco_args += [f"{kw.arg}={_canonical(kw.value)}" for kw in deco.keywords]
     return deco_args

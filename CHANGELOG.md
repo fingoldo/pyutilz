@@ -194,6 +194,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `json_pg_dumps`: text outside Latin-1 is quoted without a connection too; it raised, or lost letters.
+- `stats.normality`: the statistics are exact for values far from zero with a small spread.
+- `compute_code_version` counts the arguments of `njit` on Python 3.8 too.
 - `kernel_tuning`: tunings of one Python or numpy environment no longer push out those of another on the same machine.
 - `kernel_tuning`: twin machines or containers with a shared cache folder no longer steal each other's running sweep.
 - `kernel_tuning`: a forked child no longer hangs on a lock that a thread of the parent held.

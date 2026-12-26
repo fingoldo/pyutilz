@@ -32,7 +32,8 @@ def test_cli_renders_and_gates_on_an_unknown_severity(tmp_path: Path, capsys, mo
     object.__setattr__(stray, "line", 1)
     object.__setattr__(stray, "snippet", "x = 1")
     object.__setattr__(stray, "detail", "d")
-    monkeypatch.setattr(_cli, "run_all", lambda *a, **k: [stray])
+    monkeypatch.setattr(_cli, "run_all_checked", lambda *a, **k: ([stray], {}))
+    (tmp_path / "x.py").write_text("x = 1\n", encoding="utf-8")
 
     assert cli_main([str(tmp_path), "--min-severity", "P0"]) == 1
     assert "stray" in capsys.readouterr().out

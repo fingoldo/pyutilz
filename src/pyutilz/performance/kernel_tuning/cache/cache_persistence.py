@@ -60,6 +60,7 @@ class _CachePersistenceMixin(_CacheState):
             return None
         if self._path == host_cache_dir():  # a cache in a folder of the caller's choice has nothing to do with what older versions left in the usual one
             import_old_layout(self._path, cache_dir(), hw_fingerprint())
+        self._journal_seen = journal.version(self._path)  # before the read: a write in between is then seen as new
         kernels: dict = self._local_kernels(self._path)
         if self._remote is not None:
             self._pull_remote_kernels(self._remote, kernels)
@@ -187,8 +188,24 @@ class _CachePersistenceMixin(_CacheState):
         }
 
     def _kernel_entry(self, kernel_name: str) -> Optional[dict]:
-        """The entry of one kernel. The first question loads the whole journal, one read of one file; every later one is a dict lookup."""
-        return cast("Optional[dict]", self._ensure_loaded().get("kernels", {}).get(kernel_name))
+        """The entry of one kernel. The first question loads the whole journal, one read of one file; every later one is a dict lookup.
+
+        For a kernel without a tuning the journal is read again when it has changed: another process, or another cache in this one, may have tuned it since."""
+        entry = self._ensure_loaded().get("kernels", {}).get(kernel_name)
+        if entry is None and self._path is not None and not self._in_memory and journal.version(self._path) != self._journal_seen:
+            self._add_new_kernels(self._path)
+            entry = self._ensure_loaded().get("kernels", {}).get(kernel_name)
+        return cast("Optional[dict]", entry)
+
+    def _add_new_kernels(self, host_dir: str) -> None:
+        """Take over the kernels that got their first tuning since the journal was read; what this cache knows already stays as it is."""
+        seen = journal.version(host_dir)
+        found = self._local_kernels(host_dir)
+        with self._lock:
+            kernels = self._ensure_loaded()["kernels"]
+            for name, entry in found.items():
+                kernels.setdefault(name, entry)
+            self._journal_seen = seen
 
     def _ensure_loaded(self) -> dict:
         """Return the live cache payload (loaded once per process). On

@@ -218,8 +218,8 @@ class TestClaudeCodeRealUsage:
         out = p.get_session_cost()
         assert out["total_cost_usd"] == 0.0042
         assert out["cache_hit_tokens"] == 800
-        # cache_miss_tokens = prompt - cache_read
-        assert out["cache_miss_tokens"] == 400
+        # The CLI counts the tokens read from the cache apart from those of the prompt.
+        assert out["cache_miss_tokens"] == 1200
 
 
 class TestExceptAsVariableShadowingPattern:

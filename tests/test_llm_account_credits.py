@@ -274,6 +274,7 @@ class TestClaudeCodeCheckAccountLimitsReaping:
 
         fake_proc = MagicMock()
         fake_proc.pid = 12345
+        fake_proc.returncode = None  # still running
         fake_proc.kill = MagicMock()
         fake_proc.wait = AsyncMock(return_value=0)
         fake_proc.communicate = AsyncMock(side_effect=_asyncio.TimeoutError())

@@ -60,6 +60,11 @@ def find_torn_reads(tree: ast.Module) -> List[int]:
     return sorted(set(found))
 
 
+def _index(node: ast.Subscript) -> str:
+    """The dump of what stands in the brackets; Python 3.8 wraps it in ``ast.Index``."""
+    return ast.dump(node.slice.value if type(node.slice).__name__ == "Index" else node.slice)
+
+
 def find_test_then_read(tree: ast.Module) -> List[int]:
     """Lines of ``if key in d`` whose body reads ``d[key]`` without a lock, where the module also removes from ``d``."""
     shrinking: Set[str] = set()
@@ -78,7 +83,7 @@ def find_test_then_read(tree: ast.Module) -> List[int]:
             continue
         for stmt in node.body:
             if any(
-                isinstance(sub, ast.Subscript) and isinstance(sub.ctx, ast.Load) and id(sub) not in locked and ast.dump(sub.value) == container and ast.dump(sub.slice) == key
+                isinstance(sub, ast.Subscript) and isinstance(sub.ctx, ast.Load) and id(sub) not in locked and ast.dump(sub.value) == container and _index(sub) == key
                 for sub in ast.walk(stmt)
             ):
                 found.append(node.lineno)

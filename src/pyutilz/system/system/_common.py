@@ -26,7 +26,7 @@ import platform as _platform
 import subprocess as _subprocess  # nosec B404 - only its exceptions and the type of its answer are used here; run_program starts the probes
 
 from pyutilz.core._programs import find_program as _find_program, run_program as _run_program
-from pyutilz.core.env_number import finite_float
+from pyutilz.core.env_number import finite_float as _finite_float
 
 # ----------------------------------------------------------------------------------------------------------------------------
 # Child processes
@@ -115,7 +115,7 @@ def remove_nas(obj: _Any, keep_text: Optional[_Callable[[str], object]] = None) 
     elif isinstance(obj, list):
         return [remove_nas(item, keep_text) for item in obj if item != "N/A"]
     elif isinstance(obj, str):
-        number = finite_float(obj)
+        number = _finite_float(obj)
         if number is None:
             logger.debug("remove_nas: %r is not a finite number, kept as-is", obj)
             return obj
@@ -348,7 +348,7 @@ def get_wmi_obj_as_dict(
 def _convert_wmi_value(prop: str, value: _Any, ensure_float: set, ensure_int: set, decode_dict: dict) -> _Any:
     """Convert one WMI property value: float, int (truncation logged), a decoder from ``decode_dict``, or as-is."""
     if prop in ensure_float:
-        number = finite_float(value)
+        number = _finite_float(value)
         value = value if number is None else number
     elif prop in ensure_int:
         try:

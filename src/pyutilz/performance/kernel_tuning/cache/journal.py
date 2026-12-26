@@ -153,6 +153,15 @@ def _live_tunings(records: Iterable[Dict[str, Any]]) -> List[Dict[str, Any]]:
     return [record for _position, record in sorted((pair for pairs in by_kernel.values() for pair in pairs), key=lambda pair: pair[0])]
 
 
+def version(host_dir: str) -> Tuple[int, int]:
+    """Size and time of the journal of ``host_dir``, which differ after every write; (0, 0) when there is none."""
+    try:
+        found = os.stat(journal_path(host_dir))
+    except OSError:  # audit-exempt: non_neutral_except_fallback -- no journal yet: the first write makes one, and with it another answer
+        return 0, 0
+    return found.st_size, found.st_mtime_ns
+
+
 def imported_sources(host_dir: str) -> Dict[str, float]:
     """The sources of older records that this journal has taken over already, each with the time of the newest file that was in it then."""
     notes = b"\n".join(line for line in _read_bytes(journal_path(host_dir)).split(b"\n") if b'"imported"' in line)  # the few that matter, before any is parsed

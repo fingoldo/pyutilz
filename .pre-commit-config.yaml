@@ -197,7 +197,7 @@ repos:
   # The first two args are the defaults of this hook. The cache is its own because the
   # whole-project hook runs another mypy release, and each discards what the other stored.
   - repo: https://github.com/pre-commit/mirrors-mypy
-    rev: v2.5.0
+    rev: v2.4.1
     hooks:
       - id: mypy
         files: '^src/pyutilz/(stats/|text/secrets_scrub\.py|system/(single_flight_cache|monitoring)\.py|web/proxy/|llm/openrouter_provider/)'

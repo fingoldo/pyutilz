@@ -89,13 +89,18 @@ def _entries(client: CachedHttpClient) -> list:
     return [jsonlib.loads(path.read_bytes()) for path in client.cache_dir.rglob("*.json")]
 
 
+def _declared() -> http.client.HTTPResponse:
+    return _reply(b"<doc>first half", "Content-Length: 1000")
+
+
+def _chunked() -> http.client.HTTPResponse:
+    return _reply(b"5\r\n<doc>\r\nff\r\nfirst half", "Transfer-Encoding: chunked")
+
+
 class TestBodyCutShort:
     """The connection breaks in the middle of the body."""
 
-    DECLARED = staticmethod(lambda: _reply(b"<doc>first half", "Content-Length: 1000"))
-    CHUNKED = staticmethod(lambda: _reply(b"5\r\n<doc>\r\nff\r\nfirst half", "Transfer-Encoding: chunked"))
-
-    @pytest.mark.parametrize("cut", [DECLARED, CHUNKED], ids=["declared", "chunked"])
+    @pytest.mark.parametrize("cut", [_declared, _chunked], ids=["declared", "chunked"])
     @pytest.mark.parametrize("max_bytes", [cached_client.DEFAULT_MAX_RESPONSE_BYTES, None], ids=["capped", "uncapped"])
     def test_the_document_is_asked_for_again(self, client, serve, cut, max_bytes):
         client.max_bytes = max_bytes
@@ -103,7 +108,7 @@ class TestBodyCutShort:
         assert client.get_text(URL, "tag") == "<doc>whole</doc>"
         assert len(server.requests) == 2
 
-    @pytest.mark.parametrize("cut", [DECLARED, CHUNKED], ids=["declared", "chunked"])
+    @pytest.mark.parametrize("cut", [_declared, _chunked], ids=["declared", "chunked"])
     def test_half_a_document_is_neither_returned_nor_stored(self, client, serve, cut):
         server = serve(cut)
         assert client.get_text(URL, "tag") is None

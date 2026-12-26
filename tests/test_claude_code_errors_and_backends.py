@@ -17,6 +17,9 @@ from pyutilz.llm import claude_code_cli as cli
 from pyutilz.llm import claude_code_provider as ccp
 from pyutilz.llm.exceptions import ClaudeCodeCallError, ClaudeCodeRateLimitError, LLMProviderError
 
+#: The SDK path counts the tokens of an answer that came without usage; the published encoding would be downloaded.
+pytestmark = pytest.mark.usefixtures("every_byte_is_a_token")
+
 LIMIT = "You've hit your limit \u00b7 resets 3am (Europe/Berlin)"
 
 
@@ -245,8 +248,9 @@ def test_an_unknown_choice_is_refused(wrong):
 
 def test_the_sdk_backend_is_refused_without_a_supported_sdk(monkeypatch):
     monkeypatch.setattr(ccp, "_HAS_SDK", False)
-    with pytest.raises(ImportError, match="claude-code-sdk"):
+    with pytest.raises(ImportError, match=r"claude-code-sdk.*backend='cli'"):
         ccp.ClaudeCodeProvider(backend="sdk")
+    assert ccp.ClaudeCodeProvider(backend="cli").backend == "cli", "the advice of the error works"
 
 
 # ---- the SDK path is confined as the CLI path is -------------------------------------------------------------------------------------------

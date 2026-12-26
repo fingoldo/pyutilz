@@ -3,6 +3,7 @@
 
 import pytest
 import polars as pl
+from polars.testing import assert_frame_equal
 from datetime import datetime, timedelta
 from unittest.mock import patch
 
@@ -233,7 +234,8 @@ class TestBuildAggregateFeaturesAdvanced:
         out = self._built(df, othersvals_at_extremums=True, othersvals_excluded_fields=["c"])
         assert self._starting_with("c_at_", out) == []
         assert out["b_at_c_max"].to_list() == [30.0]
-        assert self._built(df, othersvals_at_extremums=True, othersvals_excluded_fields=["c", "no_such_field"], exclude_fields=["nor_this_one"]).equals(out)
+        # Not bit for bit: polars adds the values of a column in an order that differs between two runs.
+        assert_frame_equal(self._built(df, othersvals_at_extremums=True, othersvals_excluded_fields=["c", "no_such_field"], exclude_fields=["nor_this_one"]), out)
     def test_othersvals_with_filter_field(self):
         # The extremum and the other value come from the rows of the subgroup, and the filter field is not among the others.
         df = pl.DataFrame({"a": [1.0, 2.0, 3.0, 4.0], "b": [10.0, 20.0, 30.0, 40.0], "cat": ["x", "x", "y", "y"]})

@@ -52,6 +52,29 @@ class TestLocalKernels:
         assert _CachePersistenceMixin._local_kernels(str(tmp_path)) == {}
 
 
+class TestTuningsOfOtherProcesses:
+    REGIONS = ({"n_max": None, "variant": "v"},)
+
+    def test_a_kernel_tuned_after_the_load_is_found(self, cache):
+        """A long-lived process took the kernels it had not met before the load for untuned until its end, and swept them again."""
+        cache.update("a", axes=["n"], regions=list(self.REGIONS))
+        assert cache.lookup("b", n=1) is None
+        ktc.KernelTuningCache(path=cache._path).update("b", axes=["n"], regions=list(self.REGIONS))
+        assert cache.lookup("b", n=1) == {"variant": "v"}
+
+    def test_the_journal_is_not_read_again_while_it_stays_the_same(self, cache, monkeypatch):
+        cache.update("a", axes=["n"], regions=list(self.REGIONS))
+        cache.lookup("b", n=1)
+        monkeypatch.setattr(cache, "_local_kernels", lambda _path: pytest.fail("read again"))
+        assert cache.lookup("b", n=1) is None
+
+    def test_an_answer_that_was_given_does_not_change_under_the_caller(self, cache):
+        cache.update("a", axes=["n"], regions=list(self.REGIONS))
+        ktc.KernelTuningCache(path=cache._path).update("a", axes=["n"], regions=[{"n_max": None, "variant": "other"}])
+        assert cache.lookup("b", n=1) is None
+        assert cache.lookup("a", n=1) == {"variant": "v"}
+
+
 class TestWrite:
     @pytest.mark.parametrize("obstacle", ["a value that is not JSON", "a folder that cannot be made"])
     def test_a_failed_write_is_not_the_business_of_the_caller(self, tmp_path, caplog, obstacle):

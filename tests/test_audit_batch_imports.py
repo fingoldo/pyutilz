@@ -1,5 +1,6 @@
 """Legacy aliases, imports that wait, and JSON that is the same whichever backend is installed."""
 
+import ast
 import os
 import subprocess
 import sys
@@ -47,9 +48,13 @@ def test_number_keys_are_sorted_by_their_text_in_the_stdlib_form_too():
     assert jsonlib._stdlib_dumps({10: 1, 9: 2}, None, True, False) == '{"10":1,"9":2}'
 
 
-def test_only_jit_arguments_of_decorators_count(tmp_path, monkeypatch):
+@pytest.mark.parametrize("unparse", [True, False], ids=["unparse", "without unparse, as in Python 3.8"])
+def test_only_jit_arguments_of_decorators_count(tmp_path, monkeypatch, unparse):
+    if not unparse:
+        monkeypatch.delattr(ast, "unparse", raising=False)
+
     def version(decorator):
-        name = f"mod_{abs(hash(decorator))}"
+        name = f"mod_{abs(hash((decorator, unparse)))}"
         (tmp_path / f"{name}.py").write_text(f"def label(**kw):\n    return lambda f: f\nnjit = label\n\n@{decorator}\ndef kernel(x):\n    return x\n")
         monkeypatch.syspath_prepend(str(tmp_path))
         return compute_code_version(__import__(name).kernel)

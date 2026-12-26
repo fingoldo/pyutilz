@@ -164,6 +164,7 @@ class KernelTuningCache(_CachePersistenceMixin, _CacheSweepClaimMixin, _CacheTun
         self._lock = threading.RLock()
         self._remote_lock = threading.Lock()
         self._loaded: Optional[dict] = None  # None until first load() call
+        self._journal_seen: Tuple[int, int] = (0, 0)  # ``journal.version`` at the last read
         # Optional shared remote store (PYUTILZ_KERNEL_REMOTE=s3://...). None
         # for in-memory caches or when no remote is configured -> local-only.
         # Annotated explicitly: the two assignments below otherwise join to bare ``object``, which

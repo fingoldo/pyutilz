@@ -38,7 +38,7 @@ import gc
 import ctypes
 import tracemalloc
 import ctypes.wintypes
-from functools import lru_cache
+from functools import lru_cache as _lru_cache
 
 # ----------------------------------------------------------------------------------------------------------------------------
 # Memory
@@ -125,7 +125,7 @@ _PROCESS_SET_QUOTA = 0x0100
 _QUOTA_LIMITS_HARDWS_MIN_DISABLE = 0x00000002
 
 
-@lru_cache(maxsize=1)
+@_lru_cache(maxsize=1)
 def _kernel32() -> _Any:
     """The functions of Windows that trim_windows_process_memory needs, with their types. A library object of our own: the types set on ``ctypes.windll`` would
     hold for everybody else in the process who uses it."""

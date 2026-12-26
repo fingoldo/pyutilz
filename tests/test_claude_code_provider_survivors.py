@@ -257,7 +257,7 @@ class TestCostAndTokens:
     def test_a_subscription_call_is_never_priced(self):
         assert ClaudeCodeProvider().estimate_cost(10**6, 10**6) == 0.0
 
-    def test_counting_tokens_without_an_api_key_falls_back_to_the_local_counter(self, monkeypatch):
+    def test_counting_tokens_without_an_api_key_falls_back_to_the_local_counter(self, monkeypatch, every_byte_is_a_token):
         import asyncio
 
         from pyutilz.llm.token_counter import count_tokens

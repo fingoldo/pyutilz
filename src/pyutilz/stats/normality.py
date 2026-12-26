@@ -135,18 +135,26 @@ def dagostino_k2(x: np.ndarray) -> tuple:
         mu += x[i]
     mu /= n
 
+    m1 = 0.0
     m2 = 0.0
     m3 = 0.0
     m4 = 0.0
     for i in range(n):
         d = x[i] - mu
         d2 = d * d
+        m1 += d
         m2 += d2
         m3 += d2 * d
         m4 += d2 * d2
+    m1 /= n
     m2 /= n
     m3 /= n
     m4 /= n
+    # ``mu`` is rounded, and far from zero by more than the statistic can bear (values around 1e9 with a spread of 1): m1 is what it is off by, and these are the
+    # moments about the true mean.
+    m4 += m1 * (-4.0 * m3 + m1 * (6.0 * m2 - 3.0 * m1 * m1))
+    m3 += m1 * (-3.0 * m2 + 2.0 * m1 * m1)
+    m2 -= m1 * m1
 
     if m2 <= 0.0:
         return (0.0, 1.0, 0.0, 0.0)
@@ -229,11 +237,14 @@ def anderson_darling_normal(x: np.ndarray) -> tuple:
     for i in range(n):
         mu += x[i]
     mu /= n
+    m1 = 0.0
     s2 = 0.0
     for i in range(n):
         d = x[i] - mu
+        m1 += d
         s2 += d * d
-    s2 /= n - 1.0
+    m1 /= n  # what the rounded ``mu`` is off by
+    s2 = (s2 - n * m1 * m1) / (n - 1.0)
     if s2 <= 0.0:
         return (np.nan, np.nan)
     sd = math.sqrt(s2)
@@ -242,6 +253,9 @@ def anderson_darling_normal(x: np.ndarray) -> tuple:
     for i in range(n):
         z[i] = (x[i] - mu) / sd
     z.sort()
+    # After the sort and not in the loop above, where fastmath may add it to ``mu`` and lose it again.
+    for i in range(n):
+        z[i] -= m1 / sd
 
     # A^2 = -n - (1/n) sum_{i=1..n} (2i-1) * [ ln Phi(z_i) + ln(1 - Phi(z_{n-i+1})) ]
     # log(1 - Phi(z)) = log(Phi(-z)); reuse the stable log_phi helper.

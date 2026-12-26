@@ -21,6 +21,7 @@ def _spec(name, tuner, **kwargs):
 @pytest.fixture(autouse=True)
 def _own_cache_dir(tmp_path, monkeypatch):
     monkeypatch.setenv("PYUTILZ_KERNEL_CACHE_DIR", str(tmp_path))
+    monkeypatch.setattr("pyutilz.performance.kernel_tuning.cache._DEFAULT_INSTANCE", None)  # it keeps the folder it was made with
 
 
 @pytest.mark.parametrize("sweep_at_fit", [True, False])

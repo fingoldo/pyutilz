@@ -6,6 +6,9 @@ isn't installed, matching the project's established pattern for other heavy-opti
 files (see test_browser_regression.py, test_tokenizers_extra.py).
 """
 
+import sys
+from types import SimpleNamespace
+
 import pytest
 from unittest.mock import patch, MagicMock, PropertyMock
 
@@ -23,6 +26,11 @@ def app_context():
     app.secret_key = "test"  # pragma: allowlist secret
     with app.test_request_context():
         yield
+
+
+def _logged_in_as(user):
+    """``from flask_login import current_user`` gives ``user``, whether or not the package is installed."""
+    return patch.dict(sys.modules, {"flask_login": SimpleNamespace(current_user=user)})
 
 
 def _draw_content(active_tab):
@@ -46,7 +54,7 @@ class TestCreateTabsNoFlaskLogin:
         return broken
 
     def test_unrestricted_tabs_render_without_flask_login(self, app_context):
-        with patch("flask_login.current_user", self._broken_current_user()):
+        with _logged_in_as(self._broken_current_user()):
             tabsList = [("Home", "home", None), ("About", "about", None)]
             result = create_tabs("mytabs", tabsList, _draw_content)
         import dash_bootstrap_components as dbc
@@ -56,7 +64,7 @@ class TestCreateTabsNoFlaskLogin:
     def test_role_restricted_tab_is_skipped_not_crashed(self, app_context):
         # Previously: NameError: name 'user' is not defined, since the try block's exception
         # left `user` unbound before role-restricted tabs were evaluated.
-        with patch("flask_login.current_user", self._broken_current_user()):
+        with _logged_in_as(self._broken_current_user()):
             tabsList = [("Home", "home", None), ("Admin", "admin", ["admin"])]
             result = create_tabs("mytabs", tabsList, _draw_content)
         assert result is not None
@@ -68,7 +76,7 @@ class TestCreateTabsNoFlaskLogin:
 class TestCreateTabsWithFlaskLogin:
     def test_authenticated_user_role_match_renders_tab(self, app_context):
         fake_user = MagicMock(is_authenticated=True, role="admin")
-        with patch("flask_login.current_user", fake_user):
+        with _logged_in_as(fake_user):
             tabsList = [("Admin", "admin", ["admin"])]
             result = create_tabs("mytabs", tabsList, _draw_content)
         assert result is not None
@@ -77,7 +85,7 @@ class TestCreateTabsWithFlaskLogin:
 
     def test_authenticated_user_role_mismatch_skips_tab(self, app_context):
         fake_user = MagicMock(is_authenticated=True, role="viewer")
-        with patch("flask_login.current_user", fake_user):
+        with _logged_in_as(fake_user):
             tabsList = [("Admin", "admin", ["admin"])]
             result = create_tabs("mytabs", tabsList, _draw_content)
         # No tabs matched -> create_tabs returns None (len(tabs) == 0 branch).
@@ -85,7 +93,7 @@ class TestCreateTabsWithFlaskLogin:
 
     def test_unauthenticated_user_returns_none(self, app_context):
         fake_user = MagicMock(is_authenticated=False)
-        with patch("flask_login.current_user", fake_user):
+        with _logged_in_as(fake_user):
             tabsList = [("Home", "home", None)]
             result = create_tabs("mytabs", tabsList, _draw_content)
         assert result is None

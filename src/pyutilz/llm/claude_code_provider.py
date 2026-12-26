@@ -533,6 +533,14 @@ class ClaudeCodeProvider(ClaudeCodeAccountMixin, UsageAccountingMixin, _reasonin
         'ANTHROPIC_API_KEY',
     })
     #: Set for every child: on the SDK path the CLI otherwise sends the whole prompt to Haiku too, for the title of a session that is not kept, and bills that call.
+    _ROUTE_EXCLUDED = MappingProxyType(
+        {
+            **LLMProvider._ROUTE_EXCLUDED,
+            "backend": "both start the same CLI with the same confinement; only the way the answer is read differs",
+            "on_rate_limit": "whether the caller waits or gets an error, not what is answered",
+        }
+    )
+
     _CHILD_ENV = MappingProxyType({"CLAUDE_CODE_DISABLE_TERMINAL_TITLE": "1"})
 
     async def _generate_sdk(

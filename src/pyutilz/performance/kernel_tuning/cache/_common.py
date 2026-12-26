@@ -10,7 +10,7 @@ import contextlib
 import logging
 import sys
 import threading
-from typing import TYPE_CHECKING, Any, Callable, Optional
+from typing import TYPE_CHECKING, Any, Callable, Optional, Tuple
 
 # Pinned to the historical module path so records logged by the relocated methods keep the channel
 # they had before the split.
@@ -44,6 +44,7 @@ class _CacheState:
     _path: Optional[str]
     _lock: "threading.RLock"
     _loaded: Optional[dict]
+    _journal_seen: Tuple[int, int]
     _remote: Any  # a remote backend instance (see ..remote.get_remote_backend) or None; duck-typed read/write
     _remote_consecutive_failures: int
     _remote_lock: Any

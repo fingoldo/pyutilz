@@ -398,7 +398,7 @@ def test_both_scanners_share_one_definition_of_a_caching_decorator():
     """`@functools.cache` widened in one copy and not the other was the drift this closes."""
     import ast
 
-    from py_ci_shared.code_audit._base import is_cached
+    from py_ci_shared.code_audit._base import ImportAliases, is_cached
     from py_ci_shared.code_audit.redundant_test_fit import is_cached as from_redundant_test_fit
     from py_ci_shared.code_audit.uncached_constant_cost_probe import is_cached as from_probe
 
@@ -407,7 +407,7 @@ def test_both_scanners_share_one_definition_of_a_caching_decorator():
 
     tree = ast.parse("import functools\n\n@functools.cache\ndef f():\n    pass\n")
     func = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef))
-    assert is_cached(func)
+    assert is_cached(func, ImportAliases.from_tree(tree))
 
 
 def test_both_scanners_share_one_definition_of_a_scope_call():

@@ -22,9 +22,11 @@ def _own_list_of_maps(monkeypatch):
 class TestMemMapArray:
     """Test mem_map_array function - temp directory leak fix"""
 
-    def test_temp_directory_tracked_for_cleanup(self):
+    def test_temp_directory_tracked_for_cleanup(self, monkeypatch):
         """Test that temporary directories are tracked in _TEMP_DIRS list"""
         from pyutilz.parallel import mem_map_array, _TEMP_DIRS
+
+        monkeypatch.setattr("pyutilz.system.parallel._MEM_MAP_DIR", None)  # the process has one directory, and another test may have made it
 
         initial_count = len(_TEMP_DIRS)
 

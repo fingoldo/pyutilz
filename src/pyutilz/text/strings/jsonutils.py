@@ -393,11 +393,14 @@ class _PreSerializedJson:
         qs = QuotedString(self._raw)
         if self._conn is not None:
             qs.prepare(self._conn)
+        else:
+            # The default is Latin-1: it cannot hold other alphabets, and libpq spoils its bytes once a UTF-8 connection has been open in the process.
+            qs.encoding = "utf8"
         return qs.getquoted()  # type: ignore[no-any-return]  # psycopg2 ships no stubs, so QuotedString.getquoted() is Any
 
     def __str__(self) -> str:
-        """The quoted literal as text (mirrors ``psycopg2.extras.Json.__str__``)."""
-        return self.getquoted().decode("ascii", "replace")
+        """The quoted literal as text. Bytes that are no UTF-8, from a connection with another encoding, show as replacement characters."""
+        return self.getquoted().decode("utf-8", "replace")
 
 
 def json_pg_dumps(obj: object, sort_keys: bool = False) -> object:

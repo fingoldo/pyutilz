@@ -16,6 +16,9 @@ PRINTED_ADVICE_TESTS = {
     "src/pyutilz/text/strings/configfiles.py::_normalise_encryption#1": "tests/test_printed_advice_messages.py::test_xor_encryption_warning_names_base64_spelling",
     "src/pyutilz/dev/_module_move.py::ModuleMove._back_import#1": "tests/test_dev_freevar_analysis.py::test_refusal_to_split_names_back_import_ok_escape_hatch",
     "src/pyutilz/dev/logginglib.py::init_logging#1": "tests/test_logginglib.py::TestInitLoggingStderrAdvice::test_failed_stderr_reconfigure_is_logged_with_its_errors_replace_note",
+    "src/pyutilz/llm/claude_code_provider.py::ClaudeCodeProvider.__init__#1": (
+        "tests/test_claude_code_errors_and_backends.py::test_the_sdk_backend_is_refused_without_a_supported_sdk"
+    ),
     "src/pyutilz/llm/config.py::resolve_api_key#1": "tests/test_llm_config.py::TestResolveApiKey::test_the_advice_of_the_error_works",
     "src/pyutilz/llm/openrouter_decisions.py::build_payload#1": "tests/test_llm_openrouter_decisions.py::test_build_payload_moving_alias_error_names_allow_moving_alias_opt_in",
     "src/pyutilz/system/config.py::TomlLiveConfig.get#1": "tests/test_system_audit_fixes.py::test_lossy_int_cast_warning_names_type_float_fix",

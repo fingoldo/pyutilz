@@ -84,7 +84,7 @@ def test_f10_platform_ignores_name_their_environment():
                     bare.append(f"{rel}: {line.strip()}")
     # Assert the precondition too: if the ignores were all deleted (the stronger failure, since the
     # closed decision says they must stay), an all-conditional check would pass by seeing nothing.
-    assert seen == 8, f"expected the 8 platform-conditional attr-defined ignores, found {seen}"
+    assert seen == 5, f"expected the 5 platform-conditional attr-defined ignores, found {seen}"
     assert bare == [], f"attr-defined ignore(s) with no environment note: {bare}"
 
 

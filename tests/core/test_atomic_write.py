@@ -260,7 +260,7 @@ class TestReplaceContent:
             return subprocess.run(["icacls", str(path), *change], capture_output=True, check=True, text=True, errors="replace").stdout  # noqa: S607 - from PATH
 
         inherited = rights()
-        rights("/inheritance:d")
+        rights("/grant", "*S-1-1-0:R")  # everybody; the folder of a CI runner has only rights that look the same when they are no longer inherited
         own = rights()
         assert own != inherited
         replace_content(path, b"new")

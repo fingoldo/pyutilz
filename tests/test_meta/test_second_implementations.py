@@ -26,12 +26,18 @@ _SAMPLES = {
 }
 
 
+def _centred(data: np.ndarray) -> np.ndarray:
+    """The sample moved next to zero, without rounding: scipy rounds the mean of values around 1e9 and is off in the sixth digit, in another way on every processor."""
+    offset = float(np.round(data[0])) if abs(data[0]) > 1e6 else 0.0
+    return data - offset
+
+
 @pytest.mark.parametrize("sample", sorted(_SAMPLES))
 def test_dagostino_k2_agrees_with_scipy(sample):
     from pyutilz.stats.normality import dagostino_k2
 
     data = _SAMPLES[sample]
-    expected = stats.normaltest(data)
+    expected = stats.normaltest(_centred(data))
     found = dagostino_k2(data)
     assert found[0] == pytest.approx(expected.statistic, rel=1e-6)
     assert found[1] == pytest.approx(expected.pvalue, abs=1e-9)
@@ -43,7 +49,7 @@ def test_anderson_darling_statistic_agrees_with_scipy(sample):
 
     data = _SAMPLES[sample]
     n = len(data)
-    plain = stats.anderson(data, dist="norm").statistic
+    plain = stats.anderson(_centred(data), dist="norm").statistic
     assert anderson_darling_normal(data)[0] == pytest.approx(plain * (1 + 0.75 / n + 2.25 / n**2), rel=1e-6)
 
 

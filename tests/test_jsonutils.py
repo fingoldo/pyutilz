@@ -675,9 +675,13 @@ class TestPreSerializedAdapterSurvivors:
         obj = jsonutils.json_pg_dumps({"a": "b"})
         assert obj.getquoted() == b'\'{"a":"b"}\''
 
-    def test_a_non_ascii_byte_shows_as_the_replacement_character_in_str(self):
-        obj = jsonutils.json_pg_dumps({"a": "\u00e9"})
-        assert str(obj) == '\'{"a":"\ufffd"}\''
+    @pytest.mark.parametrize("text", ["\u00e9", "\u0416", "\U0001f600"])
+    def test_text_of_any_alphabet_is_quoted_without_a_connection(self, text):
+        """Latin-1, the default of psycopg2, raised for Cyrillic, and libpq replaced the letters it holds after a UTF-8 connection had been open."""
+        obj = jsonutils.json_pg_dumps({"a": text})
+        quoted = '\'{"a":"' + text + "\"}'"
+        assert obj.getquoted() == quoted.encode()
+        assert str(obj) == quoted
 
 
 class TestDepthLimitIdentity:
