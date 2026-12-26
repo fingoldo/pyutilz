@@ -22,11 +22,11 @@ def test_facade_reexports_public_and_test_referenced_symbols():
     for name in (
         # public
         "SCHEMA_VERSION", "KernelTuningCache", "TuningHooks", "LoggerHooks",
-        "cache_dir", "cache_path", "host_cache_dir", "register_default_cache",
+        "cache_dir", "cache_path", "host_cache_dir", "convert_old_layout", "register_default_cache",
         "hw_fingerprint",
         # test-referenced internals / monkeypatch targets
         "_cpu_model_slug", "_gpu_slug_and_cc", "_gpu_summary_cached",
-        "gpu_capability_summary", "_pid_alive", "_kernel_dir", "_build_provenance",
+        "gpu_capability_summary", "_pid_alive", "_build_provenance",
         "provenance_changed", "_TUNED_THIS_PROCESS", "_DEFAULT_HOOKS",
         "_DEFAULT_INSTANCE", "_DEFAULT_CACHE", "_AXIS_SUFFIXES", "_region_matches",
         "_async_sweep_start_delay", "threading",

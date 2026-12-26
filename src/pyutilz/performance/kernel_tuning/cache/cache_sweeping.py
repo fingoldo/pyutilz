@@ -7,14 +7,37 @@ Split out of ``cache_class.py``; mixed into the class there, so every method kee
 from __future__ import annotations
 
 import contextlib
+import functools
+import hashlib
 from pyutilz.core import jsonlib
 import os
+import platform
 import threading
 import time
 from typing import Optional
 
 from ._common import _CacheState, logger
-from .cache_base import _NO_CODE_VERSION, _kernel_dir, _pid_alive, _slug, _sweep_budget_seconds, hw_fingerprint
+from .cache_base import _NO_CODE_VERSION, _pid_alive, _sweep_budget_seconds, hw_fingerprint
+
+
+@functools.lru_cache(maxsize=1)
+def _pid_scope() -> str:
+    """Names the set of processes among which a pid means something: this machine since it was started and, on Linux, this container.
+
+    ``hw_fingerprint`` does not: two machines or containers of the same make share it, and a shared folder brings their markers together."""
+    parts = [platform.node()]
+    for read in (lambda: _first_line("/proc/sys/kernel/random/boot_id"), lambda: os.readlink("/proc/self/ns/pid")):
+        try:
+            parts.append(read())
+        except (OSError, AttributeError):  # noqa: PERF203  # swallow-ok: not Linux; the name of the machine has to do
+            continue
+    return "|".join(parts)
+
+
+def _first_line(path: str) -> str:
+    """The first line of a text file, without its end."""
+    with open(path, encoding="ascii") as f:
+        return f.readline().strip()
 
 
 class _CacheSweepClaimMixin(_CacheState):
@@ -24,8 +47,9 @@ class _CacheSweepClaimMixin(_CacheState):
         """Path to the per-(kernel, code_version) INPROGRESS sweep marker. Callers must have
         already guarded on ``self._path is not None`` (in-memory caches have no marker path)."""
         assert self._path is not None, "_marker_path() requires a non-in-memory cache"
-        cv = _slug(str(code_version or _NO_CODE_VERSION), maxlen=70)  # audit-exempt: default_via_or -- empty code_version means none recorded; the sentinel is intended
-        return os.path.join(_kernel_dir(self._path, kernel_name), f"{cv}.INPROGRESS")
+        cv = str(code_version or _NO_CODE_VERSION)  # audit-exempt: default_via_or -- empty code_version means none recorded; the sentinel is intended
+        digest = hashlib.blake2b(f"{kernel_name}\0{cv}".encode(), digest_size=8).hexdigest()
+        return os.path.join(self._path, f"{digest}.INPROGRESS")
 
     @contextlib.contextmanager
     def _claim_sweep(self, kernel_name: str, code_version: Optional[str], hooks):
@@ -68,7 +92,7 @@ class _CacheSweepClaimMixin(_CacheState):
         got 2"). Fix: write the payload to a per-attempt temp file, then ``os.link``
         it into place -- an atomic, exclusive publish (fails if the marker exists), so
         the marker is only ever visible fully-formed."""
-        payload = jsonlib.dumps_bytes({"pid": os.getpid(), "start_ts": time.time(), "host": hw_fingerprint()})
+        payload = jsonlib.dumps_bytes({"pid": os.getpid(), "start_ts": time.time(), "host": hw_fingerprint(), "pid_scope": _pid_scope()})
         # Staging path must be UNIQUE per concurrent claimer: same-process THREADS share os.getpid(), and
         # time.time_ns() can collide on a coarse-resolution clock (Windows), so (pid, tid, ns) -- tid disambiguates
         # concurrent threads, ns disambiguates a thread's sequential retries -- guarantees no two live claimers
@@ -119,11 +143,6 @@ class _CacheSweepClaimMixin(_CacheState):
     def _decide_steal(self, path: str) -> tuple[bool, int, float, bool, float]:
         """Read a claim/marker JSON file at ``path`` and decide whether it's stealable.
 
-        2026-08-02 near-duplicate-function-body finding: _maybe_steal_migration_claim and
-        _maybe_steal_marker independently duplicated this whole read-and-decide step; extracted
-        so the two callers differ only in what they do with a "yes, steal it" verdict (marker
-        removal, ``hooks`` notification, log message wording).
-
         Returns ``(should_steal, pid, age, owner_dead, budget)``. Steal (True) iff the owning
         pid is dead OR the claim/marker is older than the max-sweep budget; else give up
         (False). INCOMPLETE-MARKER GUARD: a marker/claim missing pid/start_ts is either a peer
@@ -152,23 +171,13 @@ class _CacheSweepClaimMixin(_CacheState):
                 return False, pid, age, False, budget  # a peer is mid-creation -> let it finish
         else:
             age = time.time() - start_ts
-        same_host = info.get("host") in (None, hw_fingerprint())
-        # Only trust the pid-liveness probe for a marker/claim written on THIS host.
-        owner_dead = same_host and not _pid_alive(pid)
+        # Only trust the pid-liveness probe for a marker/claim written where this pid can be looked up. One that names the hardware but no scope is from an
+        # earlier version and may be of a twin machine: it is left to the budget.
+        same_scope = info["pid_scope"] == _pid_scope() if "pid_scope" in info else info.get("host") is None
+        owner_dead = same_scope and not _pid_alive(pid)
         if not (owner_dead or age > budget):
             return False, pid, age, owner_dead, budget  # a live, in-budget owner -> give up
         return True, pid, age, owner_dead, budget
-
-    def _maybe_steal_migration_claim(self, claim: str) -> bool:
-        """Like ``_maybe_steal_marker`` but for the legacy-migration claim (no ``hooks``
-        callback, no kernel_name -- the migration claim is process-global, not per-kernel)."""
-        should_steal, pid, age, owner_dead, budget = self._decide_steal(claim)
-        if not should_steal:
-            return False
-        logger.info("kernel_tuning_cache: stealing stale migration claim (pid=%s alive=%s age=%.0fs budget=%.0fs)", pid, not owner_dead, age, budget)
-        with contextlib.suppress(OSError):
-            os.remove(claim)
-        return self._try_create_marker(claim)
 
     def _maybe_steal_marker(self, marker: str, kernel_name: str, hooks) -> bool:
         """An existing marker was found. Steal it (return True) iff the owning pid

@@ -10,11 +10,12 @@ import datetime as _dt
 import glob as _glob  # noqa: F401
 from pyutilz.core import jsonlib
 import logging  # noqa: F401
-import os  # noqa: F401
+import os
 import random  # noqa: F401
-import sys  # noqa: F401
+import sys
 import threading
 import time
+import weakref
 from typing import Any, Callable, Optional, Tuple, cast  # noqa: F401
 
 from .cache_base import (
@@ -25,7 +26,6 @@ from .cache_base import (
     _async_sweep_idle_max_wait,  # noqa: F401
     _async_sweep_start_delay,  # noqa: F401
     _build_provenance,  # noqa: F401
-    _kernel_dir,  # noqa: F401
     _pid_alive,  # noqa: F401
     _slug,  # noqa: F401
     _sweep_budget_seconds,  # noqa: F401
@@ -99,6 +99,36 @@ def _region_constraints_match(dims: dict, constraints: tuple) -> bool:
 WRITE_EPOCH = [0]
 
 
+#: The caches of this process, so that a forked child can give each one new locks.
+_LIVE_CACHES: "weakref.WeakSet[KernelTuningCache]" = weakref.WeakSet()
+
+
+def _new_locks_in_child() -> None:
+    """Replace every lock of the tuning cache in a forked child.
+
+    A lock that another thread of the parent held at that moment is copied in its locked state, and the thread that would release it is not there: the child's
+    first lookup or sweep would wait forever."""
+    for cache in list(_LIVE_CACHES):
+        cache._new_locks()
+    guard = threading.Lock()
+    package = __name__.rpartition(".")[0]
+    for module_name, attribute, lock in (
+        (f"{package}.cache_base", "_tuned_guard_lock", guard),
+        (f"{package}.cache_class", "_tuned_guard_lock", guard),
+        (f"{package}.cache_tuning", "_tuned_guard_lock", guard),
+        (_FACADE_NAME, "_DEFAULT_INSTANCE_LOCK", threading.Lock()),
+        (f"{package.rpartition('.')[0]}.benchmark", "_HW_BUSY_LOCK", threading.Lock()),
+    ):
+        module = sys.modules.get(module_name)
+        if module is not None:
+            setattr(module, attribute, lock)
+
+
+_register_at_fork = getattr(os, "register_at_fork", None)  # Windows has no fork
+if _register_at_fork is not None:
+    _register_at_fork(after_in_child=_new_locks_in_child)
+
+
 class KernelTuningCache(_CachePersistenceMixin, _CacheSweepClaimMixin, _CacheTuningMixin):
     """Per-host kernel-tuning cache. Single instance per process is enough;
     the class is thread-safe under a single ``threading.Lock``.
@@ -121,15 +151,12 @@ class KernelTuningCache(_CachePersistenceMixin, _CacheSweepClaimMixin, _CacheTun
         # in_memory=True skips all disk / provenance -- a seedable RAM cache for
         # fast unit tests (KernelTuningCache(in_memory=True)).
         self._in_memory = in_memory
-        # ``self._path`` is the per-host DIRECTORY holding immutable per-kernel
-        # files (v3), NOT a single JSON file (v1/v2). ``path`` (legacy positional
+        # ``self._path`` is the per-host DIRECTORY with the journal of all tunings
+        # and the sweep markers, NOT a single JSON file (v1/v2). ``path`` (legacy positional
         # arg) is interpreted as that directory if a caller passes one. The
         # once-per-process guard + sweep markers key off this path, so it stays a
         # stable per-cache identity. None for in-memory caches.
         self._path = None if in_memory else (path or host_cache_dir())  # audit-exempt: default_via_or -- empty path means unset: the host cache directory is the intended default
-        # The kernels whose legacy monolith has already been migrated this
-        # process (one-time split per host dir).
-        self._migrated = False
         # Reentrant so ``update`` can call ``_ensure_loaded`` under its own
         # lock without deadlocking (regression caught by
         # tests/system/test_kernel_tuning_cache.py during the first
@@ -137,9 +164,6 @@ class KernelTuningCache(_CachePersistenceMixin, _CacheSweepClaimMixin, _CacheTun
         self._lock = threading.RLock()
         self._remote_lock = threading.Lock()
         self._loaded: Optional[dict] = None  # None until first load() call
-        # Per-kernel entries read before the full load (``_kernel_entry``) and whether the layout allows that read.
-        self._lazy_entries = {}
-        self._lazy_layout: Optional[bool] = None
         # Optional shared remote store (PYUTILZ_KERNEL_REMOTE=s3://...). None
         # for in-memory caches or when no remote is configured -> local-only.
         # Annotated explicitly: the two assignments below otherwise join to bare ``object``, which
@@ -160,6 +184,12 @@ class KernelTuningCache(_CachePersistenceMixin, _CacheSweepClaimMixin, _CacheTun
         # ``self._loaded``; rebuilt on demand, so it is dropped by ``__getstate__`` rather than
         # pickled (a runtime cache in pickled state is how stale plans outlive their entry).
         self._plan_cache: dict = {}
+        _LIVE_CACHES.add(self)
+
+    def _new_locks(self) -> None:
+        """Locks that nobody holds."""
+        self._lock = threading.RLock()
+        self._remote_lock = threading.Lock()
 
     def __getstate__(self) -> dict:
         """Drop the unpicklable ``threading.RLock`` (a fresh one is created in ``__setstate__``) --
@@ -179,9 +209,9 @@ class KernelTuningCache(_CachePersistenceMixin, _CacheSweepClaimMixin, _CacheTun
         """Restore state and re-create the ``threading.RLock`` dropped by ``__getstate__``, plus an
         empty ``_plan_cache`` (also for instances pickled before that field existed)."""
         self.__dict__.update(state)
-        self._lock = threading.RLock()
-        self._remote_lock = threading.Lock()
+        self._new_locks()
         self._plan_cache = {}
+        _LIVE_CACHES.add(self)
 
     @classmethod
     def load_or_create(cls) -> "KernelTuningCache":
@@ -232,11 +262,7 @@ class KernelTuningCache(_CachePersistenceMixin, _CacheSweepClaimMixin, _CacheTun
             entry["salt"] = int(salt)
         with self._lock:
             loaded = self._ensure_loaded()
-            # Update the in-memory snapshot, then persist ONLY this one kernel as
-            # a new immutable file. No read-modify-write of a shared document ->
-            # no lost update (D1 dissolved): a concurrent writer of a DIFFERENT
-            # kernel writes a different directory, and a concurrent writer of the
-            # SAME kernel writes a distinct file (newest wins), never clobbering.
+            # Update the in-memory snapshot, then append this one tuning to the journal: no writer rewrites what another one wrote, so none is lost.
             loaded["kernels"][kernel_name] = entry
             self._invalidate_plan(kernel_name)
             if hooks is not None:
@@ -245,12 +271,11 @@ class KernelTuningCache(_CachePersistenceMixin, _CacheSweepClaimMixin, _CacheTun
         self._write_remote()
 
     def has(self, kernel_name: str) -> bool:
-        """True iff a tuning for ``kernel_name`` is present on disk. Reads that kernel's entry only (``_kernel_entry``): a full load scans every kernel directory under the
-        cache lock (1.2 s with about 280 kernels), which a per-spec status walk at fit start made every lookup of the fit wait for."""
+        """True iff a tuning for ``kernel_name`` is present on disk."""
         return bool((self._kernel_entry(kernel_name) or {}).get("regions"))
 
     def get_regions(self, kernel_name: str) -> Optional[list[dict]]:
-        """Raw region list for ``kernel_name`` or None on miss (that kernel's entry only, see :meth:`has`)."""
+        """Raw region list for ``kernel_name`` or None on miss."""
         entry = self._kernel_entry(kernel_name)
         if entry and entry.get("regions"):
             return [dict(region) for region in entry["regions"]]
@@ -368,15 +393,13 @@ class KernelTuningCache(_CachePersistenceMixin, _CacheSweepClaimMixin, _CacheTun
         + on driver-update invalidation hooks."""
         with self._lock:
             self._loaded = None
-            self._lazy_entries.clear()
-            self._lazy_layout = None
             self._invalidate_plan()
 
     # ----- metadata / eviction (NO auto-evict on read) -----
 
     def get_metadata(self, kernel_name: str) -> Optional[dict]:
         """``{code_version, salt, tuned_utc, age_seconds, n_regions}`` for a
-        tuned kernel, else None. ``age_seconds`` = wall-age since the tuning. Reads that kernel's entry only, see :meth:`has`."""
+        tuned kernel, else None. ``age_seconds`` = wall-age since the tuning."""
         entry = self._kernel_entry(kernel_name)
         if not entry:
             return None

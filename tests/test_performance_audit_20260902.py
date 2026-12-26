@@ -78,16 +78,15 @@ def test_f01_schema_bump_invalidates_pre_v4_tunings(tmp_path, monkeypatch):
     ktc.cache_base._ensure_cache_dir.cache_clear()
     assert ktc.SCHEMA_VERSION >= 4
 
-    host = ktc.host_cache_dir()
-    kdir = os.path.join(host, ktc._kernel_dir("", "phantom").strip(os.sep) or "phantom")
-    os.makedirs(kdir, exist_ok=True)
+    kdir = tmp_path / ktc.hw_fingerprint() / "phantom"
+    kdir.mkdir(parents=True)
     rec = {
         "schema_version": 3,
         "hw_fingerprint": ktc.hw_fingerprint(),
         "kernel_name": "phantom",
         "entry": {"axes": ["n"], "regions": [{"n_max": 10**12, "variant": "gpu", "wall_ms": 0.0366}]},
     }
-    with open(os.path.join(kdir, "old.json"), "w", encoding="utf-8") as f:
+    with open(kdir / "old.json", "w", encoding="utf-8") as f:
         f.write(jsonlib.dumps(rec))
 
     cache = ktc.KernelTuningCache()

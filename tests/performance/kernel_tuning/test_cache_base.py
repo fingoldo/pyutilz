@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import sys
 from types import SimpleNamespace
 
@@ -85,17 +86,17 @@ class TestSweepTimingKnobs:
         assert cache_base._async_sweep_idle_max_wait() == 0.0
 
 
-class TestKernelDir:
-    def test_the_directory_is_under_the_host_dir_and_named_for_the_kernel(self, tmp_path):
-        directory = cache_base._kernel_dir(str(tmp_path), "matmul")
+class TestHostDir:
+    _LONG_KEY = "cpu_" + "x" * 200
+
+    def test_the_directory_is_short_whatever_the_key(self, tmp_path):
+        directory = cache_base.host_dir_of(str(tmp_path), self._LONG_KEY)
         assert os.path.dirname(directory) == str(tmp_path)
-        assert os.path.basename(directory).startswith("matmul-")
+        assert re.fullmatch(r"h-[0-9a-f]{16}", os.path.basename(directory))
 
-    def test_two_kernel_names_never_share_a_directory(self, tmp_path):
-        assert cache_base._kernel_dir(str(tmp_path), "a b") != cache_base._kernel_dir(str(tmp_path), "a_b")
-
-    def test_the_directory_is_stable_for_the_same_name(self, tmp_path):
-        assert cache_base._kernel_dir(str(tmp_path), "matmul") == cache_base._kernel_dir(str(tmp_path), "matmul")
+    def test_each_key_has_its_own_directory_and_keeps_it(self, tmp_path):
+        first, again, other = (cache_base.host_dir_of(str(tmp_path), key) for key in (self._LONG_KEY, self._LONG_KEY, self._LONG_KEY + "y"))
+        assert first == again != other
 
 
 class TestProvenanceChanged:
@@ -162,7 +163,7 @@ class TestDistributionVersions:
         with caplog.at_level(logging.DEBUG, logger=cache_base.logger.name):
             assert cache_base._one_dist_version("definitely-missing-dist-xyz") is None
         messages = [rec.getMessage() for rec in caplog.records]
-        assert any(m.startswith("distribution definitely-missing-dist-xyz is not installed (") for m in messages)
+        assert any(m == "distribution definitely-missing-dist-xyz is not installed" for m in messages)
         assert not [rec for rec in caplog.records if rec.levelno >= logging.WARNING]
 
     def test_the_first_installed_name_wins_over_a_missing_one(self):
@@ -206,10 +207,10 @@ class TestVramClassBoundaries:
     def test_just_over_eight_gib_in_mib_rounds_up_to_sixteen(self):
         assert cache_base._vram_class(8192.5) == "vram16g"
 
-    def test_a_non_numeric_size_is_logged_with_its_exception_class(self, caplog):
+    def test_a_non_numeric_size_is_logged_with_the_value(self, caplog):
         with caplog.at_level(logging.WARNING, logger=cache_base.logger.name):
             assert cache_base._vram_class("nope") == "vramx"
-        assert any(rec.getMessage().startswith("_vram_class: total VRAM is not numeric, class reported as unknown: ValueError: ") for rec in caplog.records)
+        assert any(rec.getMessage() == "_vram_class: total VRAM is not numeric, class reported as unknown: 'nope'" for rec in caplog.records)
 
 
 class TestNumbaThreadsWithoutACpuCount:

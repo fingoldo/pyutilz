@@ -1,4 +1,4 @@
-"""Concurrency tests for the v3 immutable-file kernel-tuning cache redesign.
+"""Concurrency tests for the kernel-tuning cache: one journal per host, sweep markers beside it.
 
 These cover the defects the redesign was built to dissolve:
 
@@ -28,6 +28,7 @@ from unittest import mock
 import pytest
 
 from pyutilz.performance.kernel_tuning import cache as ktc
+from pyutilz.performance.kernel_tuning.cache import cache_sweeping
 
 _WORKER = os.path.join(os.path.dirname(__file__), "_concurrency_worker.py")
 _PY = sys.executable
@@ -107,8 +108,8 @@ def test_same_kernel_exactly_one_sweep_no_lost_update(host_dir, tmp_path):
 def test_different_kernels_no_lost_update_D1(host_dir, tmp_path):
     """(b) D1 REGRESSION: N processes tuning DIFFERENT kernels concurrently --
     NO kernel's entry may be lost. The monolithic-JSON snapshot-merge model
-    could silently drop a concurrently-written kernel; the immutable per-kernel
-    files make that impossible."""
+    could silently drop a concurrently-written kernel; a journal that is only
+    ever appended to, under a lock, makes that impossible."""
     n = 5
     kernels = [f"k_{i}" for i in range(n)]
     outs = [str(tmp_path / f"own_{i}.json") for i in range(n)]
@@ -144,7 +145,7 @@ def test_stale_marker_is_stolen_when_owner_pid_dead(host_dir):
     marker = cache._marker_path("wedged", "cv1")
     os.makedirs(os.path.dirname(marker), exist_ok=True)
     with open(marker, "w", encoding="utf-8") as f:
-        f.write(jsonlib.dumps({"pid": 999999999, "start_ts": time.time(), "host": ktc.hw_fingerprint()}))
+        f.write(jsonlib.dumps({"pid": 999999999, "start_ts": time.time(), "host": ktc.hw_fingerprint(), "pid_scope": cache_sweeping._pid_scope()}))
 
     swept = {"v": False}
 

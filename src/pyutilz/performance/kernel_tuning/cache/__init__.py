@@ -14,7 +14,7 @@ Generic API
 -----------
 
 * :func:`hw_fingerprint` -- per-host key (CPU model, physical / logical cores, rated max clock; GPU name / cc / device / CUDA cores / VRAM / rated max clock / driver, library versions, numba threads).
-  :func:`legacy_hw_fingerprint` is the key before the CPU and GPU identity grew (2026-11-25); its entries are adopted by the current key directory once.
+  :func:`legacy_hw_fingerprint` is the key before the CPU and GPU identity grew (2026-11-25); its entries are imported under the current key once.
 * :class:`KernelTuningCache` -- read / write / lookup; multiple kernels per
   host file, schema-versioned JSON.
 * :func:`cache_path` / :func:`cache_dir` -- file-system layout.
@@ -55,34 +55,27 @@ Honours ``$PYUTILZ_KERNEL_CACHE_DIR`` (env override) > default
 ``~/.pyutilz/kernel_tuning/``. Atomic writes; corrupt / version-
 mismatched files trigger a re-tune (safe degradation).
 
-Storage model (v3, immutable per-(host,kernel,code_version) files)
-------------------------------------------------------------------
+Storage model (one journal per host)
+------------------------------------
 
-The legacy v1/v2 model stored ALL kernels for a host in one mutable JSON
-(``<fp>.json``) and serialised every writer with a ``filelock`` around a
-read-modify-write. That single mutable document was the root cause of the
-lost-update / stale-lock / 900s-wedge defects (see the locking critique). v3
-dissolves them by making each tuning an **immutable** file::
+All tunings of a host are lines of one file::
 
-    <cache_dir>/<hw_fingerprint>/<kernel_slug>-<name_digest>/<code_version>.<salt>.<pid>.<ts>.json
+    <cache_dir>/h-<digest of hw_fingerprint>/tunings.jsonl
 
-* **WRITE** -- a tuner writes a brand-new uniquely-named file (tempfile +
-  ``os.replace``); no file is ever modified in place, so there is no
-  read-modify-write and no lost update, hence NO write lock.
-* **READ** -- ``lookup`` resolves a kernel by globbing its directory and
-  picking the newest file by ``tuned_utc`` (falling back to mtime); pure read,
-  NO lock. The parse is cached in ``self._loaded`` exactly as before so the hot
-  path stays in-memory after the first resolution.
-* **SINGLETON-WITHOUT-BLOCKING** -- to start a sweep, a process atomically
-  creates ``<kernel_dir>/<code_version>.INPROGRESS`` via
-  ``os.open(O_CREAT|O_EXCL)``. Win = own the sweep; ``EEXIST`` = someone else
-  is sweeping -> give up immediately (no filelock, no timeout). The marker
-  embeds ``pid`` + ``start_ts``; a would-be sweeper STEALS a stale marker
-  (dead owner pid OR start_ts older than the max-sweep budget), so a crashed
-  sweeper never wedges anyone (self-healing).
-* **MIGRATION** -- on first access the legacy monolithic ``<fp>.json`` is split
-  into per-kernel immutable files once (under an ``O_EXCL`` claim) and then
-  renamed aside; existing caches keep working.
+v1/v2 kept them in one JSON document that every writer read, changed and wrote back, which lost updates and wedged on stale lock files. v3 wrote a new file
+for every tuning, below a directory for every kernel: safe, but thousands of files whose paths outgrew the 260 characters of Windows. The journal keeps what v3
+was made for, without the files.
+
+* **WRITE** -- one line is appended under an operating-system lock, which the system releases when its owner dies. Nobody rewrites what another one wrote.
+* **READ** -- the whole file once per process, without a lock; the newest tuning (``tuned_utc``, then position) of a kernel counts. A damaged line is skipped.
+* **EVICT** -- appends a line that voids the earlier ones of the kernel.
+* **COMPACT** -- a file that has doubled is rewritten with the newest four tunings of each kernel *in each software environment*, so that two Python versions on
+  one host do not push out each other's records.
+* **SINGLETON-WITHOUT-BLOCKING** -- to start a sweep, a process creates ``<digest of kernel and code version>.INPROGRESS`` beside the journal. ``EEXIST`` =
+  someone else is sweeping -> give up immediately. The marker embeds ``pid``, ``pid_scope`` (the machine and container in which that pid means something) and
+  ``start_ts``; a stale marker (an owner dead in the same scope, OR older than the max-sweep budget) is stolen, so a crashed sweeper never wedges anyone.
+* **OLDER LAYOUTS** -- a host's records of v3 and of the monolithic file are imported at its first load. :func:`convert_old_layout` does that for every host
+  directory at once and can remove what it has carried over.
 """
 
 from __future__ import annotations
@@ -97,13 +90,11 @@ from .cache_base import (
     _async_sweep_idle_max_wait,
     _async_sweep_start_delay,
     _build_provenance,
-    _adopt_legacy_entries,
     _cpu_identity_suffix,
     _cpu_model_slug,
     _current_device_id,
     _gpu_slug_and_cc,
     _gpu_summary_cached,
-    _kernel_dir,
     _pid_alive,
     _read_hw_fingerprint_from_disk,
     _safe_version,
@@ -122,6 +113,7 @@ from .cache_base import (
 import threading  # re-exported: a test references ``cache.threading.Event()``
 
 from .cache_class import KernelTuningCache, register_default_cache
+from .old_layout import convert_old_layout
 from .cache_hooks import LoggerHooks, TuningHooks, _DEFAULT_HOOKS
 from .region_matching import _AXIS_SUFFIXES, _region_match_reason, _region_matches
 
@@ -143,6 +135,7 @@ __all__ = [
     "LoggerHooks",
     "cache_dir",
     "cache_path",
+    "convert_old_layout",
     "host_cache_dir",
     "register_default_cache",
     "hw_fingerprint",

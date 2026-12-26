@@ -1,7 +1,5 @@
 """Paths with glob characters, damaged records, copies of answers, reset and remote eviction."""
 
-from pathlib import Path
-
 from pyutilz.performance.kernel_tuning.cache import KernelTuningCache
 
 
@@ -12,8 +10,8 @@ def _stored(cache, name="k", region=None):
 def test_a_bracket_in_the_path_and_a_damaged_record(tmp_path, monkeypatch):
     monkeypatch.setenv("PYUTILZ_KERNEL_CACHE_DIR", str(tmp_path / "cache[1]"))
     _stored(KernelTuningCache())
-    record = next((tmp_path / "cache[1]").rglob("k/*.json"), None) or next(Path(tmp_path).rglob("*.json"))
-    (record.parent / "damaged.json").write_bytes(b"\xff\xfe")
+    file = next((tmp_path / "cache[1]").rglob("tunings.jsonl"))
+    file.write_bytes(b"\xff\xfe\n" + file.read_bytes() + b'{"kernel_name": "k", "entry": {"tuned')
     assert KernelTuningCache().lookup("k", n=5) == {"variant": "gpu"}
 
 

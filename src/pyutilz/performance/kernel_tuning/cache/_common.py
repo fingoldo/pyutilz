@@ -42,15 +42,12 @@ class _CacheState:
 
     _in_memory: bool
     _path: Optional[str]
-    _migrated: bool
     _lock: "threading.RLock"
     _loaded: Optional[dict]
     _remote: Any  # a remote backend instance (see ..remote.get_remote_backend) or None; duck-typed read/write
     _remote_consecutive_failures: int
     _remote_lock: Any
     _plan_cache: dict
-    _lazy_entries: dict  # per-kernel entries read before the full load
-    _lazy_layout: Optional[bool]  # whether the layout allows that read (None: not checked yet)
 
     if TYPE_CHECKING:  # implemented in the sibling mixins; declared here so cross-module calls type-check
         def _ensure_loaded(self) -> dict:
@@ -58,11 +55,11 @@ class _CacheState:
             ...
 
         def _persist_kernel(self, kernel_name: str, entry: dict, *, provenance: Optional[dict] = ..., remote: bool = ...) -> None:
-            """Writes one immutable per-kernel tuning file, then optionally write-through to the remote store."""
+            """Appends one tuning to the journal of this host, then optionally write-through to the remote store."""
             ...
 
         def _delete_kernel_files(self, kernel_name: str) -> None:
-            """Removes every on-disk tuning file of one kernel (best-effort; no-op for in-memory caches)."""
+            """Makes the stored tunings of one kernel void (best-effort; no-op for in-memory caches)."""
             ...
 
         def _write_remote(self, exclude: Optional[str] = ...) -> None:
@@ -82,10 +79,6 @@ class _CacheState:
 
         def _try_create_marker(self, marker: str) -> bool:
             """Atomically publishes the marker file with its pid/start_ts content; False if it already exists."""
-            ...
-
-        def _maybe_steal_migration_claim(self, claim: str) -> bool:
-            """Takes over the process-global legacy-migration claim when its owner is dead or over budget."""
             ...
 
         def _claim_sweep(self, kernel_name: str, code_version: Optional[str], hooks) -> "contextlib.AbstractContextManager[bool]":
@@ -113,7 +106,7 @@ class _CacheState:
             ...
 
         def _kernel_entry(self, kernel_name: str) -> Optional[dict]:
-            """The entry of one kernel, reading only that kernel's directory until the full payload is loaded."""
+            """The entry of one kernel, loading the journal at the first question."""
             ...
 
         def _lookup_in_entry(self, kernel_name: str, entry: Optional[dict], dims: dict) -> Optional[dict]:

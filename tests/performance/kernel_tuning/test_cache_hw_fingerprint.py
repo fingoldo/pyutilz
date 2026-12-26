@@ -10,6 +10,7 @@ import pytest
 
 from pyutilz.performance.kernel_tuning import cache as ktc
 from pyutilz.performance.kernel_tuning.cache import cache_base as cb
+from pyutilz.performance.kernel_tuning.cache import journal
 
 _SUMMARY = {"name": "TestCard 9000", "cc_major": 8, "cc_minor": 9}
 _PROV = {"cuda_driver_version": 12040, "cuda_runtime_version": 12020, "gpu_summary": {"total_vram_gb": 8192.0, "total_cuda_cores": 4608, "clock_khz": 2_520_000}}
@@ -396,59 +397,49 @@ def test_the_legacy_key_is_the_old_composition(env):
     assert "_p4l8_" not in legacy and "_cu4608_" not in legacy
 
 
-def test_entries_of_the_legacy_directory_are_adopted_once_with_the_new_fingerprint(env, tmp_path):
-    """An existing host keeps its tuning: every ``.json`` entry is copied to the new key directory with the new fingerprint inside, a marker names the source, and a second call copies nothing."""
+def _tuning(fingerprint: str, variant: str, tuned: str = "2026-01-01T00:00:00+00:00") -> Dict[str, Any]:
+    """A record as earlier versions stored it, one to a file."""
+    return {
+        "schema_version": ktc.SCHEMA_VERSION,
+        "hw_fingerprint": fingerprint,
+        "kernel_name": "k",
+        "provenance": ktc._build_provenance(),
+        "entry": {"axes": ["n"], "regions": [{"n_max": None, "variant": variant}], "tuned_utc": tuned},
+    }
+
+
+def test_entries_of_the_legacy_directory_are_imported_once_with_the_new_fingerprint(env, tmp_path):
+    """An existing host keeps its tunings, and its old files; what turns up in the old directory later is not looked at again."""
     ktc.legacy_hw_fingerprint.cache_clear()
-    legacy = ktc.legacy_hw_fingerprint()
-    new = env.fp()
+    legacy, new = ktc.legacy_hw_fingerprint(), env.fp()
     assert legacy != new
-    record = {"hw_fingerprint": legacy, "kernel_name": "k", "best": "cpu"}
-    _write_legacy_entry(tmp_path, legacy, "k-1234/abc.0.1.2.json", record)
-    _write_legacy_entry(tmp_path, legacy, "k-1234/abc.0.1.3.json", {**record, "best": "gpu"})
+    _write_legacy_entry(tmp_path, legacy, "k-1234/abc.0.1.2.json", _tuning(legacy, "cpu"))
+    _write_legacy_entry(tmp_path, legacy, "k-1234/abc.0.1.3.json", _tuning(legacy, "gpu", "2026-01-02T00:00:00+00:00"))
     (tmp_path / legacy / "k-1234" / "notes.txt").write_text("not an entry", encoding="utf-8")
-    cb._ADOPTED_DIRS.clear()
-    new_dir = ktc.host_cache_dir()
-    assert new_dir.endswith(new)
-    copied = sorted(p.name for p in (tmp_path / new / "k-1234").iterdir())
-    assert copied == ["abc.0.1.2.json", "abc.0.1.3.json"]
-    entry = jsonlib.loads((tmp_path / new / "k-1234" / "abc.0.1.3.json").read_text(encoding="utf-8"))
-    assert entry["hw_fingerprint"] == new and entry["adopted_from_fingerprint"] == legacy and entry["best"] == "gpu"
-    marker = jsonlib.loads((tmp_path / new / cb._ADOPTION_MARKER).read_text(encoding="utf-8"))
-    assert marker["adopted_from"] == legacy and marker["files"] == 2
-    assert (tmp_path / legacy / "k-1234" / "abc.0.1.2.json").exists()  # nothing is removed from the old directory
-    cb._ADOPTED_DIRS.clear()
-    (tmp_path / legacy / "k-1234" / "late.0.1.4.json").write_text(jsonlib.dumps(record), encoding="utf-8")
-    ktc.host_cache_dir()
-    assert not (tmp_path / new / "k-1234" / "late.0.1.4.json").exists()  # the marker stops a second copy
+    assert ktc.KernelTuningCache().lookup("k", n=1) == {"variant": "gpu"}
+    records = journal.read_tunings(ktc.host_cache_dir())
+    assert [(r["hw_fingerprint"], r["adopted_from_fingerprint"]) for r in records] == [(new, legacy)] * 2
+    assert (tmp_path / legacy / "k-1234" / "abc.0.1.2.json").exists()
+    _write_legacy_entry(tmp_path, legacy, "k-1234/late.json", _tuning(legacy, "late", "2026-01-03T00:00:00+00:00"))
+    assert ktc.KernelTuningCache().lookup("k", n=1) == {"variant": "gpu"}
 
 
-def test_an_entry_already_in_the_new_directory_is_kept_and_a_host_without_a_legacy_directory_adopts_nothing(env, tmp_path):
-    """The new directory wins over the copy; with no legacy directory the marker is written and nothing is created."""
-    import shutil
-
+def test_entries_that_an_earlier_version_already_copied_are_not_imported_twice(env, tmp_path):
+    """The version before copied the legacy records into the directory of the current key and left a note there."""
     ktc.legacy_hw_fingerprint.cache_clear()
-    legacy = ktc.legacy_hw_fingerprint()
-    new = env.fp()
-    _write_legacy_entry(tmp_path, legacy, "k-1/e.json", {"hw_fingerprint": legacy, "best": "old"})
-    _write_legacy_entry(tmp_path, new, "k-1/e.json", {"hw_fingerprint": new, "best": "new"})
-    cb._ADOPTED_DIRS.clear()
-    ktc.host_cache_dir()
-    assert jsonlib.loads((tmp_path / new / "k-1" / "e.json").read_text(encoding="utf-8"))["best"] == "new"
-    shutil.rmtree(tmp_path / legacy)
-    (tmp_path / new / cb._ADOPTION_MARKER).unlink()
-    cb._ADOPTED_DIRS.clear()
-    assert cb._adopt_legacy_entries(str(tmp_path / new)) == 0
-    assert (tmp_path / new / cb._ADOPTION_MARKER).exists()
+    legacy, new = ktc.legacy_hw_fingerprint(), env.fp()
+    _write_legacy_entry(tmp_path, legacy, "k-1/e.json", _tuning(legacy, "same"))
+    _write_legacy_entry(tmp_path, new, "k-1/e.json", _tuning(new, "same"))
+    (tmp_path / new / ".adopted_legacy_entries.json").write_text("{}", encoding="utf-8")
+    assert ktc.KernelTuningCache().lookup("k", n=1) == {"variant": "same"}
+    assert len(journal.read_tunings(ktc.host_cache_dir())) == 1
 
 
 def test_a_host_whose_gpu_probe_failed_adopts_nothing(env, tmp_path):
     """The unknown-GPU key is never persisted and never receives the entries of another key."""
     env.summary = RuntimeError("probe failed")
     ktc.legacy_hw_fingerprint.cache_clear()
-    fp = env.fp()
-    assert "gpu-unknown" in fp
+    assert "gpu-unknown" in env.fp()
     legacy = ktc.legacy_hw_fingerprint()
-    _write_legacy_entry(tmp_path, legacy, "k-1/e.json", {"hw_fingerprint": legacy})
-    cb._ADOPTED_DIRS.clear()
-    ktc.host_cache_dir()
-    assert not (tmp_path / fp / "k-1").exists()
+    _write_legacy_entry(tmp_path, legacy, "k-1/e.json", _tuning(legacy, "cpu"))
+    assert ktc.KernelTuningCache().lookup("k", n=1) is None

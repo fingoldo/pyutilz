@@ -45,13 +45,17 @@ def _write_marker(path, payload):
 
 
 class TestMarkerPath:
-    def test_the_marker_is_named_after_the_code_version_inside_the_kernel_dir(self, cache):
-        marker = cache._marker_path("matmul", "v1")
-        assert marker.endswith("v1.INPROGRESS")
-        assert cache_base._kernel_dir(cache._path, "matmul") == os.path.dirname(marker)
+    def test_the_marker_lies_beside_the_journal_under_a_short_name(self, cache):
+        marker = cache._marker_path("a kernel with a long name " * 10, "v" * 70)
+        assert os.path.dirname(marker) == cache._path
+        assert re.fullmatch(r"[0-9a-f]{16}\.INPROGRESS", os.path.basename(marker))
+
+    def test_each_kernel_and_code_version_has_a_marker_of_its_own(self, cache):
+        markers = {cache._marker_path(*what) for what in (("matmul", "v1"), ("matmul", "v2"), ("matmul2", "v1"), ("matmul", None))}
+        assert len(markers) == 4
 
     def test_a_missing_code_version_uses_the_sentinel(self, cache):
-        assert os.path.basename(cache._marker_path("matmul", None)) == f"{cache_base._NO_CODE_VERSION}.INPROGRESS"
+        assert cache._marker_path("matmul", None) == cache._marker_path("matmul", cache_base._NO_CODE_VERSION)
 
 
 class TestClaimSweep:
@@ -129,6 +133,24 @@ class TestDecideSteal:
         should_steal, _pid, _age, owner_dead, _budget = cache._decide_steal(str(marker))
         assert owner_dead is False
         assert should_steal is False
+
+    def test_a_marker_of_a_twin_machine_is_not_judged_by_a_local_pid_probe(self, cache, monkeypatch):
+        """Two machines or containers of one make have the same fingerprint; in a shared folder each took the other's pid for one of its own and stole a running sweep."""
+        marker = cache._marker_path("matmul", "v1")
+        monkeypatch.setattr(cache_sweeping, "_pid_scope", lambda: "twin")
+        with cache._claim_sweep("matmul", "v1", _Recorder()) as owns:
+            assert owns is True
+            monkeypatch.setattr(cache_sweeping, "_pid_scope", lambda: "here")
+            monkeypatch.setattr(cache_sweeping, "_pid_alive", lambda pid: False)  # the twin's pid is not in use here
+            assert cache._decide_steal(marker)[0] is False
+            monkeypatch.setattr(cache_sweeping, "_pid_scope", lambda: "twin")
+            assert cache._decide_steal(marker)[0] is True, "on its own machine a dead owner still loses the marker"
+
+    def test_a_marker_of_an_earlier_version_is_left_to_the_budget(self, cache, tmp_path):
+        """It names the hardware but not the machine, so nobody can tell where its pid means something."""
+        marker = tmp_path / "earlier.INPROGRESS"
+        _write_marker(str(marker), {"pid": _DEAD_PID, "start_ts": time.time(), "host": cache_base.hw_fingerprint()})
+        assert cache._decide_steal(str(marker))[0] is False
 
     def test_a_zero_pid_with_a_fresh_file_is_a_peer_still_writing(self, cache, tmp_path):
         marker = tmp_path / "half.INPROGRESS"
@@ -395,7 +417,7 @@ class TestMarkerLogTextAndDescriptors:
         assert still_open == set()
 
 
-class TestStealLogsAndMigrationClaim:
+class TestStealLogs:
     def test_a_dead_owners_marker_steal_logs_its_pid_liveness_and_budget(self, cache, caplog):
         marker = cache._marker_path("matmul", "v1")
         _write_marker(marker, {"pid": _DEAD_PID, "start_ts": time.time()})
@@ -418,24 +440,6 @@ class TestStealLogsAndMigrationClaim:
         assert len(steals) == 1
         assert f"for matmul (pid={os.getpid()} alive=True age=" in steals[0]
 
-    def test_a_stale_migration_claim_is_removed_and_reclaimed(self, cache, tmp_path, caplog):
-        claim = str(tmp_path / "migration.claim")
-        _write_marker(claim, {"pid": _DEAD_PID, "start_ts": time.time()})
-        with caplog.at_level("INFO"):
-            assert cache._maybe_steal_migration_claim(claim) is True
-        with open(claim, encoding="utf-8") as f:
-            assert jsonlib.loads(f.read())["pid"] == os.getpid()
-        steals = [rec.getMessage() for rec in caplog.records if "stealing stale migration claim" in rec.getMessage()]
-        assert len(steals) == 1
-        assert steals[0].startswith(f"kernel_tuning_cache: stealing stale migration claim (pid={_DEAD_PID} alive=False age=")
-
-    def test_a_live_migration_claim_inside_the_budget_is_kept(self, cache, tmp_path):
-        claim = str(tmp_path / "migration.claim")
-        _write_marker(claim, {"pid": os.getpid(), "start_ts": time.time(), "host": cache_base.hw_fingerprint()})
-        assert cache._maybe_steal_migration_claim(claim) is False
-        with open(claim, encoding="utf-8") as f:
-            assert jsonlib.loads(f.read())["pid"] == os.getpid()
-
 
 class TestStealLogAgeAndBudgetValues:
     def test_a_dead_owners_steal_logs_a_fresh_age_under_the_budget(self, cache, caplog):
@@ -456,16 +460,6 @@ class TestStealLogAgeAndBudgetValues:
             with cache._claim_sweep("matmul", "v1", _Recorder()):
                 pass
         steal = next(rec.getMessage() for rec in caplog.records if "stealing stale sweep marker" in rec.getMessage())
-        age, budget = re.search(r"age=(\d+)s budget=(\d+)s", steal).groups()
-        assert int(age) >= 3600 and int(budget) == 60
-
-    def test_a_stale_migration_claim_logs_its_real_age_and_the_budget(self, cache, tmp_path, monkeypatch, caplog):
-        monkeypatch.setenv("PYUTILZ_KERNEL_SWEEP_BUDGET_SEC", "60")
-        claim = str(tmp_path / "migration.claim")
-        _write_marker(claim, {"pid": _DEAD_PID, "start_ts": time.time() - 3600})
-        with caplog.at_level("INFO"):
-            assert cache._maybe_steal_migration_claim(claim) is True
-        steal = next(rec.getMessage() for rec in caplog.records if "stealing stale migration claim" in rec.getMessage())
         age, budget = re.search(r"age=(\d+)s budget=(\d+)s", steal).groups()
         assert int(age) >= 3600 and int(budget) == 60
 

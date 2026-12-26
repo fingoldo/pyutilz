@@ -89,6 +89,7 @@ class TestGen1FullContentHash:
 
 from pyutilz.performance.kernel_tuning import cache as ktc
 from pyutilz.performance.kernel_tuning.cache import cache_base as ktc_base
+from pyutilz.performance.kernel_tuning.cache import journal as ktc_journal
 
 
 @pytest.fixture
@@ -100,14 +101,6 @@ def tmp_cache_dir(tmp_path, monkeypatch):
 
 
 class TestGen2KernelDirs:
-    @pytest.mark.parametrize(
-        "names",
-        [("hist.cpu", "hist.gpu", "hist cpu", "hist"), ("a@b", "a@c"), ("Mm", "mm"), ("x(1)", "x1"), ("k" * 90 + "a", "k" * 90 + "b")],
-    )
-    def test_names_that_shared_a_slug_get_distinct_dirs(self, names):
-        dirs = {os.path.normcase(ktc._kernel_dir("h", n)) for n in names}
-        assert len(dirs) == len(names)
-
     def test_two_colliding_kernels_both_survive_a_reload(self, tmp_cache_dir):
         c1 = ktc.KernelTuningCache()
         c1.update("hist.cpu", axes=["n"], regions=[{"n_max": None, "variant": "cpu"}])
@@ -116,9 +109,10 @@ class TestGen2KernelDirs:
         assert c2.lookup("hist.cpu", n=1) == {"variant": "cpu"}
         assert c2.lookup("hist.gpu", n=1) == {"variant": "gpu"}
 
-    def _write_legacy(self, cache: Any, name: str, variant: str, tuned: str) -> str:
-        legacy = ktc_base._legacy_kernel_dir(cache._path, name)
-        os.makedirs(legacy, exist_ok=True)
+    def _write_legacy(self, root: str, name: str, variant: str, tuned: str) -> None:
+        """A record of the earliest file layout, in which ``a@b`` and ``a@c`` shared the directory ``a``."""
+        shared = os.path.join(root, ktc.hw_fingerprint(), "a")
+        os.makedirs(shared, exist_ok=True)
         rec = {
             "schema_version": ktc.SCHEMA_VERSION,
             "hw_fingerprint": ktc.hw_fingerprint(),
@@ -126,34 +120,25 @@ class TestGen2KernelDirs:
             "provenance": ktc._build_provenance(),
             "entry": {"axes": ["n"], "regions": [{"n_max": None, "variant": variant}], "tuned_utc": tuned},
         }
-        path = os.path.join(legacy, f"nocv.0.1.{abs(hash((name, variant)))}.json")
-        with open(path, "w", encoding="utf-8") as f:
+        with open(os.path.join(shared, f"nocv.0.1.{variant}.json"), "w", encoding="utf-8") as f:
             f.write(jsonlib.dumps(rec))
-        return path
 
     def test_legacy_shared_dir_yields_every_kernel_it_holds(self, tmp_cache_dir):
-        c = ktc.KernelTuningCache()
-        c._ensure_loaded()
-        self._write_legacy(c, "a@b", "B", "2026-01-01T00:00:00+00:00")
-        self._write_legacy(c, "a@c", "C", "2026-01-02T00:00:00+00:00")
+        self._write_legacy(tmp_cache_dir, "a@b", "B", "2026-01-01T00:00:00+00:00")
+        self._write_legacy(tmp_cache_dir, "a@c", "C", "2026-01-02T00:00:00+00:00")
         fresh = ktc.KernelTuningCache()
         assert fresh.lookup("a@b", n=1) == {"variant": "B"}
         assert fresh.lookup("a@c", n=1) == {"variant": "C"}
 
-    def test_newer_record_in_new_dir_beats_legacy_one(self, tmp_cache_dir):
-        c = ktc.KernelTuningCache()
-        c._ensure_loaded()
-        self._write_legacy(c, "a@b", "old", "2020-01-01T00:00:00+00:00")
-        c.update("a@b", axes=["n"], regions=[{"n_max": None, "variant": "new"}])
+    def test_a_newer_tuning_beats_the_legacy_one(self, tmp_cache_dir):
+        self._write_legacy(tmp_cache_dir, "a@b", "old", "2020-01-01T00:00:00+00:00")
+        ktc.KernelTuningCache().update("a@b", axes=["n"], regions=[{"n_max": None, "variant": "new"}])
         assert ktc.KernelTuningCache().lookup("a@b", n=1) == {"variant": "new"}
 
     def test_evict_removes_only_this_kernels_legacy_records(self, tmp_cache_dir):
-        c = ktc.KernelTuningCache()
-        c._ensure_loaded()
-        self._write_legacy(c, "a@b", "B", "2026-01-01T00:00:00+00:00")
-        self._write_legacy(c, "a@c", "C", "2026-01-02T00:00:00+00:00")
-        fresh = ktc.KernelTuningCache()
-        assert fresh.evict("a@b") is True
+        self._write_legacy(tmp_cache_dir, "a@b", "B", "2026-01-01T00:00:00+00:00")
+        self._write_legacy(tmp_cache_dir, "a@c", "C", "2026-01-02T00:00:00+00:00")
+        assert ktc.KernelTuningCache().evict("a@b") is True
         again = ktc.KernelTuningCache()
         assert again.lookup("a@b", n=1) is None
         assert again.lookup("a@c", n=1) == {"variant": "C"}
@@ -163,13 +148,12 @@ class TestGen10NoDuplicateReader:
     def test_unused_duplicate_reader_is_gone(self):
         assert not hasattr(ktc.KernelTuningCache, "_read_kernel_newest")
 
-    def test_gc_uses_the_shared_sort_key(self, tmp_cache_dir):
+    def test_compaction_uses_the_order_of_the_readers(self, tmp_cache_dir):
         c = ktc.KernelTuningCache()
         for i in range(6):
             c.update("k", axes=["n"], regions=[{"n_max": None, "variant": str(i)}], tuned_utc=f"2026-01-0{i + 1}T00:00:00+00:00")
-        with mock.patch.object(type(c), "_record_sort_key", wraps=c._record_sort_key) as spy:
-            c._gc_kernel_dir(ktc._kernel_dir(c._path, "k"), keep=2)
-        assert spy.call_count >= 3
+        assert ktc_journal._compact(ktc_journal.journal_path(c._path), keep=2)
+        assert [r["entry"]["regions"][0]["variant"] for r in ktc_journal.read_tunings(c._path)] == ["4", "5"]
         assert ktc.KernelTuningCache().lookup("k", n=1) == {"variant": "5"}
 
 

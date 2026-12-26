@@ -6,12 +6,15 @@ dimension failing a bound rather than passing it. The facade's default slot is r
 from __future__ import annotations
 
 import math
+import os
+import threading
 
 import pytest
 
 from pyutilz.core import jsonlib
 from pyutilz.performance.kernel_tuning import cache as ktc
-from pyutilz.performance.kernel_tuning.cache import cache_class
+from pyutilz.performance.kernel_tuning import benchmark
+from pyutilz.performance.kernel_tuning.cache import cache_base, cache_class, cache_tuning
 from pyutilz.performance.kernel_tuning.cache._common import _facade
 
 
@@ -70,3 +73,76 @@ class TestRegionConstraints:
     def test_an_equality_bound_compares_the_value(self):
         assert cache_class._region_constraints_match({"kind": "gpu"}, (("kind", cache_class._OP_EQ, "gpu"),)) is True
         assert cache_class._region_constraints_match({"kind": "cpu"}, (("kind", cache_class._OP_EQ, "gpu"),)) is False
+
+
+class TestLocksAfterFork:
+    """A lock that another thread held at the moment of a fork stays locked in the child for good, so the child's first lookup or sweep hung."""
+
+    @pytest.fixture
+    def module_locks(self, monkeypatch):
+        """Every module-wide lock of the tuning cache as (module, name); the old ones come back after the test."""
+        names = [(cache_base, "_tuned_guard_lock"), (cache_class, "_tuned_guard_lock"), (cache_tuning, "_tuned_guard_lock")]
+        names += [(_facade(), "_DEFAULT_INSTANCE_LOCK"), (benchmark, "_HW_BUSY_LOCK")]
+        for module, name in names:
+            monkeypatch.setattr(module, name, getattr(module, name))
+        return names
+
+    def test_the_child_gets_locks_that_nobody_holds(self, tmp_path, module_locks):
+        cache = ktc.KernelTuningCache(path=str(tmp_path / "h"))
+        old = [cache._lock, cache._remote_lock, *{id(lock): lock for lock in (getattr(module, name) for module, name in module_locks)}.values()]
+        ready, done = threading.Event(), threading.Event()
+
+        def hold() -> None:
+            for lock in old:
+                lock.acquire()
+            ready.set()
+            done.wait(60)
+            for lock in old:
+                lock.release()
+
+        holder = threading.Thread(target=hold)
+        holder.start()
+        try:
+            assert ready.wait(60)
+            assert not cache._lock.acquire(blocking=False)
+            cache_class._new_locks_in_child()
+            for lock in [cache._lock, cache._remote_lock, *(getattr(module, name) for module, name in module_locks)]:
+                assert lock.acquire(blocking=False)
+                lock.release()
+        finally:
+            done.set()
+            holder.join()
+        assert cache_base._tuned_guard_lock is cache_class._tuned_guard_lock is cache_tuning._tuned_guard_lock
+
+    @pytest.mark.skipif(not hasattr(os, "fork"), reason="this system has no fork")
+    def test_a_forked_child_answers_while_a_thread_of_the_parent_holds_the_lock(self, tmp_path):
+        import multiprocessing
+
+        cache = ktc.KernelTuningCache(path=str(tmp_path / "h"))
+        cache.update("k", axes=["n"], regions=[{"n_max": None, "variant": "v"}])
+        cache._loaded = None  # the child has to load, which takes the lock
+        ready, done = threading.Event(), threading.Event()
+
+        def hold() -> None:
+            with cache._lock:
+                ready.set()
+                done.wait(120)
+
+        holder = threading.Thread(target=hold)
+        holder.start()
+        try:
+            assert ready.wait(60)
+            context = multiprocessing.get_context("fork")
+            answers = context.SimpleQueue()
+            child = context.Process(target=lambda: answers.put(cache.lookup("k", n=1)))
+            child.start()
+            child.join(60)
+            hung = child.is_alive()
+            if hung:
+                child.kill()
+                child.join()
+            assert not hung, "the child waits for a lock that nobody will release"
+            assert answers.get() == {"variant": "v"}
+        finally:
+            done.set()
+            holder.join()

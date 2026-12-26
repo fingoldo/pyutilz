@@ -10,7 +10,7 @@ import pytest
 from pyutilz.performance.kernel_tuning.benchmark import hardware_busy
 
 from pyutilz.performance.kernel_tuning import cache as ktc
-from pyutilz.performance.kernel_tuning.cache import cache_persistence
+from pyutilz.performance.kernel_tuning.cache import cache_persistence, journal
 
 
 @pytest.fixture
@@ -249,40 +249,25 @@ class TestProvenance:
         assert ktc.provenance_changed(full, other) is True
 
     def _read_kernel_record(self, cache, kernel_name):
-        """Read the single immutable per-kernel record file (v3 storage)."""
-        import glob as _glob
-        from pyutilz.core import jsonlib
-        kdir = ktc._kernel_dir(cache._path, kernel_name)
-        files = _glob.glob(os.path.join(kdir, "*.json"))
-        assert files, f"no immutable file written for {kernel_name}"
-        # Newest wins; for these single-write tests there is exactly one.
-        with open(sorted(files)[-1], "r", encoding="utf-8") as f:
-            return jsonlib.loads(f.read())
+        """The one record of a kernel in the journal."""
+        records = [r for r in journal.read_tunings(cache._path) if r["kernel_name"] == kernel_name]
+        assert len(records) == 1, f"{len(records)} records written for {kernel_name}"
+        return records[0]
 
     def test_provenance_written_on_save(self, tmp_cache_dir):
         cache = ktc.KernelTuningCache()
         cache.update("k", axes=["n"], regions=[{"n_max": None, "variant": "x"}])
-        # The immutable per-kernel record on disk must carry a "provenance" block.
+        # The record on disk must carry a "provenance" block.
         rec = self._read_kernel_record(cache, "k")
         assert "provenance" in rec
         assert isinstance(rec["provenance"], dict)
         assert rec["entry"]["regions"] == [{"n_max": None, "variant": "x"}]
 
     def test_stale_provenance_treated_as_miss(self, tmp_cache_dir):
-        # Write a tuning with a deliberately-stale CUDA driver version into its
-        # immutable record, then load with a mocked-current driver -> miss.
-        from pyutilz.core import jsonlib
+        # Store a tuning made with an ancient CUDA driver, then load with a mocked-current one -> miss.
         from unittest import mock
-        import glob as _glob
         cache = ktc.KernelTuningCache()
-        cache.update("k", axes=["n"], regions=[{"n_max": None, "variant": "x"}])
-        kdir = ktc._kernel_dir(cache._path, "k")
-        rec_path = sorted(_glob.glob(os.path.join(kdir, "*.json")))[-1]
-        with open(rec_path, "r", encoding="utf-8") as f:
-            rec = jsonlib.loads(f.read())
-        rec.setdefault("provenance", {})["cuda_driver_version"] = 1000  # ancient
-        with open(rec_path, "w", encoding="utf-8") as f:
-            f.write(jsonlib.dumps(rec))
+        cache._persist_kernel("k", {"axes": ["n"], "regions": [{"n_max": None, "variant": "x"}]}, provenance={"cuda_driver_version": 1000})
         # Fresh instance (no in-memory state) + a mocked NEW driver version.
         fresh = ktc.KernelTuningCache()
         with mock.patch.object(
@@ -408,14 +393,8 @@ class TestV2Metadata:
 
 
 class TestGCRespectsTunedUtc:
-    """Regression (2026-07-21 audit round 2, MEDIUM): ``_gc_kernel_dir`` used to sort purely by
-    file mtime (write order); the readers (``_read_kernel_newest`` / ``_read_kernel_dir_by_path``)
-    pick "newest" by ``tuned_utc`` first, mtime only as a tiebreak. Whenever ``tuned_utc`` is set
-    non-monotonically w.r.t. write order (e.g. importing/replaying historically-timestamped
-    tunings), GC could silently, permanently delete the logically newest entry before it's ever
-    read. Mirrors the audit's own verified repro (gen0 declares a far-future tuned_utc but is
-    written FIRST -- oldest mtime; gen1..gen4 are written after with progressively OLDER
-    tuned_utc)."""
+    """Compaction and the readers agree on what "newest" means: ``tuned_utc`` first, the order of writing only between equal ones. When compaction went by the
+    order of writing alone, a tuning with a later ``tuned_utc`` that was written first (an import of older tunings) was deleted before anybody read it."""
 
     @pytest.fixture
     def fast_cache_dir(self, tmp_path, monkeypatch):
@@ -427,25 +406,17 @@ class TestGCRespectsTunedUtc:
         yield str(tmp_path)
         ktc.hw_fingerprint.cache_clear()
 
-    def test_logically_newest_entry_survives_gc_despite_oldest_mtime(self, fast_cache_dir):
-        import glob as _glob
-
+    def test_logically_newest_entry_survives_compaction_although_written_first(self, fast_cache_dir):
         cache = ktc.KernelTuningCache()
-        # gen0: far-future tuned_utc, written FIRST (so it has the OLDEST mtime of the 5).
+        # gen0: far-future tuned_utc, written FIRST.
         cache.update("k", axes=["n"], regions=[{"variant": "gen0"}], tuned_utc="2030-01-01T00:00:00+00:00")
-        # gen1..gen4: written AFTER (newer mtimes) but with progressively OLDER declared tuned_utc.
+        # gen1..gen4: written AFTER but with progressively OLDER declared tuned_utc.
         for i in range(1, 5):
             cache.update("k", axes=["n"], regions=[{"variant": f"gen{i}"}], tuned_utc=f"2020-01-0{i}T00:00:00+00:00")
 
-        kdir = ktc._kernel_dir(cache._path, "k")
-        files = _glob.glob(os.path.join(kdir, "*.json"))
-        assert len(files) == 4  # GC kept exactly `keep`=4 of the 5 written
-
-        survivors = []
-        for p in files:
-            with open(p, encoding="utf-8") as f:
-                rec = jsonlib.loads(f.read())
-            survivors.append(rec.get("entry", {}).get("regions"))
+        assert journal._compact(journal.journal_path(cache._path))
+        survivors = [r["entry"]["regions"] for r in journal.read_tunings(cache._path)]
+        assert len(survivors) == 4  # of the 5 written
         assert [{"variant": "gen0"}] in survivors, "the logically newest tuning (by tuned_utc) must not be GC'd away"
 
         # A fresh instance reading purely from disk must pick gen0 as current.

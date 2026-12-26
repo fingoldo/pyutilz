@@ -8,7 +8,6 @@ import errno
 import hashlib
 from pyutilz.core import jsonlib
 from pyutilz.core._log_throttle import ONCE, log_throttle
-from pyutilz.core.atomic_write import replace_content
 from pyutilz.core.env_flag import env_flag
 from pyutilz.core.env_number import env_number
 import logging
@@ -35,6 +34,7 @@ _T = TypeVar("_T")
 # variant unconditionally and, being immutable + cached per host, would never be re-measured. A
 # schema bump is the cache's existing invalidation seam, so v3 files are now skipped on read and
 # re-tuned with honest (synchronized) timings.
+# The later move from those files to one journal per host changed no record, so the number stayed.
 # v3: immutable per-(host,kernel,code_version) files + O_EXCL sweep markers (was v2: monolithic JSON).
 SCHEMA_VERSION = 4
 
@@ -499,7 +499,7 @@ def hw_fingerprint() -> str:
     the model, the physical and logical core counts and the rated maximum clock rounded to 100 MHz; the GPU part the device index, the CUDA core
     count, the VRAM rounded to a GiB, the rated maximum SM clock rounded to 100 MHz and the CUDA driver / runtime versions; the key ends with the
     numba / cupy versions. Only static, rated attributes: a current clock moves with the power plan and throttling and would make the key unstable.
-    Adding a component changes the key; the entries of an existing host are adopted from its old key directory once (``_adopt_legacy_entries``,
+    Adding a component changes the key; the entries of an existing host are imported from its old key directory once (``old_layout``,
     ``legacy_hw_fingerprint``), so nothing has to be tuned again.
 
     The hardware part is cached two ways:
@@ -556,7 +556,7 @@ def hw_fingerprint() -> str:
 def legacy_hw_fingerprint() -> str:
     """The key :func:`hw_fingerprint` had before 2026-11-25 (CPU model string; GPU name, capability, device index, power-of-two VRAM class, driver, runtime; numba and cupy versions; numba threads).
 
-    It names the directory in which an existing host's tuning entries are; :func:`_adopt_legacy_entries` carries them over to the current key. Resolved through the same probes (and the same facade
+    It names the directory in which an existing host's tuning entries are; ``old_layout.import_old_layout`` carries them over to the current key. Resolved through the same probes (and the same facade
     patching point) as the current key, never persisted."""
     opted_out = _gpu_opted_out()
     import sys as _sys
@@ -615,110 +615,20 @@ def cache_dir() -> str:
 
 
 def cache_path() -> str:
-    """Path to the LEGACY monolithic per-host JSON file.
-
-    Kept for backward compatibility (migration source + a stable public path).
-    The v3 storage no longer writes this file; tunings live as immutable
-    per-kernel files under :func:`host_cache_dir`. ``cache_path`` still resolves
-    to the v1/v2 location so a pre-existing monolith is found + migrated.
-    """
+    """Path of the v1/v2 file that held all tunings of a host. Nothing writes it any more; one that is still there is imported (see ``old_layout``).
+    The tunings are in ``tunings.jsonl`` under :func:`host_cache_dir`."""
     return os.path.join(cache_dir(), f"{hw_fingerprint()}.json")
 
 
+def host_dir_of(root: str, fingerprint: str) -> str:
+    """The directory below ``root`` for the host with this key. The key itself has up to 200 characters, too many for a path on Windows, so its digest names the
+    directory; every record in there carries the key in full."""
+    return os.path.join(root, f"h-{hashlib.blake2b(fingerprint.encode('utf-8'), digest_size=8).hexdigest()}")
+
+
 def host_cache_dir() -> str:
-    """Per-host directory holding the immutable per-kernel tuning files (v3).
-
-    Layout: ``<cache_dir>/<hw_fingerprint>/<kernel_slug>/<...>.json``. Created on
-    first call.
-    """
-    path = _ensure_cache_dir(os.path.join(cache_dir(), hw_fingerprint()))
-    _adopt_legacy_entries(path)
-    return path
-
-
-_ADOPTION_MARKER = ".adopted_legacy_entries.json"
-_ADOPTED_DIRS: "set[str]" = set()
-_ADOPTION_LOCK = threading.Lock()
-
-
-def _adopt_legacy_entries(new_dir: str) -> int:
-    """Carry the tuning entries of this host's pre-2026-11-25 key directory over to ``new_dir``, once; the number of files adopted.
-
-    The key gained attributes of the CPU and the GPU, so the directory of an existing host changed its name while the hardware did not; without this every kernel would be tuned again. Each ``.json``
-    entry that carries the old fingerprint gets the new one (the loaders compare it) and an ``adopted_from_fingerprint`` note; a marker file records the source so the copy is not repeated. Nothing is
-    deleted from the old directory. A host whose probe failed (``gpu-unknown``) adopts nothing."""
-    with _ADOPTION_LOCK:
-        if new_dir in _ADOPTED_DIRS:
-            return 0
-        _ADOPTED_DIRS.add(new_dir)
-    marker = os.path.join(new_dir, _ADOPTION_MARKER)
-    new_fp = os.path.basename(new_dir)
-    try:
-        if os.path.exists(marker) or _GPU_UNKNOWN in new_fp:
-            return 0
-        legacy_fp = legacy_hw_fingerprint()
-        legacy_dir = os.path.join(os.path.dirname(new_dir), legacy_fp)
-        adopted = _copy_entries_adopting(legacy_dir, new_dir, legacy_fp, new_fp) if legacy_fp != new_fp and os.path.isdir(legacy_dir) else 0
-        with open(marker, "w", encoding="utf-8") as f:  # atomic-ok: a marker whose presence is all that is read
-            f.write(jsonlib.dumps({"adopted_from": legacy_fp, "files": adopted, "ts_utc": _dt.datetime.now(_dt.timezone.utc).isoformat(timespec="seconds")}))
-        return adopted
-    except Exception as e:
-        logger.warning(
-            "adopting the entries of the legacy key directory failed (%s: %s); the kernels are tuned again where they are missing", type(e).__name__, e
-        )
-        return 0
-
-
-def _copy_entries_adopting(legacy_dir: str, new_dir: str, legacy_fp: str, new_fp: str) -> int:
-    """Copy every ``.json`` file under ``legacy_dir`` to the same relative path under ``new_dir`` (an existing target is kept), rewriting the fingerprint of the records that carry the legacy one."""
-    adopted = 0
-    for root, _dirs, files in os.walk(
-        legacy_dir
-    ):  # walk-ok: the per-host kernel-tuning cache directory holds only its own json records, no source tree or worktree
-        for name in files:
-            if not name.endswith(".json"):
-                continue
-            src = os.path.join(root, name)
-            dst = os.path.join(new_dir, os.path.relpath(src, legacy_dir))
-            if os.path.exists(dst):
-                continue
-            try:
-                with open(src, "rb") as f:
-                    data = f.read()
-                try:
-                    record = jsonlib.loads(data)
-                    if isinstance(record, dict) and record.get("hw_fingerprint") == legacy_fp:
-                        record["hw_fingerprint"] = new_fp
-                        record["adopted_from_fingerprint"] = legacy_fp
-                        data = jsonlib.dumps_bytes(record)
-                except (ValueError, TypeError):
-                    pass  # not a record: copied as it is
-                os.makedirs(os.path.dirname(dst), exist_ok=True)
-                replace_content(dst, data)
-                adopted += 1
-            except OSError as e:
-                logger.debug("adopting %s failed: %s", src, e)
-    return adopted
-
-
-def _legacy_kernel_dir(host_dir: str, kernel_name: str) -> str:
-    """Pre-2026-09-26 kernel directory: the lossy ``_slug`` of the name, shared by names such as ``hist.cpu``/``hist``,
-    ``a@b``/``a@c`` or ``Mm``/``mm``. Still READ (every file carries its ``kernel_name``) and cleaned by evict, never
-    written."""
-    return os.path.join(host_dir, _slug(kernel_name, maxlen=80))
-
-
-def _kernel_dir(host_dir: str, kernel_name: str) -> str:
-    """Directory for one kernel's immutable tuning files: ``<readable-part>-<blake2b(kernel_name)[:16 hex]>``.
-
-    The readable part keeps case-insensitive-safe characters only and is informational; the digest of the EXACT name
-    makes the directory unique per kernel, so two names can no longer share a directory (and its GC budget).
-    """
-    readable = re.sub(r"[^A-Za-z0-9._-]+", "_", kernel_name).strip("._-").lower()[:64]
-    if not readable:
-        readable = "kernel"  # a name with no filename-safe character; the digest still makes the dir unique
-    digest = hashlib.blake2b(kernel_name.encode("utf-8"), digest_size=8).hexdigest()
-    return os.path.join(host_dir, f"{readable}-{digest}")
+    """Per-host directory with the one file of tunings (``tunings.jsonl``, see ``journal``) and the markers of running sweeps. Created on first call."""
+    return _ensure_cache_dir(host_dir_of(cache_dir(), hw_fingerprint()))
 
 
 def _sweep_budget_seconds() -> float:
@@ -872,6 +782,10 @@ def _build_provenance() -> dict:
     return prov
 
 
+#: The provenance fields whose change makes a tuning stale. Compaction keeps the records of each combination apart.
+MATERIAL_PROVENANCE_KEYS = ("cuda_driver_version", "cuda_runtime_version", "cupy_version", "numba_version", "numpy_version", "python_version")
+
+
 def provenance_changed(old: Optional[dict], new: Optional[dict]) -> bool:
     """True iff a MATERIAL provenance field differs (cuda driver/runtime,
     cupy/numba/numpy versions, GPU cc/name, or python MAJOR.MINOR). python
@@ -881,8 +795,7 @@ def provenance_changed(old: Optional[dict], new: Optional[dict]) -> bool:
     bumps are NOT material (python_version stores only major.minor)."""
     if old is None or new is None:
         return False  # be conservative: no data -> no invalidation
-    keys = ("cuda_driver_version", "cuda_runtime_version", "cupy_version", "numba_version", "numpy_version", "python_version")
-    for k in keys:
+    for k in MATERIAL_PROVENANCE_KEYS:
         if old.get(k) != new.get(k):
             return True
     old_gpu = old.get("gpu_summary") or {}

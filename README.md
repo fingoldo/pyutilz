@@ -346,7 +346,7 @@ region = cache.lookup("joint_hist_batched", n_samples=1_000_000, joint_size=100)
 launch_kernel(variant=region["variant"], block=region["block_size"])
 ```
 
-Immutable per-`(host, kernel, code_version)` JSON files under `~/.pyutilz/kernel_tuning/` (override via `$PYUTILZ_KERNEL_CACHE_DIR`) — no `filelock`, no read-modify-write, so concurrent writers can never revert each other's fresher entry. Provenance (CUDA driver/runtime, cupy/numba/numpy versions, GPU summary) auto-stamped; stale entries from upgraded libs are detected via `provenance_changed()`. Concrete consumer: [mlframe MRMR](https://github.com/fingoldo/mlframe) feature selection uses this for joint-histogram CUDA RawKernel dispatch (shared-mem vs global-atomic vs numba.cuda), measured 2.6× cumulative speedup at N=1M, p=30.
+One file per host, `~/.pyutilz/kernel_tuning/h-<digest>/tunings.jsonl` (override the folder via `$PYUTILZ_KERNEL_CACHE_DIR`): a tuning is one line, appended under an operating-system lock, so concurrent writers can never revert each other's fresher entry. Provenance (CUDA driver/runtime, cupy/numba/numpy versions, GPU summary) auto-stamped; stale entries from upgraded libs are detected via `provenance_changed()`. Concrete consumer: [mlframe MRMR](https://github.com/fingoldo/mlframe) feature selection uses this for joint-histogram CUDA RawKernel dispatch (shared-mem vs global-atomic vs numba.cuda), measured 2.6× cumulative speedup at N=1M, p=30.
 
 **Sidecar-verified pickle load** — a crashed job that gets interrupted
 mid-`pickle.dump` leaves a silently-truncated file that loads without
