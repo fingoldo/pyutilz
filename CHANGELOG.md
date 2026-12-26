@@ -116,7 +116,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `import pyutilz.database.db` without sqlalchemy or psycopg2 raises an `ImportError` that names the `database` extra.
 - `hash_object` raises `TypeError` for what has no content to hash (a function, a lock, an open file, a polars `LazyFrame`) instead of hashing its `repr`.
 - `pyutilz.dev.meta_test_utils` is gone and so are its 13 lazy re-exports on `pyutilz.dev` (`assert_fields_roundtrip`, `capture_module_surface`, `clear_repo_scan_caches`, `consumer_corpus`, `count_user_deferred_entries`, `enumerate_test_files`, `findings_ratchet`, `optional_scalar_fields`, `public_top_level_symbols`, `safe_import`, `snake_case_variants_of`, `strip_lineno`, `unbacked_audit_dispositions`). The module moved to `py_ci_shared.meta_test_utils` (py-ci-shared owns the gates and meta-test tooling); import it from there. No shim is left. py-ci-shared stays a development-time dependency found through `PY_CI_SHARED_DIR`, not a declared one. `dev._pruned_walk` stays because `persistence_sweep` needs a pruned walk at import time without py-ci-shared.
-- `kernel_tuning`: a host keeps its tunings in one file, `h-<digest>/tunings.jsonl`, in place of a folder per kernel with paths of over 300 characters. Older records are imported at the first load; the old folders stay until `convert_old_layout(remove=True)`.
+- `kernel_tuning`: a host keeps its tunings in one file, `h-<digest>/tunings.jsonl`, in place of a folder per kernel with paths of over 300 characters. Older records are imported at the first load; the old folders stay until `convert_old_layout(remove=True)`. Files that other programs keep in `host_cache_dir()` are copied to the new folder and are not deleted.
 
 ### Added
 

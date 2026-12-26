@@ -130,3 +130,44 @@ class TestConvert:
         monkeypatch.setattr(journal, "append", lambda *_a, **_k: False)
         ktc.convert_old_layout(str(tmp_path), remove=True)
         assert (tmp_path / _KEY / "k-1" / "a.json").exists()
+
+
+class TestFilesOfOtherPrograms:
+    """``host_cache_dir()`` is public, and mlframe keeps the durations of its stages there."""
+
+    def _foreign(self, root, key: str, text: str = '{"stage": 1.5}') -> None:
+        (root / key).mkdir(parents=True, exist_ok=True)
+        (root / key / "durations.json").write_text(text, encoding="utf-8")
+
+    def _new(self, root, key: str = _KEY):
+        return root / os.path.basename(cache_base.host_dir_of(str(root), key)) / "durations.json"
+
+    def test_it_is_copied_to_the_new_directory_at_the_first_load(self, tmp_path, old_key):
+        self._foreign(tmp_path, _KEY)
+        _import(tmp_path)
+        assert self._new(tmp_path).read_text(encoding="utf-8") == '{"stage": 1.5}'
+
+    def test_a_file_that_is_in_the_new_directory_is_not_overwritten(self, tmp_path, old_key):
+        self._foreign(tmp_path, _KEY)
+        self._new(tmp_path).parent.mkdir(parents=True)
+        self._new(tmp_path).write_text("newer", encoding="utf-8")
+        _import(tmp_path)
+        assert self._new(tmp_path).read_text(encoding="utf-8") == "newer"
+
+    def test_removal_takes_the_records_and_the_copied_file(self, tmp_path):
+        _store(tmp_path, _KEY, "a.json", _record(_KEY, "k", "a"))
+        self._foreign(tmp_path, _KEY)
+        ktc.convert_old_layout(str(tmp_path), remove=True)
+        assert not (tmp_path / _KEY).exists()
+        assert self._new(tmp_path).exists()
+
+    def test_removal_keeps_what_the_new_directory_does_not_hold(self, tmp_path):
+        _store(tmp_path, _KEY, "a.json", _record(_KEY, "k", "a"))
+        _store(tmp_path, _KEY, "notes.txt", b"someone else")
+        self._foreign(tmp_path, _KEY, "old history")
+        self._new(tmp_path).parent.mkdir(parents=True)
+        self._new(tmp_path).write_text("newer", encoding="utf-8")
+        ktc.convert_old_layout(str(tmp_path), remove=True)
+        assert (tmp_path / _KEY / "durations.json").read_text(encoding="utf-8") == "old history"
+        assert (tmp_path / _KEY / "k-1" / "notes.txt").exists()
+        assert not (tmp_path / _KEY / "k-1" / "a.json").exists()
