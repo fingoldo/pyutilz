@@ -90,7 +90,7 @@ Requires Python 3.8+. Tested on 3.8 through 3.15.
 | `pyutilz.cloud`      | S3 and Google Cloud Storage helpers                  |
 | `pyutilz.system`     | System/hardware introspection, monitoring with timeouts, parallel execution, distributed coordination, `gpu_dispatch` backend selection, `resilience` retry/circuit-breaker/dead-letter queue, async `single_flight_cache`, `cli_logging`, hot-reloadable TOML `config` |
 | `pyutilz.performance`| Per-host `KernelTuningCache` for dispatching CUDA/numba/cupy kernel variants |
-| `pyutilz.text`       | String processing, Numba-accelerated similarity, AI-text humanisation, NLP tokenisers, `secrets_scrub` redaction of credentials in logs/tracebacks |
+| `pyutilz.text`       | String processing, Numba-accelerated similarity, AI-text humanisation, NLP tokenisers, `inflection` (swap a noun and keep its case, number agreement, by tables of any language), `secrets_scrub` redaction of credentials in logs/tracebacks |
 | `pyutilz.dev`        | Logging (`logginglib`), benchmarking, dashboards, Jupyter helpers, LLM-output preservation helpers (`attempt_archive`, `persistence_sweep`, `blast_radius`), `ci_log_analyzer`, tools that take a monolith apart (`freevar_analysis`, `block_extract`, `carve_by_name`) and rewrap its comments (`reflow_prose`), `signature_models` (strict pydantic models generated from a callable's signature + a drift check). The `code_audit` scanners and the meta-test utilities have moved to [py-ci-shared](https://github.com/fingoldo/py-ci-shared) |
 | `pyutilz.llm`        | Unified async interface across Anthropic, OpenAI, Google Gemini, DeepSeek, xAI Grok, OpenRouter, Claude Code |
 | `pyutilz.stats`      | Numba-jitted normality testing (D'Agostino K², Anderson-Darling) |

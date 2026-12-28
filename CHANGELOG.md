@@ -120,6 +120,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `pyutilz.text.inflection`: puts one noun in the place of another in the same case and number, with the adjective in front and the preposition that decides between two cases (`NounReplacer`); strips endings (`strip_ending`, `stem_words`); picks the form that goes with a number (`agree`, `plural_category`). The rules of a language are data of the caller.
 - `ClaudeCodeProvider(on_rate_limit="raise")` raises `ClaudeCodeRateLimitError` (with `reset_in_seconds`) at the subscription's usage limit instead of sleeping until the reset, so a caller with many calls to make can stop; `"wait"` stays the default. `backend="cli"` / `"sdk"` picks the transport (default: the SDK when a supported version is installed).
 - `ClaudeCodeProvider.last_call_summary()`: the fields of `OpenRouterProvider.last_call_summary()` for a Claude Code call, with the model that answered, the whole prompt in tokens and its cached parts, how the answer ended, and the metered cost split by model. A failed call keeps the cost the CLI reported for it, and an unreported figure is None (`attempt_archive` filed it as a cost of 0).
 

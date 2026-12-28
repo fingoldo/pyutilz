@@ -11,7 +11,7 @@ _REEXPORTS = {
 }
 
 
-__all__ = ["strings", "tokenizers", "similarity", "humanizer", "secrets_scrub", "humanize"]
+__all__ = ["strings", "tokenizers", "similarity", "humanizer", "inflection", "secrets_scrub", "humanize"]
 
 
 def __getattr__(name):
