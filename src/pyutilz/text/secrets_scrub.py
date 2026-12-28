@@ -53,6 +53,9 @@ _LAST_WORD_PASS = r"(?:(?<![A-Za-z])|(?-i:(?<=[a-z])(?=P)))pass[0-9]*"
 # on 24 KB of them. The first pattern starts only where a run starts, so every run is read once.
 _RUN_WITH_AT_RE = re.compile(r"(?<!\S)\S+@")
 _DSN_USER_RE = re.compile(r"://[^:@/\s]*:")
+# The one-pattern form, for callers that substitute it themselves (``.sub(r"\1***\2", text)``). ``redact_secrets`` does not use it: on a long run of ``://``
+# it reads the rest of the run again from each one.
+DSN_PASSWORD_RE = re.compile(r"(://[^:@/\s]*:)[^\s]+(@)")
 
 # libpq also accepts the password as a query-string parameter (``?password=...``); without this,
 # DSNs using that form leak in full.

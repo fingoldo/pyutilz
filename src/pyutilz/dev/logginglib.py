@@ -28,6 +28,8 @@ from logging.handlers import RotatingFileHandler  # QueueHandler, TimedRotatingF
 
 from pyutilz.core._function_kinds import is_coroutine_function, name_of, refuse_generator
 from pyutilz.core._log_throttle import ONCE, log_throttle, log_throttle_count, log_throttled, reset_log_throttles  # noqa: F401 -- offered here to callers
+# The throttle state, readable here as before it moved: consumers and their tests read and clear these very dicts.
+from pyutilz.core._log_throttle import _log_throttle_counts, _log_throttle_last, _log_throttle_lock  # noqa: F401
 from pyutilz.core.pythonlib import filter_elements_by_type, ensure_dict_elem, lookup_in_stack
 from pyutilz.text.strings import json_pg_dumps, suffixize
 # Private aliases: keep logginglib's own public surface unchanged (tests/test_meta/test_api_stability.py).

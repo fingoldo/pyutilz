@@ -194,6 +194,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `secrets_scrub.DSN_PASSWORD_RE` and the throttle state in `dev.logginglib` are importable again; their removal broke consumers at import.
 - `json_pg_dumps`: text outside Latin-1 is quoted without a connection too; it raised, or lost letters.
 - `stats.normality`: the statistics are exact for values far from zero with a small spread.
 - `compute_code_version` counts the arguments of `njit` on Python 3.8 too.
