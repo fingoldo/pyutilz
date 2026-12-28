@@ -4,14 +4,35 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from .humanizer import humanize
+    from .inflection import NounReplacer, agree, plural_category, recase, stem_words, strip_ending
 
 # Resolved on first attribute access by __getattr__ (lazy: the defining modules may need optional extras).
 _REEXPORTS = {
     "humanize": "humanizer",
+    "NounReplacer": "inflection",
+    "agree": "inflection",
+    "plural_category": "inflection",
+    "recase": "inflection",
+    "stem_words": "inflection",
+    "strip_ending": "inflection",
 }
 
 
-__all__ = ["strings", "tokenizers", "similarity", "humanizer", "inflection", "secrets_scrub", "humanize"]
+__all__ = [
+    "strings",
+    "tokenizers",
+    "similarity",
+    "humanizer",
+    "inflection",
+    "secrets_scrub",
+    "humanize",
+    "NounReplacer",
+    "agree",
+    "plural_category",
+    "recase",
+    "stem_words",
+    "strip_ending",
+]
 
 
 def __getattr__(name):
