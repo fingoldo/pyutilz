@@ -55,7 +55,7 @@ class NounReplacer:
     - `phrases` (optional): fixed text -> its replacement, put in before the nouns are looked at; `{stem}` stands for the stem.
 
     A replacement fits when its `after_words` allow it and the adjective, if there is one, has a listed ending. The first that fits is taken. A form of the
-    noun the table does not list stays as it is.
+    noun the table does not list stays as it is. A table without a stem or without nouns raises a `ValueError` that names what is missing.
 
     >>> rules = {"stem": "cas", "nouns": {"a": [{"noun": "hogar", "adjective": {"a": "o"}}]}}
     >>> NounReplacer(rules).replace("mi casa, nueva casa")
@@ -63,7 +63,6 @@ class NounReplacer:
     """
 
     def __init__(self, rules: Mapping[str, Any]) -> None:
-        """Compile the table; a `ValueError` names what is missing in it."""
         stem = rules.get("stem")
         self.stem = stem if isinstance(stem, str) else "".join(stem or ())
         if not self.stem or not rules.get("nouns"):
