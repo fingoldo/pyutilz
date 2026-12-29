@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Behaviour change
 
+- `system.incremental_backup.find_changes` returns `Changes`, a list that names in `.unreadable` every file and folder that is there but cannot be read, and logs each as an error; it logged one warning with three names, so a run without a store looked complete. A CLI should end with a failure code when `.unreadable` is not empty.
+- The `text.similarity` numba kernels release the interpreter lock (`nogil=True`); the `parallel=True` calls take a module lock, because numba's `workqueue` threading layer aborts the process when two threads enter it.
 - `basic_db_execute`: `max_retries` defaults to None (5 attempts; reconnecting is not counted against them).
 - `fix_broken_sentences`: `token` defaults to None, which repairs every kind of whitespace break.
 - `compute_entropy_stats` with order 0 returns the entropy of the characters as the raw value (it was always 0.0).

@@ -222,7 +222,7 @@ def test_a_database_that_stays_locked_is_skipped_and_the_rest_is_kept(
             manifest = _backup(live, tmp_path / "share", tmp_path)
         con.execute("ROLLBACK")
     assert list(manifest) == ["d/b.txt"]
-    assert [record.getMessage() for record in caplog.records] == [f"skipped 1 unreadable file(s) this run, e.g. {live / 'a.db'}: database is locked"]
+    assert [record.getMessage() for record in caplog.records] == [f"NOT in this backup, cannot be read: {live / 'a.db'}: database is locked"]
     assert sorted(_backup(live, tmp_path / "share", tmp_path)) == ["d/a.db", "d/b.txt"]
 
 
@@ -281,7 +281,10 @@ def test_a_snapshot_that_fails_leaves_the_earlier_copy_alone_and_never_an_empty_
     assert [path.name for path in tmp_path.glob("copy.db*")] == ["copy.db"]
 
 
-def test_a_folder_that_cannot_be_listed_is_reported(live: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
+@pytest.mark.parametrize("closed", ["closed", "live"])
+def test_a_folder_that_cannot_be_listed_is_reported(
+    closed: str, live: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
     (live / "closed").mkdir()
     (live / "closed" / "secret.txt").write_bytes(b"out of reach")
     (live / "open.txt").write_bytes(b"kept")
@@ -289,14 +292,14 @@ def test_a_folder_that_cannot_be_listed_is_reported(live: Path, tmp_path: Path, 
 
     def denied(path: Any = ".") -> Any:
         """`os.scandir` for a user without the right to list `closed`."""
-        if Path(path).name == "closed":
+        if Path(path).name == closed:
             raise PermissionError(13, "Permission denied")
         return real(path)
 
     monkeypatch.setattr(ib.os, "scandir", denied)
     with caplog.at_level(logging.WARNING, logger=ib.__name__):
         changes = ib.find_changes([ib.BackupTarget("d", live)], {}, tmp_path)
+    folder = live if closed == "live" else live / closed
     assert "d/open.txt" in [change.rel for change in changes]
-    assert [record.getMessage() for record in caplog.records] == [
-        f"1 folder(s) are NOT in this backup, they are links or cannot be listed, e.g. {live / 'closed'}"
-    ]
+    assert changes.unreadable == [f"{folder}: [Errno 13] Permission denied"]
+    assert [record.getMessage() for record in caplog.records] == [f"NOT in this backup, cannot be read: {changes.unreadable[0]}"]

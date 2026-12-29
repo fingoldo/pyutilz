@@ -5,6 +5,9 @@ function referencing another njit function resolves it as a global at compile ti
 and several carry MUST-STAY-IN-LOCKSTEP duplicated bodies whose divergence is only
 reviewable side by side. ``HAS_NUMBA`` is defined here and re-exported downstream so
 that a single import attempt decides which implementation set goes live.
+
+Every kernel works on numpy arrays and scalars only and is compiled with ``nogil=True``, so that other Python threads run while it does.
+The caller of a ``parallel=True`` kernel must hold ``_numba_api._PARALLEL_LOCK``.
 """
 
 from __future__ import annotations
@@ -20,7 +23,7 @@ except ImportError:
     HAS_NUMBA = False
 
 if HAS_NUMBA:
-    @nb.njit(cache=True)
+    @nb.njit(cache=True, nogil=True)
     def _lev_dist_flat(buf, a_start, a_len, b_start, b_len):
         """Levenshtein distance between two words stored in a flat int32 buffer."""
         if a_len == 0:
@@ -48,7 +51,7 @@ if HAS_NUMBA:
             prev[b_len] = curr_val
         return prev[b_len]
 
-    @nb.njit(cache=True)
+    @nb.njit(cache=True, nogil=True)
     def _fill_sim_matrix_candidate(buf, offsets, query_n, cand_word_start, cn, cMinLenTHreshold):
         """Similarity of every word of the query (words ``0..query_n-1``) to every word of the candidate that starts at word ``cand_word_start``.
 
@@ -120,12 +123,12 @@ if HAS_NUMBA:
 
         return sim_res
 
-    @nb.njit(cache=True)
+    @nb.njit(cache=True, nogil=True)
     def _fill_sim_matrix(buf, offsets, N_a, N_b, cMinLenTHreshold):
         """:func:`_fill_sim_matrix_candidate` for one pair: the words of B follow the words of A."""
         return _fill_sim_matrix_candidate(buf, offsets, N_a, N_a, N_b, cMinLenTHreshold)
 
-    @nb.njit(cache=True)
+    @nb.njit(cache=True, nogil=True)
     def _greedy_match_scan(sim_res, N_a, N_b, w_min):
         """The summed similarity of the ``w_min`` best pairs, taken greedily by rescanning the matrix; among equal cells the last one wins."""
         excluded_a = np.zeros(N_a, dtype=np.bool_)
@@ -148,7 +151,7 @@ if HAS_NUMBA:
             excluded_b[best_j] = True
         return res
 
-    @nb.njit(cache=True)
+    @nb.njit(cache=True, nogil=True)
     def _sentences_similarity_core(buf, offsets, N_a, N_b, cMinLenTHreshold):
         """
         Core sentences_similarity in numba.
@@ -212,7 +215,7 @@ if HAS_NUMBA:
     # sort instead of a lossy composite key -- see _greedy_match_sorted.
     _SORTED_MATCH_THRESHOLD = 550 * 550  # N_a*N_b product; see benchmark table above
 
-    @nb.njit(cache=True)
+    @nb.njit(cache=True, nogil=True)
     def _greedy_match_sorted(sim_res, N_a, N_b, w_min):
         """
         Sort-once-then-linear-scan greedy best-pair matcher.
@@ -256,7 +259,7 @@ if HAS_NUMBA:
             picked += 1
         return res
 
-    @nb.njit(cache=True)
+    @nb.njit(cache=True, nogil=True)
     def _sentences_similarity_core_sorted(buf, offsets, N_a, N_b, cMinLenTHreshold):  # audit-exempt: near_duplicate_function_body -- a cached numba function cannot take the matcher as an argument
         """Same result as _sentences_similarity_core, but the greedy best-pair matching pass
         uses _greedy_match_sorted (sort-once-then-scan) instead of the O(w_min*N_a*N_b) rescan.
@@ -277,7 +280,7 @@ if HAS_NUMBA:
 
         return res
 
-    @nb.njit(cache=True)
+    @nb.njit(cache=True, nogil=True)
     def _greedy_match_with_tracking(sim_res, N_a, N_b, w_min):
         """Same greedy best-pair matching as the plain rescan in _sentences_similarity_core, but also
         returns per-word achieved match similarity for both sides (0.0 for a word left unmatched after
@@ -307,7 +310,7 @@ if HAS_NUMBA:
             excluded_b[best_j] = True
         return res, matched_sim_a, matched_sim_b
 
-    @nb.njit(cache=True)
+    @nb.njit(cache=True, nogil=True)
     def _sentences_similarity_core_with_matches(buf, offsets, N_a, N_b, cMinLenTHreshold):
         """Like _sentences_similarity_core, but also returns per-word matched similarities for both
         sides, for the coverage gate. Only called when a caller requests coverage - the plain scalar
@@ -367,7 +370,7 @@ if HAS_NUMBA:
             return float(_sentences_similarity_core_sorted(buf, offsets, N_a, N_b, cMinLenTHreshold))
         return float(_sentences_similarity_core(buf, offsets, N_a, N_b, cMinLenTHreshold))
 
-    @nb.njit(cache=True)
+    @nb.njit(cache=True, nogil=True)
     def _compare_one_candidate(buf, offsets, query_n, cand_word_start, cn, cMinLenTHreshold):
         """Compare query (words 0..query_n-1) against one candidate starting at cand_word_start."""
         w_max = max(query_n, cn)
@@ -379,7 +382,7 @@ if HAS_NUMBA:
             res = res / w_max
         return res
 
-    @nb.njit(cache=True)
+    @nb.njit(cache=True, nogil=True)
     def _compare_one_candidate_with_matches(buf, offsets, query_n, cand_word_start, cn, cMinLenTHreshold):
         """Like `_compare_one_candidate`, but also returns per-word matched similarities for both
         sides, for `SentenceSimilarityIndex`'s coverage gate. Only called when coverage is requested."""
@@ -393,7 +396,7 @@ if HAS_NUMBA:
             res = res / w_max
         return res, matched_sim_a, matched_sim_b
 
-    @nb.njit(cache=True)
+    @nb.njit(cache=True, nogil=True)
     def _sentences_similarity_batch_core(buf, offsets, word_counts, n_candidates, query_n: int, cMinLenTHreshold):
         """Compare one query against multiple candidates sequentially.
 
@@ -422,7 +425,7 @@ if HAS_NUMBA:
                 results[c] = _compare_one_candidate(buf, offsets, query_n, cand_starts[c], cn, cMinLenTHreshold)
         return results
 
-    @nb.njit(parallel=True, cache=True)
+    @nb.njit(parallel=True, cache=True, nogil=True)
     def _sentences_similarity_batch_parallel(buf, offsets, word_counts, cand_starts, n_candidates, query_n, cMinLenTHreshold):
         """Compare one query against multiple candidates in parallel threads.
 
@@ -444,7 +447,7 @@ if HAS_NUMBA:
                 results[c] = _compare_one_candidate(buf, offsets, query_n, cand_starts[c], cn, cMinLenTHreshold)
         return results
 
-    @nb.njit(cache=True)
+    @nb.njit(cache=True, nogil=True)
     def _sentences_similarity_batch_with_matches_core(buf, offsets, word_counts, cand_starts, n_candidates, query_n, cMinLenTHreshold):
         """Like `_sentences_similarity_batch_core`, but calls `_compare_one_candidate_with_matches` instead
         of the scalar-only `_compare_one_candidate`, exposing per-word match tracking for the coverage gate.
@@ -481,7 +484,7 @@ if HAS_NUMBA:
                 matched_sim_b_flat[b_start + k] = matched_b[k]
         return results, matched_sim_a_all, matched_sim_b_flat
 
-    @nb.njit(parallel=True, cache=True)
+    @nb.njit(parallel=True, cache=True, nogil=True)
     def _sentences_similarity_batch_with_matches_parallel(buf, offsets, word_counts, cand_starts, n_candidates, query_n, cMinLenTHreshold):  # audit-exempt: near_duplicate_function_body -- deliberate prange twin of the serial core; the docstring requires a byte-identical body because cache=True cannot cache a closure-generated kernel
         """`nb.prange`-parallel twin of `_sentences_similarity_batch_with_matches_core` - the batched
         "with-matches" kernel the coverage gate needs at scale (`SentenceSimilarityIndex.query`'s

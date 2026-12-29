@@ -5,7 +5,8 @@ The pieces a project wires into its own CLI:
 - `BackupTarget` names a directory and, optionally, which of its files count; `find_changes` hashes every file (SQLite databases, recognised by
   content, through the online backup API, so a live one is read consistently) and returns those whose sha256 differs from the manifest. The
   `-wal`, `-shm` and `-journal` files of a database are not stored: the copy already holds what they say, and SQLite would replay a restored old
-  one into newer data.
+  one into newer data. A file or folder that is there but cannot be read does not stop the others; `find_changes` names each one and returns them
+  in `Changes.unreadable`, so that a CLI can end with a failure code.
 - `copy_to_folder` packs the changes into tar.gz archives built locally and copies each into `<dest>/archives/` in one write; a network
   share costs about half a second per file operation, so one object per file took a day for 57k small files and an archive takes minutes.
   `restore_from_folder` unpacks the latest copy of every file; one whose bytes differ from the manifest is never written under its own name.
@@ -89,6 +90,16 @@ class Candidate:
     snapshot: bool = False
 
 
+class Changes(List[Candidate]):
+    """What one scan found to store, and in `unreadable` (`"<path>: <why>"` each) what is there but could not be read and so is NOT in the backup.
+
+    A run whose `unreadable` is not empty is not a complete backup: a CLI should end with a failure code after it has stored the rest."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.unreadable: List[str] = []
+
+
 def require_env(names: Sequence[str]) -> None:
     """Raise `CredentialError` naming every variable in `names` that is unset or empty."""
     missing = [n for n in names if not os.environ.get(n)]
@@ -105,40 +116,57 @@ def file_sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def _is_listable(folder: Path) -> bool:
-    """False for a folder whose files a walk silently leaves out: a symbolic link (not followed) or one this process may not list."""
+def _listing_error(folder: Path) -> Optional[str]:
+    """Why this process may not list `folder`, or None; a walk leaves the files of such a folder out without saying so."""
     try:
         with os.scandir(folder):
-            return not folder.is_symlink()
-    except OSError:  # audit-exempt: non_neutral_except_fallback -- the caller logs the folders that are left out
-        return False
+            return None
+    except OSError as exc:  # audit-exempt: non_neutral_except_fallback -- the caller reports the folder
+        return str(exc)
 
 
-def _files_under(root: Path) -> Iterator[Path]:
-    """Every regular file under `root`, sorted; the folders whose files are left out are logged once, after the walk."""
+def _files_under(root: Path, unreadable: Optional[List[str]] = None) -> Iterator[Path]:
+    """Every regular file under `root`, sorted; the folders whose files are left out are logged once, after the walk.
+
+    With `unreadable`, a folder that may not be listed (`root` included) is added to it instead; only links, which are not followed, are logged here."""
     left_out: List[str] = []
+
+    def note(folder: Path, error: str) -> None:
+        """A folder that may not be listed."""
+        if unreadable is None:
+            left_out.append(str(folder))
+        else:
+            unreadable.append(f"{folder}: {error}")
+
+    root_error = _listing_error(root) if root.is_dir() else None
+    if root_error is not None:
+        note(root, root_error)
     for path in sorted(root.rglob("*")):  # walk-ok: a data directory, every file of which must be kept
         if path.is_file():
             yield path
-        elif path.is_dir() and not _is_listable(path):
-            left_out.append(str(path))
+        elif path.is_dir():
+            error = _listing_error(path)
+            if error is not None:
+                note(path, error)
+            elif path.is_symlink():
+                left_out.append(str(path))
     if left_out:
         logger.warning("%d folder(s) are NOT in this backup, they are links or cannot be listed, e.g. %s", len(left_out), "; ".join(left_out[:3]))
 
 
-def target_files(target: BackupTarget) -> Iterator[Tuple[str, Path]]:
-    """`(manifest key, path)` for every file of the target, keyed `<label>/<path relative to the target>`."""
+def target_files(target: BackupTarget, unreadable: Optional[List[str]] = None) -> Iterator[Tuple[str, Path]]:
+    """`(manifest key, path)` for every file of the target, keyed `<label>/<path relative to the target>`; `unreadable` collects unlistable folders."""
     if target.files is not None:
         for path in target.files(target.path):
             yield f"{target.label}/{path.relative_to(target.path).as_posix()}", path
         return
     if not target.path.exists():
         return
-    for path in _files_under(target.path):
+    for path in _files_under(target.path, unreadable):
         yield f"{target.label}/{path.relative_to(target.path).as_posix()}", path
 
 
-def _listed(targets: Sequence[BackupTarget], manifest: Mapping[str, Mapping[str, Any]]) -> List[Tuple[str, Path]]:
+def _listed(targets: Sequence[BackupTarget], manifest: Mapping[str, Mapping[str, Any]], unreadable: List[str]) -> List[Tuple[str, Path]]:
     """`(manifest key, path)` of every file of every target, listed before anything is read.
 
     Labels or files that would share a key are refused, because only one of them could be restored, and so is a label that leads out of the restore folder.
@@ -150,7 +178,7 @@ def _listed(targets: Sequence[BackupTarget], manifest: Mapping[str, Mapping[str,
     paths: Dict[str, Path] = {}
     for target in targets:
         count = 0
-        for rel, path in target_files(target):
+        for rel, path in target_files(target, unreadable):
             count += 1
             if paths.setdefault(rel, path) != path:
                 raise ValueError(f"{paths[rel]} and {path} would both be stored as {rel}; give their targets labels that do not contain each other")
@@ -286,14 +314,26 @@ def save_manifest(path: Path, manifest: Mapping[str, Mapping[str, Any]]) -> None
     replace_with_retry(tmp, path)
 
 
-def find_changes(targets: Sequence[BackupTarget], manifest: Mapping[str, Mapping[str, Any]], staging: Path) -> List[Candidate]:
+def _is_gone(path: Path) -> bool:
+    """True when nothing is at `path` any more; False when it is there, or when that cannot even be asked."""
+    try:
+        path.stat()
+    except FileNotFoundError:
+        return True
+    except OSError:  # audit-exempt: non_neutral_except_fallback -- a path that cannot be asked about counts as unreadable
+        return False
+    return False
+
+
+def find_changes(targets: Sequence[BackupTarget], manifest: Mapping[str, Mapping[str, Any]], staging: Path) -> Changes:
     """Files whose sha256 differs from the manifest or that the manifest has not seen; SQLite databases are snapshotted under `staging` first.
 
-    A file locked or removed mid-run is skipped, the next run picks it up; the skipped files are logged once, after the scan. Raises `ValueError` when
+    A file removed mid-run is left out with a warning. A file or folder that is there but cannot be read (locked, damaged, no access) does not stop the
+    scan: each is logged as an error after it and returned in `Changes.unreadable`, so that the caller can fail the run. Raises `ValueError` when
     two targets share a label or two files a manifest key; a target without files is logged."""
-    found: List[Candidate] = []
-    skipped: List[str] = []
-    for rel, path in _listed(targets, manifest):
+    found = Changes()
+    gone: List[str] = []
+    for rel, path in _listed(targets, manifest, found.unreadable):
         try:
             if _is_sidecar(path):
                 continue
@@ -302,12 +342,14 @@ def find_changes(targets: Sequence[BackupTarget], manifest: Mapping[str, Mapping
             digest = file_sha256(source)
             size = source.stat().st_size
         except (OSError, sqlite3.Error) as exc:
-            skipped.append(f"{path}: {exc}")
+            (gone if _is_gone(path) else found.unreadable).append(f"{path}: {exc}")
             continue
         if manifest.get(rel, {}).get("sha256") != digest:
             found.append(Candidate(rel, source, digest, size, snapshot))
-    if skipped:
-        logger.warning("skipped %d unreadable file(s) this run, e.g. %s", len(skipped), "; ".join(skipped[:3]))
+    if gone:
+        logger.warning("%d file(s) went away during the scan, e.g. %s", len(gone), "; ".join(gone[:3]))
+    for problem in found.unreadable:
+        logger.error("NOT in this backup, cannot be read: %s", problem)
     return found
 
 

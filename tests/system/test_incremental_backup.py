@@ -142,10 +142,34 @@ def test_find_changes_snapshots_sqlite_honours_a_file_selector_and_skips_unreada
         con.close()
     assert [c.rel for c in changes] == ["d/store.sqlite3"]
     assert changes[0].source.parent == staging
-    broken = ib.BackupTarget("d", data, files=lambda root: [root / "nope.jsonl", root / "gone.jsonl"])
+    removed = ib.BackupTarget("d", data, files=lambda root: [root / "nope.jsonl", root / "gone.jsonl"])
     with caplog.at_level("WARNING", logger=ib.__name__):
-        assert ib.find_changes([broken], {}, staging) == []
-    assert [r.getMessage().split(",")[0] for r in caplog.records] == ["skipped 2 unreadable file(s) this run"]
+        scan = ib.find_changes([removed], {}, staging)
+    assert scan == [] and scan.unreadable == []
+    assert [(r.levelname, r.getMessage().split(",")[0]) for r in caplog.records] == [("WARNING", "2 file(s) went away during the scan")]
+
+
+def test_every_unreadable_store_is_named_and_the_others_are_still_found(
+    data: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    other = tmp_path / "other"
+    other.mkdir()
+    for number in range(5):
+        (other / f"store{number}.db").write_bytes(b"x")
+    real = ib.file_sha256
+
+    def locked(path: Path) -> str:
+        """`file_sha256` while another program holds every store of `other`."""
+        if path.parent == other:
+            raise PermissionError("held")
+        return real(path)
+
+    monkeypatch.setattr(ib, "file_sha256", locked)
+    with caplog.at_level("WARNING", logger=ib.__name__):
+        scan = ib.find_changes([ib.BackupTarget("o", other), ib.BackupTarget("d", data)], {}, tmp_path)
+    assert [change.rel for change in scan] == ["d/a.jsonl", "d/sub/b.jsonl"]
+    assert scan.unreadable == [f"{other / f'store{number}.db'}: held" for number in range(5)]
+    assert [r.getMessage() for r in caplog.records if r.levelname == "ERROR"] == [f"NOT in this backup, cannot be read: {p}" for p in scan.unreadable]
 
 
 def test_a_target_without_files_is_logged_as_an_error_once_it_had_some_and_the_others_are_kept(

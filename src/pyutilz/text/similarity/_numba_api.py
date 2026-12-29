@@ -9,12 +9,17 @@ the two branches below is ever live in a process, mirroring the original
 
 from __future__ import annotations
 
+import threading
 from typing import Union
 
 from typing import Optional
 from ._common import _stop_set, _validate_coverage_side
 from ._numba_kernels import HAS_NUMBA
 from .sentences import sentences_similarity
+
+# The kernels release the interpreter lock, so two threads can reach a parallel one at once; numba's `workqueue` threading layer aborts the process then.
+# One call at a time loses nothing: a parallel kernel uses all cores itself.
+_PARALLEL_LOCK = threading.Lock()
 
 if HAS_NUMBA:
     import numpy as np
@@ -188,7 +193,8 @@ if HAS_NUMBA:
         buf, offsets, wc, cand_starts, n_query = _prepare_batch(query_words, candidates)
 
         if parallel:
-            raw = _sentences_similarity_batch_parallel(buf, offsets, wc, cand_starts, len(candidates), n_query, cMinLenTHreshold)
+            with _PARALLEL_LOCK:
+                raw = _sentences_similarity_batch_parallel(buf, offsets, wc, cand_starts, len(candidates), n_query, cMinLenTHreshold)
         else:
             raw = _sentences_similarity_batch_core(buf, offsets, wc, len(candidates), n_query, cMinLenTHreshold)
         return [None if v < 0 else float(v) for v in raw]
@@ -278,7 +284,8 @@ if HAS_NUMBA:
 
             if not self._coverage_active:
                 if self.parallel:
-                    raw = _sentences_similarity_batch_parallel(buf, offsets, wc, cand_starts, self.n_candidates, n_query, self.cMinLenTHreshold)
+                    with _PARALLEL_LOCK:
+                        raw = _sentences_similarity_batch_parallel(buf, offsets, wc, cand_starts, self.n_candidates, n_query, self.cMinLenTHreshold)
                 else:
                     raw = _sentences_similarity_batch_core(buf, offsets, wc, self.n_candidates, n_query, self.cMinLenTHreshold)
                 return [None if v < 0 else float(v) for v in raw]
@@ -291,9 +298,10 @@ if HAS_NUMBA:
             # audits/2026-08-13-similarity-coverage-gate-survey/survey.md).
             stop_set = self._stop_set
             if self.parallel:
-                raw, matched_sim_a_all, matched_sim_b_flat = _sentences_similarity_batch_with_matches_parallel(
-                    buf, offsets, wc, cand_starts, self.n_candidates, n_query, self.cMinLenTHreshold
-                )
+                with _PARALLEL_LOCK:
+                    raw, matched_sim_a_all, matched_sim_b_flat = _sentences_similarity_batch_with_matches_parallel(
+                        buf, offsets, wc, cand_starts, self.n_candidates, n_query, self.cMinLenTHreshold
+                    )
             else:
                 raw, matched_sim_a_all, matched_sim_b_flat = _sentences_similarity_batch_with_matches_core(
                     buf, offsets, wc, cand_starts, self.n_candidates, n_query, self.cMinLenTHreshold
