@@ -56,8 +56,7 @@ def test_this_thread_runs_while_another_is_inside_a_kernel_and_the_result_is_the
     worker.start()
     while worker.is_alive():
         ticks.append(time.perf_counter())
-        time.sleep(0.001)
-    worker.join()
+        worker.join(0.001)
     started, finished = span
     assert finished - started > 0.1, "the call is too short to show anything"
     inside = [started, *(tick for tick in ticks if started < tick < finished), finished]
