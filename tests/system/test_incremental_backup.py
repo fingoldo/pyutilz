@@ -169,7 +169,7 @@ def test_every_unreadable_store_is_named_and_the_others_are_still_found(
         scan = ib.find_changes([ib.BackupTarget("o", other), ib.BackupTarget("d", data)], {}, tmp_path)
     assert [change.rel for change in scan] == ["d/a.jsonl", "d/sub/b.jsonl"]
     assert scan.unreadable == [f"{other / f'store{number}.db'}: held" for number in range(5)]
-    assert [r.getMessage() for r in caplog.records if r.levelname == "ERROR"] == [f"NOT in this backup, cannot be read: {p}" for p in scan.unreadable]
+    assert [r.getMessage() for r in caplog.records if r.levelname == "ERROR"] == [f"{len(scan.unreadable)} file(s) NOT in this backup, cannot be read: {'; '.join(scan.unreadable)}"]
 
 
 def test_a_target_without_files_is_logged_as_an_error_once_it_had_some_and_the_others_are_kept(

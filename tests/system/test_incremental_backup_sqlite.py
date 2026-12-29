@@ -222,7 +222,7 @@ def test_a_database_that_stays_locked_is_skipped_and_the_rest_is_kept(
             manifest = _backup(live, tmp_path / "share", tmp_path)
         con.execute("ROLLBACK")
     assert list(manifest) == ["d/b.txt"]
-    assert [record.getMessage() for record in caplog.records] == [f"NOT in this backup, cannot be read: {live / 'a.db'}: database is locked"]
+    assert [record.getMessage() for record in caplog.records] == [f"1 file(s) NOT in this backup, cannot be read: {live / 'a.db'}: database is locked"]
     assert sorted(_backup(live, tmp_path / "share", tmp_path)) == ["d/a.db", "d/b.txt"]
 
 
@@ -302,4 +302,4 @@ def test_a_folder_that_cannot_be_listed_is_reported(
     folder = live if closed == "live" else live / closed
     assert "d/open.txt" in [change.rel for change in changes]
     assert changes.unreadable == [f"{folder}: [Errno 13] Permission denied"]
-    assert [record.getMessage() for record in caplog.records] == [f"NOT in this backup, cannot be read: {changes.unreadable[0]}"]
+    assert [record.getMessage() for record in caplog.records] == [f"1 file(s) NOT in this backup, cannot be read: {changes.unreadable[0]}"]

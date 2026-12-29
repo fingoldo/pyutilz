@@ -348,8 +348,8 @@ def find_changes(targets: Sequence[BackupTarget], manifest: Mapping[str, Mapping
             found.append(Candidate(rel, source, digest, size, snapshot))
     if gone:
         logger.warning("%d file(s) went away during the scan, e.g. %s", len(gone), "; ".join(gone[:3]))
-    for problem in found.unreadable:
-        logger.error("NOT in this backup, cannot be read: %s", problem)
+    if found.unreadable:
+        logger.error("%d file(s) NOT in this backup, cannot be read: %s", len(found.unreadable), "; ".join(found.unreadable))
     return found
 
 
