@@ -324,7 +324,7 @@ def test_the_checks_find_a_name_a_variable_and_a_page_that_are_wrong(tmp_path):
         "pyutilz.db pyutilz.web.pages.gone pyutilz.web.gone test_gone.py\n",
         encoding="utf-8",
     )
-    assert find_phantom_names([text], package, tests) == [
+    assert find_phantom_names([text], package, tests) == [  # audit-exempt: source_text_assertion -- the artefact under test is a text: the function lists what a planted page says wrongly
         "GUIDE.md: no test file is called test_gone.py",
         "GUIDE.md: there is no pyutilz.db",
         "GUIDE.md: there is no pyutilz.web.gone",
@@ -340,4 +340,4 @@ def test_the_checks_find_a_name_a_variable_and_a_page_that_are_wrong(tmp_path):
     for page in ("index.md", "lost.md"):
         (docs / page).write_text("", encoding="utf-8")
     (tmp_path / "mkdocs.yml").write_text("nav:\n  - Home: index.md\n", encoding="utf-8")
-    assert find_pages_outside_the_navigation(tmp_path / "mkdocs.yml", docs) == ["lost.md is not in the nav of mkdocs.yml"]
+    assert find_pages_outside_the_navigation(tmp_path / "mkdocs.yml", docs) == ["lost.md is not in the nav of mkdocs.yml"]  # audit-exempt: source_text_assertion -- the artefact under test is a text: the function lists what a planted page says wrongly

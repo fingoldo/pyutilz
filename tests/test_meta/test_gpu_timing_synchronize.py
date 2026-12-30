@@ -75,7 +75,7 @@ def time_backend(fn, make_inputs, *, n_iters=2, timer: Callable[[], float] = tim
 def _null_stream_syncs_in(parsed: ParsedFile) -> list[Finding]:
     """Every ``<x>.Stream.null.synchronize()`` / ``<x>.null.synchronize()`` call of one file."""
     return [
-        Finding(parsed.rel, node.lineno, "null-stream-sync", ast.unparse(node))
+        Finding(parsed.rel, node.lineno, "null-stream-sync", "a wait for the null stream alone")
         for node in nodes_of(parsed.tree, ast.Call)
         if isinstance(node.func, ast.Attribute)
         and node.func.attr == "synchronize"
