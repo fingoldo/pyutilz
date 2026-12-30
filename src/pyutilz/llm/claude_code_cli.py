@@ -33,7 +33,7 @@ logger = logging.getLogger(__name__)
 
 from pyutilz.core import jsonlib
 from pyutilz.llm._claude_code_files import cached_system_prompt_file, system_prompt_argv_to_file, write_system_prompt_file  # noqa: F401 -- re-export
-from pyutilz.llm.exceptions import ClaudeCodeCallError, ClaudeCodeToolUseError, LLMProviderError
+from pyutilz.llm.exceptions import ClaudeCodeCallError, ClaudeCodeToolUseError, LLMProviderError, LLMTruncationError
 
 
 def _find_claude_executable() -> str:
@@ -268,6 +268,67 @@ def _result_outcome(event: dict) -> "tuple[str | None, str | None]":
     return None, fallback
 
 
+class OneAnswer:
+    """The text of the first answer of a call, and the error when the CLI starts a second one.
+
+    A print-mode call without tools is one question and one answer. When the answer hits the output ceiling, the CLI writes a user message of its own ("Output token limit hit. Resume
+    directly"), may replace the prompt with a summary of it, and reports only the text of the last turn as the ``result``: everything written before the cut was lost without a word.
+    So the call ends at the cut with ``LLMTruncationError``, and ``partial_text`` holds what was written; whether and how to go on is the caller's decision.
+    """
+
+    def __init__(self) -> None:
+        self._parts: "list[str]" = []
+        self.prompt_usage: "dict[str, Any]" = {}
+        self._answered = False
+
+    def answered(self, text: str) -> None:
+        """An assistant message arrived, ``text`` being its answer text (empty for reasoning alone)."""
+        self._answered = True
+        self._parts.append(text)
+
+    def asked_again(self) -> None:
+        """The CLI spoke to the model again by itself."""
+        if self._answered:
+            raise self.cut()
+
+    def compacted(self) -> None:
+        """The CLI replaced the conversation with a summary, so the model no longer sees the prompt it was given."""
+        self.asked_again()
+        raise ClaudeCodeCallError("Claude Code replaced the prompt with a summary of it before any answer: the prompt does not fit the context window")
+
+    def cut(self) -> LLMTruncationError:
+        """The error of an answer that hit the output ceiling."""
+        text = "".join(self._parts)
+        return LLMTruncationError(f"Claude Code hit its output ceiling after {len(text)} characters of the answer", finish_reason="length", partial_text=text)
+
+    def observe_sdk(self, message: Any, text: "str | None") -> None:
+        """Take one message of the SDK's stream; ``text`` is the answer text of an assistant message."""
+        kind = type(message).__name__
+        if kind == "AssistantMessage":
+            self.answered(text or "")
+        elif kind == "UserMessage":
+            self.asked_again()
+        elif kind == "SystemMessage" and getattr(message, "subtype", "") == "compact_boundary":
+            self.compacted()
+
+    def observe(self, event: dict) -> None:
+        """Take one event of the CLI's ``stream-json`` output."""
+        kind = event.get("type")
+        if kind == "assistant":
+            message = event.get("message") or {}
+            # ``output_tokens`` of these events is the count at the start of the answer, not its size.
+            self.prompt_usage = {key: count for key, count in (message.get("usage") or {}).items() if key != "output_tokens"}
+            content = message.get("content")
+            blocks = content if isinstance(content, list) else []
+            self.answered("".join(str(block.get("text") or "") for block in blocks if isinstance(block, dict) and block.get("type") == "text"))
+        elif kind == "user":
+            self.asked_again()
+        elif kind == "system" and event.get("subtype") == "compact_boundary":
+            self.compacted()
+        elif kind == "result" and event.get("stop_reason") == "max_tokens" and self._answered:
+            raise self.cut()
+
+
 class _ThinkingCapture:
     """The reasoning text of one stream: the final ``assistant`` thinking blocks, with the partial-message deltas as the fallback."""
 
@@ -307,6 +368,25 @@ def _observe_stream_event(event: dict) -> int:
     return 0
 
 
+def _event_of(line: str) -> "dict | None":
+    """The event one line of the stream holds; None for an empty line and for one that is no event."""
+    if not line:
+        return None
+    try:
+        event = jsonlib.loads(line)
+    except jsonlib.JSONDecodeError:
+        # Dropped, but not in silence: a CLI that changed its stream format would otherwise
+        # surface only as "produced no result", with the actual cause invisible. Debug
+        # rather than warning because a partial line at the tail of a killed stream is
+        # normal and would otherwise be noise on every cancelled call.
+        logger.debug("Ignoring a stream line that is not JSON (%d chars): %.120s", len(line), line)
+        return None
+    if not isinstance(event, dict):
+        logger.debug("Ignoring a stream line that is not an event (%d chars): %.120s", len(line), line)
+        return None
+    return event
+
+
 def _consume_cli_stream(
     line_q: "queue.Queue[str | None]",
     timeout: float,
@@ -333,7 +413,7 @@ def _consume_cli_stream(
     # Counted, and READ when the CLI was asked for ``--thinking-display`` (see _count_thinking_blocks): the text of the final thinking
     # blocks, with the concatenated partial-message deltas as the fallback for a stream that ended before its ``assistant`` event.
     thinking_blocks = 0
-    capture = _ThinkingCapture()
+    capture, answer = _ThinkingCapture(), OneAnswer()
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if cancel_evt is not None and cancel_evt.is_set():
@@ -344,22 +424,19 @@ def _consume_cli_stream(
             continue
         if raw is None:
             break
-        raw = raw.strip()
-        if not raw:
+        event = _event_of(raw.strip())
+        if event is None:
             continue
         try:
-            event = jsonlib.loads(raw)
-        except jsonlib.JSONDecodeError:
-            # Dropped, but not in silence: a CLI that changed its stream format would otherwise
-            # surface only as "produced no result", with the actual cause invisible. Debug
-            # rather than warning because a partial line at the tail of a killed stream is
-            # normal and would otherwise be noise on every cancelled call.
-            logger.debug("Ignoring a stream line that is not JSON (%d chars): %.120s", len(raw), raw)
-            continue
-        if not isinstance(event, dict):
-            logger.debug("Ignoring a stream line that is not an event (%d chars): %.120s", len(raw), raw)
-            continue
-
+            answer.observe(event)
+        except LLMTruncationError as exc:
+            # The ``result`` event is not waited for; what is known of the call reaches the caller all the same. The stream does not state the size of a cut answer.
+            exc.details = {
+                "result_event": {
+                    "usage": answer.prompt_usage, "stop_reason": "max_tokens", "thinking_blocks": thinking_blocks, "thinking_text": capture.text(), "served_model": capture.model,
+                }
+            }
+            raise
         if event.get("type") == "result":
             result_event = event
             result_text, error_text = _result_outcome(event)

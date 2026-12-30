@@ -37,7 +37,7 @@ from pyutilz.llm._retry import MAX_CALL_SECONDS, MAX_RETRY_ATTEMPTS
 # here, where it is raised, so existing `from ...claude_code_provider import ClaudeCodeToolUseError`
 # imports keep resolving.
 from pyutilz.llm.exceptions import ClaudeCodeToolUseError  # also re-exported for back-compat; no noqa needed, the name is raised below
-from pyutilz.llm.exceptions import ClaudeCodeCallError, ClaudeCodeRateLimitError, LLMProviderError
+from pyutilz.llm.exceptions import ClaudeCodeCallError, ClaudeCodeRateLimitError, LLMProviderError, LLMTruncationError
 
 logger = logging.getLogger(__name__)
 
@@ -52,6 +52,7 @@ from pyutilz.llm.claude_code_cli import (  # re-export, placed after the logger 
     call_with_thinking_display,
     sdk_thinking_text,
     _CliResultMessage,
+    OneAnswer,
     _consume_cli_stream,  # noqa: F401 -- re-export: imported from this module by existing callers and tests
     _find_claude_executable,
     _kill_process_tree,
@@ -585,6 +586,7 @@ class ClaudeCodeProvider(ClaudeCodeAccountMixin, UsageAccountingMixin, _reasonin
     async def _read_sdk_stream(self, prompt: str, stream: Any) -> str:
         """The answer of one SDK message stream; the usage, the model that answered and the reasoning become this call's metadata."""
         result_text = None
+        answer = OneAnswer()
         msg_types: list[str] = []
         async for msg in stream:
             msg_type = "None" if msg is None else type(msg).__name__  # `_patched_parse` gives None for a message the SDK does not know
@@ -594,6 +596,8 @@ class ClaudeCodeProvider(ClaudeCodeAccountMixin, UsageAccountingMixin, _reasonin
             if isinstance(msg, ResultMessage):
                 # The real usage, cost and session metadata, rather than a tiktoken estimate by a wrong tokenizer; an error result carries them too.
                 self._last_result_message = msg
+                if getattr(msg, "stop_reason", None) == "max_tokens" and result_text is not None:
+                    raise answer.cut()
                 if getattr(msg, "is_error", False) is True or getattr(msg, "subtype", "success") != "success":
                     # An API error surfaced as result text used to be returned as the answer. Raised as text
                     # so a rate-limit notice still reaches generate()'s rate-limit wait.
@@ -604,8 +608,11 @@ class ClaudeCodeProvider(ClaudeCodeAccountMixin, UsageAccountingMixin, _reasonin
                 self.last_served_model = getattr(msg, "model", None)
                 _assert_model_served(self.model, self.last_served_model)
                 text = self._assistant_message_text(msg)
+                answer.observe_sdk(msg, text)
                 if text is not None:
                     result_text = text if result_text is None else result_text + text
+            else:
+                answer.observe_sdk(msg, None)
         return self._finalize_sdk_text(prompt, result_text, len(msg_types), msg_types)
 
     def _build_sdk_options(
@@ -786,7 +793,7 @@ class ClaudeCodeProvider(ClaudeCodeAccountMixin, UsageAccountingMixin, _reasonin
                 )
                 self._keep_cli_result(result_event)
                 _assert_model_served(self.model, self.last_served_model)
-            except RuntimeError as exc:
+            except (RuntimeError, LLMTruncationError) as exc:
                 self._keep_cli_result(getattr(exc, "details", {}).get("result_event"))
                 # An older CLI that does not know ``--thinking-display`` exits with "unknown option" and no result event, which ``run_cli`` reports
                 # as "produced no result. stderr: ..."; that, and only that, is repeated without the flag.
