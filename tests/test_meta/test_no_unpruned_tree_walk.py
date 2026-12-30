@@ -17,6 +17,8 @@ import re
 from pathlib import Path
 
 import pytest
+from py_ci_shared._core import Finding, ParsedFile, nodes_of, parse_text
+from py_ci_shared._core.gate_scan import findings_over
 
 SRC = Path(__file__).resolve().parents[2] / "src" / "pyutilz"
 
@@ -46,27 +48,25 @@ def _is_walk_call(call: ast.Call, bare_os_walk: bool) -> bool:
     return False
 
 
-def unpruned_walks(source: str) -> list[tuple[int, str]]:
+def unpruned_walks(tree: ast.Module, source: str) -> list[tuple[int, str]]:
     """``(line, text)`` of every tree walk in *source* that has no ``# walk-ok: <reason>`` marker on any line of the call."""
-    tree = ast.parse(source)
     lines = source.splitlines()
-    bare_os_walk = any(isinstance(n, ast.ImportFrom) and n.module == "os" and any(a.name == "walk" for a in n.names) for n in ast.walk(tree))
+    bare_os_walk = any(node.module == "os" and any(name.name == "walk" for name in node.names) for node in nodes_of(tree, ast.ImportFrom))
     out = []
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Call) and _is_walk_call(node, bare_os_walk):
+    for node in nodes_of(tree, ast.Call):
+        if _is_walk_call(node, bare_os_walk):
             span = lines[node.lineno - 1 : (node.end_lineno or node.lineno)]
             if not any(_MARKER.search(line) for line in span):
                 out.append((node.lineno, lines[node.lineno - 1].strip()))
     return sorted(out)
 
 
+def _unpruned_walks_in(parsed: ParsedFile) -> list[Finding]:
+    return [] if parsed.rel in HELPER_MODULES else [Finding(parsed.rel, line, "unpruned-walk", text) for line, text in unpruned_walks(parsed.tree, parsed.source)]
+
+
 def test_no_module_walks_a_tree_without_pruning():
-    offenders = []
-    for path in sorted(SRC.rglob("*.py")):
-        rel = path.relative_to(SRC).as_posix()
-        if rel in HELPER_MODULES:
-            continue
-        offenders.extend(f"{rel}:{line}: {text}" for line, text in unpruned_walks(path.read_text(encoding="utf-8")))
+    offenders = [one.render() for one in findings_over(SRC, _unpruned_walks_in, min_files=150, allow_unparsed=False, use_git=None)]
     assert not offenders, (
         "unpruned tree walk (enters .claude/worktrees, each a full repo copy). Use pyutilz.dev._pruned_walk.iter_files_pruned "
         "or mark the line `# walk-ok: <reason>`:\n" + "\n".join(offenders)
@@ -89,7 +89,7 @@ def test_helper_modules_exist():
     ],
 )
 def test_scanner_flags_a_synthetic_offender(snippet):
-    assert len(unpruned_walks(snippet)) == 1
+    assert len(unpruned_walks(parse_text(snippet), snippet)) == 1
 
 
 @pytest.mark.parametrize(
@@ -103,4 +103,4 @@ def test_scanner_flags_a_synthetic_offender(snippet):
     ],
 )
 def test_scanner_passes_marked_and_unrelated_calls(snippet):
-    assert unpruned_walks(snippet) == []
+    assert unpruned_walks(parse_text(snippet), snippet) == []

@@ -25,11 +25,12 @@ hazard for earlier-imported consumers, not just that it happened to work today.
 from __future__ import annotations
 
 import ast
-import re
 from functools import lru_cache
 from pathlib import Path
 
 import pytest
+from py_ci_shared._core import Finding, ParsedFile, nodes_of
+from py_ci_shared._core.gate_scan import findings_over
 from py_ci_shared.module_reload_safety import assert_no_unpaired_reloads
 
 import pyutilz
@@ -75,34 +76,15 @@ def _written_sys_modules_key(node: ast.Assign) -> bool:
     return False
 
 
-_SYS_MODULES_TEXT = re.compile(r"\bsys\s*\.\s*modules")
+def _sys_modules_writes_in(parsed: ParsedFile) -> list[Finding]:
+    return [
+        Finding(parsed.rel, node.lineno, "sys-modules-write", f"tests/{parsed.rel}:{node.lineno}") for node in nodes_of(parsed.tree, ast.Assign) if _written_sys_modules_key(node)
+    ]
 
 
 @lru_cache(maxsize=4)
-def _sys_modules_writes_cached(root: Path) -> tuple[str, ...]:
-    out: list[str] = []
-    for py in root.rglob("*.py"):
-        if "__pycache__" in py.parts:
-            continue
-        try:
-            src = py.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError):
-            continue
-        if not _SYS_MODULES_TEXT.search(src):
-            continue
-        try:
-            tree = ast.parse(src)
-        except SyntaxError:
-            continue
-        rel = py.relative_to(_REPO_ROOT).as_posix()
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Assign) and _written_sys_modules_key(node):
-                out.append(f"{rel}:{node.lineno}")
-    return tuple(out)
-
-
-def _find_sys_modules_writes(root: Path) -> list[str]:
-    return list(_sys_modules_writes_cached(root))
+def _find_sys_modules_writes(root: Path, min_files: int = 250) -> tuple[str, ...]:
+    return tuple(one.message for one in findings_over(root, _sys_modules_writes_in, min_files=min_files, allow_unparsed=False, use_git=None))
 
 
 def test_no_unreviewed_sys_modules_assignment():
@@ -138,3 +120,8 @@ def test_no_unpaired_reload_or_sys_modules_drop_in_tests():
     """Every reload / ``sys.modules`` pop or delete in tests has a snapshot restore in its own scope (central gate)."""
     # moved_code_support only drops the packages it has just written to a temporary folder: there is nothing to restore.
     assert_no_unpaired_reloads(_TESTS_DIR, stub_only_files=("moved_code_support.py",))
+
+
+def test_the_scan_finds_a_write_and_not_a_patch(tmp_path):
+    (tmp_path / "test_stub.py").write_text("sys.modules['prefect'] = stub\nmonkeypatch.setitem(sys.modules, 'prefect', stub)\nknown = sys.modules['json']\n", encoding="utf-8")
+    assert _find_sys_modules_writes(tmp_path, min_files=1) == ("tests/test_stub.py:1",)

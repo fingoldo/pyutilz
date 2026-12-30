@@ -25,11 +25,14 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
-from typing import Any, Dict, Iterable, Iterator, List, Optional
+from typing import Any, Dict, Iterable, Iterator, List, Optional, Set
 
-import py_ci_shared  # conftest ignores this module on python 3.8 only; elsewhere a missing install must fail  # noqa: F401
 from packaging.requirements import Requirement
 from packaging.utils import canonicalize_name
+
+# conftest ignores this module on python 3.8 only; elsewhere a missing install must fail
+from py_ci_shared._core import Finding, ParsedFile
+from py_ci_shared._core.gate_scan import findings_over
 
 try:
     import tomllib  # type: ignore[import-not-found]
@@ -134,46 +137,78 @@ def find_package_table_problems(pyproject: Path, readme: Path) -> List[str]:
     return problems
 
 
-def _is_there(parts: List[str], package: Path) -> bool:
-    """Whether the parts of a dotted name lead to a module below ``package``, or to a name that the last of these modules defines or passes on.
+# What binds a name in a module: a definition, an assignment, an import (also inside brackets), or an entry of a table of lazy names and aliases.
+# A comment is not enough.
+_BINDINGS = (
+    re.compile(r"(?m)^(?:async def|def|class) (\w+)"),
+    re.compile(r"(?m)^(\w+) *[:=]"),
+    re.compile(r"(?m)^ +(\w+)(?: as \w+)?,"),
+    re.compile(r"(?m)^ *[\"'](\w+)[\"'] *[:,]"),
+)
+_IMPORT_LINE_RE = re.compile(r"(?m)^ *(?:from \S+ )?import (.*)")
+
+
+def _bound_names_in(parsed: ParsedFile) -> List[Finding]:
+    """The names that one module defines or passes on."""
+    names = {name for pattern in _BINDINGS for name in pattern.findall(parsed.source)}
+    names.update(name for line in _IMPORT_LINE_RE.findall(parsed.source) for name in re.findall(r"\w+", line))
+    return [Finding(parsed.rel, 1, "binds", name) for name in sorted(names)]
+
+
+def _bound_names(package: Path) -> Dict[str, Set[str]]:
+    """``{module, as a path below the package without the ending: the names that it binds}``."""
+    modules: Dict[str, Set[str]] = {path.relative_to(package).with_suffix("").as_posix(): set() for path in package.rglob("*.py")}
+    for one in findings_over(package, _bound_names_in, min_files=1, allow_unparsed=False, use_git=None):
+        modules.setdefault(one.path[: -len(".py")], set()).add(one.message)
+    return modules
+
+
+def _is_there(parts: List[str], modules: Dict[str, Set[str]]) -> bool:
+    """Whether the parts of a dotted name lead to one of the modules, or to a name that the last of these modules defines or passes on.
 
     Not by an import: a folder with nothing but a forgotten ``__pycache__`` in it can be imported.
     """
-    place = package
-    while parts and (place / parts[0] / "__init__.py").is_file():
-        place, parts = place / parts[0], parts[1:]
-    if parts and (place / f"{parts[0]}.py").is_file():
-        place, parts = place / f"{parts[0]}.py", parts[1:]
+    place = ""
+    while parts and f"{place}{parts[0]}/__init__" in modules:
+        place, parts = f"{place}{parts[0]}/", parts[1:]
+    module = f"{place}{parts[0]}" if parts else ""
+    if module in modules:
+        parts = parts[1:]
     if not parts:
         return True
-    name = re.escape(parts[0])
-    # A definition, an assignment, an import (also inside brackets), or an entry of a table of lazy names and aliases. A comment is not enough.
-    bound = re.compile(rf"(?m)^(?:async def|def|class) {name}\b|^{name} *[:=]|^ *(?:from \S+ )?import .*\b{name}\b|^ +{name}(?: as \w+)?,|^ *[\"']{name}[\"'] *[:,]")
-    files = [place] if place.is_file() else sorted(place.glob("*.py"))
-    return any(bound.search(file.read_text(encoding="utf-8")) for file in files)
+    if module in modules:
+        return parts[0] in modules[module]
+    return any(parts[0] in names for name, names in modules.items() if name.rpartition("/")[0] == place.rstrip("/"))
 
 
 def find_phantom_names(texts: Iterable[Path], package: Path, tests: Path) -> List[str]:
     """Test files, and dotted names below ``pyutilz``, that the texts mention and the repository does not have."""
     test_files = {path.name for path in tests.rglob("test_*.py")}
+    modules = _bound_names(package)
     problems: List[str] = []
     for path in texts:
         text = path.read_text(encoding="utf-8")
         problems += [f"{path.name}: no test file is called {name}" for name in sorted(set(re.findall(r"\btest_\w+\.py\b", text)) - test_files)]
         dotted = sorted(set(re.findall(r"(?<![\w/.-])pyutilz((?:\.\w+)+)", text)))
-        problems += [f"{path.name}: there is no pyutilz{name}" for name in dotted if not _is_there(name[1:].split("."), package)]
+        problems += [f"{path.name}: there is no pyutilz{name}" for name in dotted if not _is_there(name[1:].split("."), modules)]
     return problems
+
+
+def _unknown_extras(text: str, known: Set[str]) -> List[str]:
+    return sorted({name for pattern in _EXTRA_NAME_RES for found in pattern.findall(text) for name in found.split(",")} - known)
 
 
 def find_unknown_extras(files: Iterable[Path], pyproject: Path) -> List[str]:
-    """Extras that the files tell the reader to install, and pyproject.toml does not have."""
+    """Extras that the files, texts and modules, tell the reader to install, and pyproject.toml does not have."""
     known = set(tomllib.loads(pyproject.read_text(encoding="utf-8"))["project"]["optional-dependencies"])
-    problems: List[str] = []
-    for path in files:
-        text = path.read_text(encoding="utf-8")
-        named = {name for pattern in _EXTRA_NAME_RES for found in pattern.findall(text) for name in found.split(",")}
-        problems += [f"{path.name}: there is no extra {name!r}" for name in sorted(named - known)]
-    return problems
+    files = list(files)
+
+    def named_in(parsed: ParsedFile) -> List[Finding]:
+        return [Finding(parsed.path.name, 1, "unknown-extra", name) for name in _unknown_extras(parsed.source, known)]
+
+    modules = findings_over([path for path in files if path.suffix == ".py"], named_in, min_files=0, allow_unparsed=False, use_git=None)
+    problems = [f"{path.name}: there is no extra {name!r}" for path in files if path.suffix != ".py" for name in _unknown_extras(path.read_text(encoding="utf-8"), known)]
+    return problems + [f"{one.path}: there is no extra {one.message!r}" for one in modules]
 
 
 def find_environment_variable_problems(package: Path, readme: Path) -> List[str]:
@@ -184,9 +219,14 @@ def find_environment_variable_problems(package: Path, readme: Path) -> List[str]
     documented = find_readme_documented_vars(readme)
     # In capitals only: the search also returns the words of a loop whose variable has the name of the one in an os.environ.get(name) of that file.
     read = {name for name in find_env_vars_read(files, reader_funcs=_ENV_READERS) if name.isupper()} - _VARIABLES_OF_OTHERS
-    code = "\n".join(path.read_text(encoding="utf-8") for path in files).lower()  # the keys of the providers are fields, in lower case
+
+    def named_in(parsed: ParsedFile) -> List[Finding]:
+        code = parsed.source.lower()  # the keys of the providers are fields, in lower case
+        return [Finding(parsed.rel, 1, "names", name) for name in sorted(documented) if name.lower() in code]
+
+    named = {one.message for one in findings_over(package, named_in, min_files=1, allow_unparsed=False, use_git=None)}
     problems = [f"{name} is read, and {readme.name} does not document it" for name in sorted(read - documented)]
-    return problems + [f"{readme.name} documents {name}, which no module names" for name in sorted(documented) if name.lower() not in code]
+    return problems + [f"{readme.name} documents {name}, which no module names" for name in sorted(documented - named)]
 
 
 def find_pages_outside_the_navigation(mkdocs: Path, docs: Path) -> List[str]:
@@ -268,3 +308,36 @@ def test_every_shipped_module_appears_in_some_documentation():  # audit-exempt: 
         import warnings
 
         warnings.warn(f"{len(undocumented)} shipped module(s) appear in no module-orientation doc:\n  " + "\n  ".join(undocumented), UserWarning, stacklevel=2)
+
+
+def test_the_checks_find_a_name_a_variable_and_a_page_that_are_wrong(tmp_path):
+    package, tests, docs = tmp_path / "pyutilz", tmp_path / "tests", tmp_path / "docs"
+    for folder in (package / "web", tests, docs):
+        folder.mkdir(parents=True)
+    (package / "__init__.py").write_text("", encoding="utf-8")
+    (package / "web" / "__init__.py").write_text("_LAZY = {\n    'lazy_name': 'pages',\n}\n", encoding="utf-8")
+    (package / "web" / "pages.py").write_text("import os\nfrom json import loads as read\n# def gone\ndef get(): ...\nLIMIT = os.environ.get('PYUTILZ_LIMIT')\n", encoding="utf-8")
+    (tests / "test_pages.py").write_text("", encoding="utf-8")
+    text = tmp_path / "GUIDE.md"
+    text.write_text(
+        "pyutilz.web pyutilz.web.pages pyutilz.web.pages.get pyutilz.web.pages.read pyutilz.web.get pyutilz.web.lazy_name test_pages.py\n"
+        "pyutilz.db pyutilz.web.pages.gone pyutilz.web.gone test_gone.py\n",
+        encoding="utf-8",
+    )
+    assert find_phantom_names([text], package, tests) == [
+        "GUIDE.md: no test file is called test_gone.py",
+        "GUIDE.md: there is no pyutilz.db",
+        "GUIDE.md: there is no pyutilz.web.gone",
+        "GUIDE.md: there is no pyutilz.web.pages.gone",
+    ]
+
+    pyproject = tmp_path / "pyproject.toml"
+    pyproject.write_text("[project]\noptional-dependencies = {web = []}\n", encoding="utf-8")
+    text.write_text("pip install pyutilz[web,dash]\n", encoding="utf-8")
+    (package / "web" / "pages.py").write_text("raise ImportError('install pyutilz[imaging]')\n", encoding="utf-8")
+    assert find_unknown_extras([text, package / "web" / "pages.py"], pyproject) == ["GUIDE.md: there is no extra 'dash'", "pages.py: there is no extra 'imaging'"]
+
+    for page in ("index.md", "lost.md"):
+        (docs / page).write_text("", encoding="utf-8")
+    (tmp_path / "mkdocs.yml").write_text("nav:\n  - Home: index.md\n", encoding="utf-8")
+    assert find_pages_outside_the_navigation(tmp_path / "mkdocs.yml", docs) == ["lost.md is not in the nav of mkdocs.yml"]

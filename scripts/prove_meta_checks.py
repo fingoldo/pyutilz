@@ -10,6 +10,7 @@ an intact file proves nothing.
 
 from __future__ import annotations
 
+import ast
 import os
 import re
 import shutil
@@ -351,7 +352,7 @@ def prove_source_checks(root: Path) -> None:
         ("LLMC-22 one decisions client for all event loops", "openrouter_decisions.py", "return httpx.AsyncClient(", "self._aclient = httpx.AsyncClient("),
     ):
         path = llm / name
-        prove("clients per loop", finding, [path], re.escape(made), kept, lambda path=path: per_loop.find_kept_async_clients(path.read_text(encoding="utf-8")))
+        prove("clients per loop", finding, [path], re.escape(made), kept, lambda path=path: per_loop.find_kept_async_clients(ast.parse(path.read_text(encoding="utf-8"))))
 
 
 def main() -> int:

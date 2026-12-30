@@ -17,6 +17,8 @@ from pathlib import Path
 from typing import Iterator
 
 import pytest
+from py_ci_shared._core import Finding, ParsedFile, child_nodes, nodes_of, parse_text
+from py_ci_shared._core.gate_scan import findings_over
 
 import pyutilz
 
@@ -39,7 +41,7 @@ def _makes_a_client(value: ast.AST) -> bool:
         return False
     if isinstance(value, ast.Call) and f".{_dotted(value.func)}".endswith(tuple(f".{name}" for name in ASYNC_CLIENTS)):
         return True
-    return any(_makes_a_client(child) for child in ast.iter_child_nodes(value))
+    return any(_makes_a_client(child) for child in child_nodes(value))
 
 
 def _is_kept(target: ast.AST, shared_names: set[str] | None) -> bool:
@@ -53,26 +55,30 @@ def _is_kept(target: ast.AST, shared_names: set[str] | None) -> bool:
 
 def _assignments(node: ast.AST, shared_names: set[str] | None = None) -> Iterator[tuple[int, ast.AST, list[ast.AST], set[str] | None]]:
     """``(line, value, targets, shared names)`` of every assignment below ``node``."""
-    for child in ast.iter_child_nodes(node):
+    for child in child_nodes(node):
         if isinstance(child, ast.Assign):
             yield child.lineno, child.value, list(child.targets), shared_names
         elif isinstance(child, (ast.AnnAssign, ast.NamedExpr)) and child.value is not None:
             yield child.lineno, child.value, [child.target], shared_names
         names = shared_names
         if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            names = {name for part in ast.walk(child) if isinstance(part, (ast.Global, ast.Nonlocal)) for name in part.names}
+            names = {name for part in nodes_of(child, ast.Global, ast.Nonlocal) for name in part.names}
         elif isinstance(child, ast.ClassDef):
             names = None
         yield from _assignments(child, names)
 
 
-def find_kept_async_clients(source: str) -> list[int]:
-    """The lines of ``source`` that keep an async client for whatever event loop comes next."""
-    return [line for line, value, targets, names in _assignments(ast.parse(source)) if _makes_a_client(value) and any(_is_kept(target, names) for target in targets)]
+def find_kept_async_clients(tree: ast.Module) -> list[int]:
+    """The lines of the module that keep an async client for whatever event loop comes next."""
+    return [line for line, value, targets, names in _assignments(tree) if _makes_a_client(value) and any(_is_kept(target, names) for target in targets)]
+
+
+def _kept_clients_in(parsed: ParsedFile) -> list[Finding]:
+    return [Finding(parsed.rel, line, "kept-async-client", f"pyutilz/{parsed.rel}:{line}") for line in find_kept_async_clients(parsed.tree)]
 
 
 def test_no_async_client_is_kept_for_all_event_loops():
-    kept = [f"{path.relative_to(_SRC_DIR.parent).as_posix()}:{line}" for path in sorted(_SRC_DIR.rglob("*.py")) for line in find_kept_async_clients(path.read_text(encoding="utf-8"))]
+    kept = [one.message for one in findings_over(_SRC_DIR, _kept_clients_in, min_files=150, allow_unparsed=False, use_git=None)]
     assert not kept, f"declare the attribute as a PerLoopHTTPClient and make the client in its build method: {kept}"
 
 
@@ -92,7 +98,7 @@ def test_no_async_client_is_kept_for_all_event_loops():
     ids=["Anthropic", "Gemini", "decisions", "own or given", "class attribute", "module", "global", "one per address", "pair"],
 )
 def test_the_rule_finds_a_client_that_is_kept(source):
-    assert len(find_kept_async_clients(source)) == 1
+    assert len(find_kept_async_clients(parse_text(source))) == 1
 
 
 @pytest.mark.parametrize(
@@ -108,4 +114,4 @@ def test_the_rule_finds_a_client_that_is_kept(source):
     ids=["build method", "async with", "closed by the function", "synchronous", "factory", "another Client"],
 )
 def test_the_rule_lets_these_pass(source):
-    assert find_kept_async_clients(source) == []
+    assert find_kept_async_clients(parse_text(source)) == []

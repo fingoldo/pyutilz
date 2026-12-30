@@ -17,6 +17,8 @@ import re
 import subprocess  # nosec B404 - runs git against the local py-ci-shared checkout with a fixed argv, no external input
 from pathlib import Path
 
+from py_ci_shared._core import Finding, ParsedFile
+from py_ci_shared._core.gate_scan import findings_over
 from py_ci_shared.git_dependency_pins import assert_installed_includes_pin
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -80,15 +82,15 @@ def _the_pin() -> str:
     return shas.pop()
 
 
-def _imported_modules() -> set[str]:
-    """Every ``py_ci_shared.<module>`` named anywhere in this repo's own sources and tests."""
-    found: set[str] = set()
-    for base in ("src", "tests", "scripts"):
-        for path in (_REPO_ROOT / base).rglob("*.py"):
-            found.update(m.group("module") for m in _IMPORT_RE.finditer(path.read_text(encoding="utf-8", errors="replace")))
-    for extra in (".pre-commit-config.yaml",):
-        found.update(m.group("module") for m in _IMPORT_RE.finditer((_REPO_ROOT / extra).read_text(encoding="utf-8")))
-    return found
+def _modules_named_in(parsed: ParsedFile) -> list[Finding]:
+    return [Finding(parsed.rel, 1, "names", name) for name in sorted(set(_IMPORT_RE.findall(parsed.source)))]
+
+
+def _imported_modules(repo: Path = _REPO_ROOT, min_files: int = 400) -> set[str]:
+    """Every ``py_ci_shared.<module>`` named anywhere in this repo's own sources, tests, scripts and hooks."""
+    folders = [repo / name for name in ("src", "tests", "scripts")]
+    found = {one.message for one in findings_over(folders, _modules_named_in, min_files=min_files, allow_unparsed=False, use_git=None)}
+    return found | set(_IMPORT_RE.findall((repo / ".pre-commit-config.yaml").read_text(encoding="utf-8")))
 
 
 def test_every_py_ci_shared_ref_is_one_full_sha_with_one_release_comment():
@@ -119,3 +121,12 @@ def test_the_pin_carries_every_module_we_import():
     in_pin = {line[:-3] for line in listing.stdout.split() if line.endswith(".py")} | {line for line in listing.stdout.split() if "." not in line}
     missing = sorted(m for m in _imported_modules() if m not in in_pin)
     assert not missing, f"imported but absent from the pinned {sha[:12]}: {missing} -- bump the pin"
+
+
+def test_a_module_that_is_named_anywhere_is_found(tmp_path):
+    package = "py_ci_shared"  # apart from the names, which the scan of this repository would take for modules
+    for folder, text in (("src", f"from {package}.one import x"), ("tests", f"import {package}.two"), ("scripts", f"subprocess.run(['-m', '{package}.three'])")):
+        (tmp_path / folder).mkdir()
+        (tmp_path / folder / "m.py").write_text(text, encoding="utf-8")
+    (tmp_path / ".pre-commit-config.yaml").write_text(f"entry: python -m {package}.four --all", encoding="utf-8")
+    assert _imported_modules(tmp_path, min_files=3) == {"one", "two", "three", "four"}
