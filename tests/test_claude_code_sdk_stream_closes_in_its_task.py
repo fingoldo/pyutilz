@@ -41,7 +41,8 @@ def test_leaving_the_stream_early_closes_it_at_once_and_cancels_nobody(monkeypat
                 break  # what an error raised inside the reading loop does
             await stream.aclose()
             gc.collect()
-            await asyncio.sleep(0.05)  # the await that raised CancelledError
+            for _turn in range(20):  # turns of the loop, enough for it to close a generator left to it: one of these awaits raised CancelledError
+                await asyncio.sleep(0)
         return asyncio.current_task()
 
     assert asyncio.run(ask_twice()) is closed_by[0] is closed_by[1]
