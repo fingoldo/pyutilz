@@ -204,7 +204,7 @@ try:
             finally:
                 await messages.aclose()  # type: ignore[attr-defined]  # an async generator, annotated as an iterator
 
-        cc_query = _closing_query
+        cc_query = _closing_query  # type: ignore[assignment]  # called with keywords alone, as the SDK documents
 
         # -- PATCH 5: the same executable as the CLI backend (never one of the current directory), and its whole process tree ended --
         _sc.SubprocessCLITransport._find_cli = lambda self: _find_claude_executable()  # type: ignore[method-assign]  # unused-ok: replaces a method
