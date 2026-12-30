@@ -95,6 +95,7 @@ _TEST_FILES_WITHOUT_SOURCE: dict[str, str] = {
     "test_ci_workflows": "The workflows, the hooks and the metadata of the package agree where they repeat each other",
     "test_cli_audit_20260721_regressions": "The CLI test split out of test_audit_20260721_regressions.py: the CLI stays in pyutilz, the rest of that file",
     "test_facade_and_exception_root_integrity": "Meta-test: package facades and exception hierarchies stay consistent with what ships",
+    "test_exported_exceptions_are_raised": "Meta-test: an exported exception class is raised somewhere in the package",
     "test_feature_values": "Values of the features that ``pyutilz.data.polarslib`` builds: the same numbers give the same features in",
     "test_generated_sql_property": "Property test: every SQL string the query builders can emit is parsed and checked, offline",
     "test_gpu_conditions_without_gputil": "Without GPUtil, neither a requested GPU nor its free RAM can be verified, so the check refuses them",

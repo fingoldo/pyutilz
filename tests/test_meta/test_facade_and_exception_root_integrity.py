@@ -18,21 +18,15 @@ disagreed and nothing compared them:
     domain. Two of six LLM exception types once bypassed ``LLMProviderError``, and a caller's
     ``except LLMProviderError`` silently did not catch them.
 
-(d) **Exported but never raised.** An exception class defined and exported but raised nowhere is
-    either dead or a promise the code never keeps (``LLMTruncationError`` was fully specified and
-    unraised for a whole wave). Domain roots are exempt - a root exists to be caught, and is
-    normally raised only through its subclasses - and ``_RAISED_BY_DOWNSTREAM_ONLY`` names the
-    genuine exceptions to the rule.
+(d) **Exported but never raised.** The rule kernel is :func:`unraised_exports`; what the package raises
+    is read from its source by ``test_exported_exceptions_are_raised.py``.
 
-Pure AST plus one import of ``pyutilz`` (which the meta-suite already performs), so the whole
-module runs in well under a second and touches no network or GPU.
+Imports of ``pyutilz`` only: no network, no GPU, and it runs on Python 3.8 too.
 """
 
 from __future__ import annotations
 
-import ast
 import importlib
-from functools import lru_cache
 from pathlib import Path
 from typing import Iterable, Mapping, Sequence
 
@@ -41,10 +35,6 @@ import pytest
 import pyutilz
 
 SRC_DIR = Path(pyutilz.__file__).resolve().parent
-
-# Exception classes deliberately defined and exported here for a DOWNSTREAM project to raise.
-# Empty today; an entry must name the consumer, not merely record that the class is unraised.
-_RAISED_BY_DOWNSTREAM_ONLY: frozenset[str] = frozenset()
 
 # Registries whose values name a class that the package facade must export.
 # (facade module, registry module, registry attribute, position of the class name in each value tuple)
@@ -56,39 +46,15 @@ def _subpackage_dirs() -> list[str]:
     return sorted(d.name for d in SRC_DIR.iterdir() if d.is_dir() and (d / "__init__.py").exists() and not d.name.startswith(("_", ".")))
 
 
-def _class_defs(path: Path) -> dict[str, list[str]]:
-    """Map each top-level class in ``path`` to the base names it lists, unqualified."""
-    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-    out: dict[str, list[str]] = {}
-    for node in tree.body:
-        if isinstance(node, ast.ClassDef):
-            out[node.name] = [b.id if isinstance(b, ast.Name) else (b.attr if isinstance(b, ast.Attribute) else "") for b in node.bases]
-    return out
+def exception_classes(domain: str) -> dict[str, list[str]]:
+    """Map each class that ``pyutilz.<domain>.exceptions`` defines to the names of its bases."""
+    module = importlib.import_module(f"pyutilz.{domain}.exceptions")
+    return {one.__name__: [base.__name__ for base in one.__bases__] for one in vars(module).values() if isinstance(one, type) and one.__module__ == module.__name__}
 
 
-def _exception_modules() -> list[Path]:
-    return sorted(SRC_DIR.glob("*/exceptions.py"))
-
-
-@lru_cache(maxsize=1)
-def _raised_names() -> frozenset[str]:
-    """Every name appearing as ``raise <Name>(...)`` or ``raise <Name>`` anywhere under ``src/pyutilz/``."""
-    raised: set[str] = set()
-    for py in SRC_DIR.rglob("*.py"):
-        if "__pycache__" in py.parts:
-            continue
-        try:
-            tree = ast.parse(py.read_text(encoding="utf-8"), filename=str(py))
-        except (OSError, SyntaxError, UnicodeDecodeError):
-            continue
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Raise) and node.exc is not None:
-                target = node.exc.func if isinstance(node.exc, ast.Call) else node.exc
-                if isinstance(target, ast.Name):
-                    raised.add(target.id)
-                elif isinstance(target, ast.Attribute):
-                    raised.add(target.attr)
-    return frozenset(raised)
+def exception_domains() -> list[str]:
+    """The subpackages with an ``exceptions.py``."""
+    return sorted(path.parent.name for path in SRC_DIR.glob("*/exceptions.py"))
 
 
 # --- rule kernels ----------------------------------------------------------------------------
@@ -189,33 +155,15 @@ def test_registered_classes_resolve_through_the_facade() -> None:
 # --- (c) exception rooting -----------------------------------------------------------------
 
 
-@pytest.mark.parametrize("module_path", _exception_modules(), ids=lambda p: p.parent.name)
-def test_every_domain_exception_reaches_its_domain_root(module_path: Path) -> None:
-    classes = _class_defs(module_path)
+@pytest.mark.parametrize("domain", exception_domains())
+def test_every_domain_exception_reaches_its_domain_root(domain: str) -> None:
+    classes = exception_classes(domain)
     roots = domain_roots(classes)
-    assert len(roots) == 1, f"{module_path.parent.name}/exceptions.py must declare exactly ONE domain root (a class with no in-module base); found {roots}."
+    assert len(roots) == 1, f"{domain}/exceptions.py must declare exactly ONE domain root (a class with no in-module base); found {roots}."
     root = roots[0]
 
     orphans = orphan_exceptions(classes, root)
-    assert not orphans, (
-        f"{module_path.parent.name}/exceptions.py: {orphans} do not transitively subclass {root}, "
-        f"so `except {root}` cannot catch every error from this domain."
-    )
-
-
-# --- (d) exported but never raised ----------------------------------------------------------
-
-
-@pytest.mark.parametrize("module_path", _exception_modules(), ids=lambda p: p.parent.name)
-def test_every_exported_exception_is_raised_somewhere(module_path: Path) -> None:
-    classes = _class_defs(module_path)
-    package = importlib.import_module(f"pyutilz.{module_path.parent.name}")
-    # Roots are exempt: a domain root exists to be CAUGHT, and is normally reached via a subclass.
-    unraised = unraised_exports(classes, getattr(package, "__all__", ()), _raised_names(), _RAISED_BY_DOWNSTREAM_ONLY)
-    assert not unraised, (
-        f"{module_path.parent.name}/exceptions.py exports {unraised} but nothing under src/pyutilz/ ever raises them -- "
-        "either the raise site was lost, or add the class to _RAISED_BY_DOWNSTREAM_ONLY naming the consumer that raises it."
-    )
+    assert not orphans, f"{domain}/exceptions.py: {orphans} do not transitively subclass {root}, so `except {root}` cannot catch every error from this domain."
 
 
 # --- rule proofs against reconstructed defects -----------------------------------------------
