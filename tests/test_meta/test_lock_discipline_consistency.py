@@ -39,24 +39,20 @@ import ast
 from pyutilz.core import jsonlib
 import sys
 from pathlib import Path
+from typing import Callable
 
 import pytest
+from py_ci_shared._core import Finding, ParsedFile, nodes_of, parent_of
+from py_ci_shared._core.gate_scan import findings_over
 
 import pyutilz
 
-_REPO_ROOT = Path(pyutilz.__file__).resolve().parents[2]
 _SRC_DIR = Path(pyutilz.__file__).resolve().parent
 _BASELINE_PATH = Path(__file__).resolve().parent / "_lock_discipline_baseline.json"
 
 
 def _refresh_requested() -> bool:
     return "--refresh-lock-discipline-baseline" in sys.argv
-
-
-def _set_parents(tree: ast.Module) -> None:
-    for node in ast.walk(tree):
-        for child in ast.iter_child_nodes(node):
-            child.parent = node  # type: ignore[attr-defined]
 
 
 def _is_lock_call(value: ast.expr) -> bool:
@@ -67,14 +63,12 @@ def _is_lock_call(value: ast.expr) -> bool:
     return name in ("Lock", "RLock")
 
 
-def _is_inside_with_lock(node: ast.AST, matches_lock, boundary: ast.AST) -> bool:
-    cur = getattr(node, "parent", None)
+def _is_inside_with_lock(tree: ast.Module, node: ast.AST, matches_lock: Callable[[ast.expr], bool], boundary: ast.AST) -> bool:
+    cur = parent_of(tree, node)
     while cur is not None and cur is not boundary:
-        if isinstance(cur, (ast.With, ast.AsyncWith)):
-            for item in cur.items:
-                if matches_lock(item.context_expr):
-                    return True
-        cur = getattr(cur, "parent", None)
+        if isinstance(cur, (ast.With, ast.AsyncWith)) and any(matches_lock(item.context_expr) for item in cur.items):
+            return True
+        cur = parent_of(tree, cur)
     return False
 
 
@@ -103,16 +97,11 @@ def _find_module_scope_findings(tree: ast.Module, rel: str) -> list[str]:
         return isinstance(expr, ast.Name) and expr.id in lock_names
 
     sites: dict[str, list[tuple[int, bool]]] = {}
-    for fn in ast.walk(tree):
-        if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            continue
-        globals_here: set[str] = set()
-        for stmt in ast.walk(fn):
-            if isinstance(stmt, ast.Global):
-                globals_here.update(stmt.names)
+    for fn in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef):
+        globals_here = {name for stmt in nodes_of(fn, ast.Global) for name in stmt.names}
         if not globals_here:
             continue
-        for stmt in ast.walk(fn):
+        for stmt in nodes_of(fn, ast.Assign, ast.AugAssign):
             target_name = None
             if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
                 target_name = stmt.targets[0].id
@@ -120,7 +109,7 @@ def _find_module_scope_findings(tree: ast.Module, rel: str) -> list[str]:
                 target_name = stmt.target.id
             if target_name is None or target_name not in globals_here:
                 continue
-            protected = _is_inside_with_lock(stmt, matcher, fn)
+            protected = _is_inside_with_lock(tree, stmt, matcher, fn)
             sites.setdefault(target_name, []).append((stmt.lineno, protected))
 
     out: list[str] = []
@@ -135,12 +124,10 @@ def _find_module_scope_findings(tree: ast.Module, rel: str) -> list[str]:
 
 def _find_class_scope_findings(tree: ast.Module, rel: str) -> list[str]:
     out: list[str] = []
-    for cls in ast.walk(tree):
-        if not isinstance(cls, ast.ClassDef):
-            continue
+    for cls in nodes_of(tree, ast.ClassDef):
         lock_attrs: set[str] = set()
-        for node in ast.walk(cls):
-            if isinstance(node, ast.Assign) and len(node.targets) == 1:
+        for node in nodes_of(cls, ast.Assign):
+            if len(node.targets) == 1:
                 t = node.targets[0]
                 if isinstance(t, ast.Attribute) and isinstance(t.value, ast.Name) and t.value.id == "self" and _is_lock_call(node.value):
                     lock_attrs.add(t.attr)
@@ -154,15 +141,15 @@ def _find_class_scope_findings(tree: ast.Module, rel: str) -> list[str]:
         for method in cls.body:
             if not isinstance(method, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 continue
-            for stmt in ast.walk(method):
-                if not (isinstance(stmt, ast.Assign) and len(stmt.targets) == 1):
+            for stmt in nodes_of(method, ast.Assign):
+                if len(stmt.targets) != 1:
                     continue
                 t = stmt.targets[0]
                 if not (isinstance(t, ast.Attribute) and isinstance(t.value, ast.Name) and t.value.id == "self"):
                     continue
                 if t.attr in lock_attrs:
                     continue
-                protected = _is_inside_with_lock(stmt, matcher, method)
+                protected = _is_inside_with_lock(tree, stmt, matcher, method)
                 sites.setdefault(t.attr, []).append((stmt.lineno, protected))
 
         for attr, entries in sites.items():
@@ -174,28 +161,17 @@ def _find_class_scope_findings(tree: ast.Module, rel: str) -> list[str]:
     return out
 
 
-def _build_findings() -> set[str]:
-    out: set[str] = set()
-    for py in _SRC_DIR.rglob("*.py"):
-        if "__pycache__" in py.parts:
-            continue
-        try:
-            src = py.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError):
-            continue
-        try:
-            tree = ast.parse(src)
-        except SyntaxError:
-            continue
-        _set_parents(tree)
-        rel = py.relative_to(_REPO_ROOT).as_posix()
-        out.update(_find_module_scope_findings(tree, rel))
-        out.update(_find_class_scope_findings(tree, rel))
-    return out
+def _uneven_locking_in(parsed: ParsedFile) -> list[Finding]:
+    rel = f"src/pyutilz/{parsed.rel}"
+    return [Finding(parsed.rel, 1, "lock-discipline", text) for text in _find_module_scope_findings(parsed.tree, rel) + _find_class_scope_findings(parsed.tree, rel)]
+
+
+def _build_findings(root: Path, min_files: int) -> set[str]:
+    return {one.message for one in findings_over(root, _uneven_locking_in, min_files=min_files, allow_unparsed=False, use_git=None)}
 
 
 def test_no_new_inconsistently_locked_names():
-    current = _build_findings()
+    current = _build_findings(_SRC_DIR, min_files=150)
 
     if _refresh_requested() or not _BASELINE_PATH.exists():
         _BASELINE_PATH.write_text(jsonlib.dumps(sorted(current), indent=True), encoding="utf-8")
@@ -219,3 +195,33 @@ def test_no_new_inconsistently_locked_names():
             f"safe-by-call-graph (only ever called while the caller already holds the lock, e.g. "
             f"TomlLiveConfig._reload()), refresh the baseline after reviewing:\n  " + "\n  ".join(new[:30]) + (f"\n  ... and {len(new) - 30} more" if len(new) > 30 else "")
         )
+
+
+def test_the_scan_finds_the_write_that_does_not_take_the_lock(tmp_path):
+    source = """
+_lock = threading.Lock()
+
+def locked():
+    global state, other
+    with _lock:
+        state = 1
+
+def unlocked():
+    global state, other
+    state = 2
+    other = 3
+
+class Box:
+    def __init__(self):
+        self._guard = threading.RLock()
+
+    def put(self, value):
+        with self._guard:
+            self.value = value
+
+    def drop(self):
+        self.value = None
+        self.free = True
+"""
+    (tmp_path / "shared.py").write_text(source, encoding="utf-8")
+    assert _build_findings(tmp_path, min_files=1) == {"src/pyutilz/shared.py:11 global state", "src/pyutilz/shared.py:23 Box.self.value"}

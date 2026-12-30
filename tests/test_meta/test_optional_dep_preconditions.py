@@ -43,6 +43,8 @@ from functools import lru_cache
 from pathlib import Path
 
 import pytest
+from py_ci_shared._core import Finding, ParsedFile, nodes_of
+from py_ci_shared._core.gate_scan import findings_over
 
 from tests.test_meta.test_optional_deps_isolation import (
     _LEAF_MODULE_OWN_GROUP,
@@ -57,8 +59,9 @@ _CI_WORKFLOW = _REPO_ROOT / ".github" / "workflows" / "ci.yml"
 
 _CI_INSTALL_RE = re.compile(r"""pip install (?:--system )?-e ["']?\.\[([^\]]+)\]""")
 # ``raise ImportError("AdvancedTokenizer requires spacy, which ...")`` -- the idiom pyutilz uses for
-# a class whose dependency is imported lazily. The package name is the first word after "requires".
-_REQUIRES_RE = re.compile(r"\brequires\s+([A-Za-z_][A-Za-z0-9_.]*)")
+# a class whose dependency is imported lazily. The package name is the first word after "requires"; before it stands
+# who requires it, and ``AdvancedTokenizer.tokenize`` is not needed to construct the class.
+_REQUIRES_RE = re.compile(r"(?:(\S+)\s+)?\brequires\s+([A-Za-z_][A-Za-z0-9_.]*)")
 
 
 def _ci_installed_extras() -> set:
@@ -184,54 +187,53 @@ def _gated_pyutilz_modules() -> dict:
     return {module: group for module, group in _LEAF_MODULE_OWN_GROUP.items() if group not in installed and module in needs}
 
 
-@lru_cache(maxsize=None)
-def _class_required_packages() -> dict:
-    """``{ClassName: package}`` scanned out of ``src/`` for pyutilz's own lazy-dependency classes.
+def _required_packages_in(parsed: ParsedFile) -> list[Finding]:
+    """The classes of one file (as the rule) with a package (as the message) that they say they require."""
+    found = []
+    for cls in nodes_of(parsed.tree, ast.ClassDef):
+        for node in nodes_of(cls, ast.Raise):
+            if not isinstance(node.exc, ast.Call):
+                continue
+            exc_name = getattr(node.exc.func, "id", None) or getattr(node.exc.func, "attr", None)
+            if exc_name not in ("ImportError", "ModuleNotFoundError"):
+                continue
+            for arg in node.exc.args:
+                if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+                    m = _REQUIRES_RE.search(arg.value)
+                    if m and "." not in (m.group(1) or ""):
+                        found.append(Finding(parsed.rel, node.lineno, cls.name, m.group(2)))
+    return found
+
+
+@lru_cache(maxsize=2)
+def _class_required_packages(root: Path = _SRC_DIR, min_files: int = 150) -> dict:
+    """``{ClassName: packages}`` scanned out of ``src/`` for pyutilz's own lazy-dependency classes.
 
     Picks up ``raise ImportError("AdvancedTokenizer requires spacy, ...")`` and keys it by the class
     the raise sits in, so a test that constructs that class can be required to say so. This is the
     one check that catches an INCOMPLETE precondition rather than a missing one.
     """
-    out: dict = {}
     gated = _gated_third_party_roots() | {dep for deps in _OPTIONAL_DEP_GROUPS.values() for dep in deps}
-    for path in _SRC_DIR.rglob("*.py"):
-        try:
-            tree = ast.parse(path.read_text(encoding="utf-8"))
-        except (OSError, SyntaxError):  # pragma: no cover - unreadable/py-version-specific source
-            continue
-        for cls in [n for n in ast.walk(tree) if isinstance(n, ast.ClassDef)]:
-            for node in ast.walk(cls):
-                if not isinstance(node, ast.Raise) or not isinstance(node.exc, ast.Call):
-                    continue
-                exc_name = getattr(node.exc.func, "id", None) or getattr(node.exc.func, "attr", None)
-                if exc_name not in ("ImportError", "ModuleNotFoundError"):
-                    continue
-                for arg in node.exc.args:
-                    if not isinstance(arg, ast.Constant) or not isinstance(arg.value, str):
-                        continue
-                    m = _REQUIRES_RE.search(arg.value)
-                    if m and m.group(1) in gated:
-                        out[cls.name] = m.group(1)
-    return out
-
-
-def _test_files() -> list:
-    return sorted(p for p in _TESTS_DIR.rglob("test_*.py") if "__pycache__" not in p.parts)
+    found = findings_over(root, _required_packages_in, min_files=min_files, allow_unparsed=False, use_git=None)
+    required: dict = {}
+    for one in found:
+        if one.message in gated:
+            required.setdefault(one.rule, set()).add(one.message)
+    return required
 
 
 def _stated_preconditions(tree: ast.AST, source: str) -> set:
     """Package names the file states a precondition for: any ``importorskip("x")`` argument, plus
     any name appearing inside a ``skipif`` mark expression."""
     stated = set()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Call):
-            func = node.func
-            name = getattr(func, "attr", None) or getattr(func, "id", None)
-            if name == "importorskip" and node.args and isinstance(node.args[0], ast.Constant):
-                value = node.args[0].value
-                if isinstance(value, str):
-                    stated.add(value)
-                    stated.add(value.split(".")[0])
+    for node in nodes_of(tree, ast.Call):
+        func = node.func
+        name = getattr(func, "attr", None) or getattr(func, "id", None)
+        if name == "importorskip" and node.args and isinstance(node.args[0], ast.Constant):
+            value = node.args[0].value
+            if isinstance(value, str):
+                stated.add(value)
+                stated.add(value.split(".")[0])
     for match in re.finditer(r"skipif\((.*?)\)", source, re.DOTALL):
         stated.update(re.findall(r"[A-Za-z_][A-Za-z0-9_.]*", match.group(1)))
     return stated
@@ -240,48 +242,36 @@ def _stated_preconditions(tree: ast.AST, source: str) -> set:
 def _guarded_import_lines(tree: ast.AST) -> set:
     """Line numbers of import statements sitting inside a ``try:`` block -- the other legitimate way
     to state that a dependency may be absent."""
-    guarded = set()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Try):
-            for child in ast.walk(node):
-                if isinstance(child, (ast.Import, ast.ImportFrom)):
-                    guarded.add(child.lineno)
-    return guarded
+    return {child.lineno for node in nodes_of(tree, ast.Try) for child in nodes_of(node, ast.Import, ast.ImportFrom)}
 
 
 def _imported_roots(tree: ast.AST) -> list:
     """``(dotted_name, lineno)`` for every import in the file, at any nesting depth."""
     found = []
-    for node in ast.walk(tree):
+    for node in nodes_of(tree, ast.Import, ast.ImportFrom):
         if isinstance(node, ast.Import):
             for alias in node.names:
                 found.append((alias.name, node.lineno))
-        elif isinstance(node, ast.ImportFrom):
-            if node.level == 0 and node.module:
-                found.append((node.module, node.lineno))
+        elif node.level == 0 and node.module:
+            found.append((node.module, node.lineno))
     return found
 
 
-def _violations() -> list:
+def _violations(root: Path, class_requires: dict, min_files: int) -> list:
+    """What the test files below *root* use without saying that it may be absent. *class_requires* is what :func:`_class_required_packages` gives."""
     gated_roots = _gated_third_party_roots()
     gated_modules = _gated_pyutilz_modules()
-    class_requires = _class_required_packages()
-    problems: list = []
 
     # A file can only produce a finding if its text names a gated root, a gated module path or a
-    # lazy-dependency class, so the others are never parsed.
+    # lazy-dependency class, so the others are passed over.
     tokens = {m for m in gated_modules} | {r for r in gated_roots} | set(class_requires)
     prefilter = re.compile("|".join(re.escape(t) for t in sorted(tokens))) if tokens else None
 
-    for path in _test_files():
-        source = path.read_text(encoding="utf-8")
-        if prefilter is not None and not prefilter.search(source):
-            continue
-        try:
-            tree = ast.parse(source)
-        except SyntaxError:  # pragma: no cover - a py-version-specific test file
-            continue
-        rel = path.relative_to(_REPO_ROOT).as_posix()
+    def violations_in(parsed: ParsedFile) -> list:
+        source, tree, problems = parsed.source, parsed.tree, []
+        if not parsed.path.name.startswith("test_") or (prefilter is not None and not prefilter.search(source)):
+            return []
+        rel = f"tests/{parsed.rel}"
         stated = _stated_preconditions(tree, source)
         guarded_lines = _guarded_import_lines(tree)
 
@@ -304,16 +294,18 @@ def _violations() -> list:
                 if not (({dotted, root} | siblings) & stated):
                     problems.append(f"{rel}:{lineno} imports optional dependency {dotted} with no pytest.importorskip('{root}')")
 
-        for cls_name, package in class_requires.items():
+        for cls_name, packages in class_requires.items():
             if not re.search(rf"\b{re.escape(cls_name)}\s*\(", source):
                 continue
-            if package.split(".")[0] in stated or package in stated:
-                continue
-            problems.append(
+            problems += [
                 f"{rel} constructs {cls_name}, which raises ImportError('... requires {package} ...') when "
                 f"{package} is absent, with no pytest.importorskip('{package}')"
-            )
-    return sorted(problems)
+                for package in sorted(packages)
+                if not {package, package.split(".")[0]} & stated
+            ]
+        return [Finding(parsed.rel, 1, "unstated-dependency", text) for text in problems]
+
+    return sorted(one.message for one in findings_over(root, violations_in, min_files=min_files, allow_unparsed=False, use_git=None))
 
 
 def test_ci_install_line_is_parseable():
@@ -338,18 +330,33 @@ def test_no_test_states_a_missing_optional_dep_precondition():
     See this module's docstring for the (real) limits: this is a static scan, so an indirect reach
     -- reflection, a fixture, a parametrised sweep -- is invisible to it.
     """
-    problems = _violations()
+    problems = _violations(_TESTS_DIR, _class_required_packages(), min_files=250)
     assert not problems, "test(s) reach an optional dependency CI may not have, without stating it:\n  " + "\n  ".join(problems)
 
 
-def test_the_scanner_flags_a_planted_violation(tmp_path, monkeypatch):
+def test_the_scanner_flags_a_planted_violation(tmp_path):
     """Negative control: the scan above is only worth its runtime if it actually fires."""
     gated = sorted(_gated_third_party_roots())
     if not gated:
         pytest.skip("no CI-absent optional dependency to plant an import of")
-    planted = tmp_path / "test_planted.py"
-    planted.write_text(f"import {gated[0]}\n\n\ndef test_x():\n    assert True\n", encoding="utf-8")
-    monkeypatch.setattr(f"{__name__}._test_files", lambda: [planted])
-    monkeypatch.setattr(f"{__name__}._REPO_ROOT", tmp_path)
-    problems = _violations()
-    assert any(gated[0] in p for p in problems), problems
+    (tmp_path / "test_planted.py").write_text(f"import {gated[0]}\n\n\ndef test_x():\n    assert True\n", encoding="utf-8")
+    (tmp_path / "test_stated.py").write_text(f"import pytest\n\npytest.importorskip({gated[0]!r})\nimport {gated[0]}\n", encoding="utf-8")
+    problems = _violations(tmp_path, {}, min_files=1)
+    assert len(problems) == 1 and problems[0].startswith("tests/test_planted.py:1 ") and gated[0] in problems[0], problems
+
+
+def test_the_scan_reads_the_package_that_a_class_requires(tmp_path):
+    package, other = sorted({dep for deps in _OPTIONAL_DEP_GROUPS.values() for dep in deps})[:2]
+    (tmp_path / "lazy.py").write_text(
+        f"class Tokenizer:\n    def __init__(self):\n        raise ImportError('Tokenizer requires {package}, which is missing')\n"
+        f"    def run(self):\n        raise ImportError('Tokenizer.run requires {other}')\n\n"
+        "class Other:\n    def run(self):\n        raise ImportError('Other requires nothing_known')\n",
+        encoding="utf-8",
+    )
+    assert _class_required_packages(tmp_path, min_files=1) == {"Tokenizer": {package}}
+
+
+def test_the_scanner_flags_a_class_whose_package_is_not_stated(tmp_path):
+    (tmp_path / "test_builds.py").write_text("import pytest\n\npytest.importorskip('one')\nTokenizer()\n", encoding="utf-8")
+    problems = _violations(tmp_path, {"Tokenizer": {"one", "two"}}, min_files=1)
+    assert [problem.split(", which")[0] for problem in problems] == ["tests/test_builds.py constructs Tokenizer"] and "requires two" in problems[0]

@@ -39,12 +39,15 @@ from functools import lru_cache
 from pathlib import Path
 
 import pytest
+from py_ci_shared._core import Finding, ParsedFile, nodes_of
+from py_ci_shared._core.gate_scan import findings_over
 
 import pyutilz
 
 _REPO_ROOT = Path(pyutilz.__file__).resolve().parents[2]
 _SRC_DIR = Path(pyutilz.__file__).resolve().parent
 _TESTS_DIR = _REPO_ROOT / "tests"
+_MIN_FILES = 150
 
 _CACHE_CLEAR_RE = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)\.cache_clear\(")
 _FRESHNESS_RE = re.compile(r"ttl|freshness|expir|max_age", re.IGNORECASE)
@@ -73,74 +76,48 @@ def _param_count(fn: ast.FunctionDef) -> int:
     return len(a.posonlyargs) + len(a.args) + len(a.kwonlyargs) + (1 if a.vararg else 0) + (1 if a.kwarg else 0)
 
 
-def _collect_lru_functions(root: Path) -> tuple[list[str], list[tuple[str, str]]]:
-    """Return (unbounded_sites, zero_arg_sites) for every @lru_cache/@cache-decorated function.
+def _cached_functions_in(parsed: ParsedFile) -> list[Finding]:
+    """The functions with a cache decorator that need a look, in one file.
 
-    ``unbounded_sites`` are ``"file.py:lineno funcname (...)"`` strings for maxsize=None / bare
-    @cache decorators. ``zero_arg_sites`` are ``(site, funcname)`` pairs for zero-parameter
-    functions decorated with a BOUNDED @lru_cache(maxsize=N).
+    Rule ``unbounded``: maxsize=None or a bare @cache. Rule ``no-arguments``: a function without parameters under a BOUNDED
+    @lru_cache(maxsize=N), in a module that names nothing about freshness.
     """
-    unbounded: list[str] = []
-    zero_arg: list[tuple[str, str]] = []  # (site, funcname)
-    for py in root.rglob("*.py"):
-        if "__pycache__" in py.parts:
-            continue
-        try:
-            src = py.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError):
-            continue
-        if "cache" not in src:
-            continue  # every decorator this collects is spelled lru_cache or cache
-        try:
-            tree = ast.parse(src)
-        except SyntaxError:
-            continue
-        rel = py.relative_to(_REPO_ROOT).as_posix()
-        for node in ast.walk(tree):
-            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                continue
-            for dec in node.decorator_list:
-                is_cache, is_unbounded = _is_lru_cache_or_cache_decorator(dec)
-                if not is_cache:
-                    continue
-                site = f"{rel}:{node.lineno}"
-                if is_unbounded:
-                    unbounded.append(f"{site} {node.name} (unbounded: maxsize=None / bare @cache)")
-                elif _param_count(node) == 0:
-                    zero_arg.append((site, node.name))
-    return unbounded, zero_arg
+    found: list[Finding] = []
+    is_fresh = bool(_FRESHNESS_RE.search(parsed.source))
+    for node in nodes_of(parsed.tree, ast.FunctionDef, ast.AsyncFunctionDef):
+        for dec in node.decorator_list:
+            is_cache, is_unbounded = _is_lru_cache_or_cache_decorator(dec)
+            if is_cache and is_unbounded:
+                found.append(Finding(parsed.rel, node.lineno, "unbounded", node.name))
+            elif is_cache and _param_count(node) == 0 and not is_fresh:
+                found.append(Finding(parsed.rel, node.lineno, "no-arguments", node.name))
+    return found
 
 
-def _module_has_freshness_signal(py: Path) -> bool:
-    try:
-        src = py.read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError):
-        return False
-    return bool(_FRESHNESS_RE.search(src))
+@lru_cache(maxsize=4)
+def _cached_functions(root: Path, min_files: int = _MIN_FILES) -> tuple[Finding, ...]:
+    return tuple(findings_over(root, _cached_functions_in, min_files=min_files, allow_unparsed=False, use_git=None))
 
 
-@lru_cache(maxsize=1)
-def _cleared_function_names() -> frozenset[str]:
-    """Names that have a ``<name>.cache_clear(`` call anywhere in src/ or tests/, read once."""
-    names: set[str] = set()
-    for root in (_SRC_DIR, _TESTS_DIR):
-        for py in root.rglob("*.py"):
-            if "__pycache__" in py.parts:
-                continue
-            try:
-                src = py.read_text(encoding="utf-8")
-            except (OSError, UnicodeDecodeError):
-                continue
-            names.update(m.group(1) for m in _CACHE_CLEAR_RE.finditer(src))
-    return frozenset(names)
+def _of_rule(rule: str, found: tuple[Finding, ...]) -> list[Finding]:
+    return [one for one in found if one.rule == rule]
 
 
-def _cache_clear_call_exists(funcname: str) -> bool:
-    return funcname in _cleared_function_names()
+def _cleared_functions_in(parsed: ParsedFile) -> list[Finding]:
+    """The names with a ``<name>.cache_clear(`` call in one file."""
+    return [Finding(parsed.rel, 1, "cleared", name) for name in sorted(set(_CACHE_CLEAR_RE.findall(parsed.source)))]
+
+
+def _cleared_function_names(*roots: Path, min_files: int = _MIN_FILES) -> set[str]:
+    return {one.message for root in roots for one in findings_over(root, _cleared_functions_in, min_files=min_files, allow_unparsed=False, use_git=None)}
+
+
+def _without_a_reset(found: tuple[Finding, ...], cleared: set[str]) -> list[str]:
+    return [f"src/pyutilz/{one.path}:{one.line} {one.message}" for one in _of_rule("no-arguments", found) if one.message not in cleared]
 
 
 def test_no_unbounded_lru_cache():
-    unbounded, _ = _collect_lru_functions(_SRC_DIR)
+    unbounded = [f"src/pyutilz/{one.path}:{one.line} {one.message} (unbounded: maxsize=None / bare @cache)" for one in _of_rule("unbounded", _cached_functions(_SRC_DIR))]
     if unbounded:
         pytest.fail(
             f"{len(unbounded)} unbounded cache decorator(s) found. ``maxsize=None`` / bare "
@@ -151,16 +128,7 @@ def test_no_unbounded_lru_cache():
 
 
 def test_zero_arg_lru_cache_has_invalidation_story():
-    _, zero_arg = _collect_lru_functions(_SRC_DIR)
-    unresolved = []
-    for site, funcname in zero_arg:
-        rel_path = site.rsplit(":", 1)[0]
-        py = _REPO_ROOT / rel_path
-        if _cache_clear_call_exists(funcname):
-            continue
-        if _module_has_freshness_signal(py):
-            continue
-        unresolved.append(f"{site} {funcname}")
+    unresolved = _without_a_reset(_cached_functions(_SRC_DIR), _cleared_function_names(_SRC_DIR, _TESTS_DIR))
     if unresolved:
         pytest.fail(
             f"{len(unresolved)} zero-argument @lru_cache function(s) with no visible "
@@ -172,3 +140,16 @@ def test_zero_arg_lru_cache_has_invalidation_story():
             f"window, or explain in a comment why this value is truly invariant for the process "
             f"lifetime (like cache_base.py's _cpu_model_slug -- CPU model never changes):\n  " + "\n  ".join(unresolved)
         )
+
+
+def test_the_scan_tells_a_cache_without_a_bound_or_a_reset(tmp_path):
+    (tmp_path / "caches.py").write_text(
+        "@lru_cache(maxsize=None)\ndef endless(key): ...\n\n@cache\ndef bare(): ...\n\n@lru_cache(maxsize=1)\ndef settings(): ...\n\n"
+        "@lru_cache(maxsize=1)\ndef probe(): ...\n\n@lru_cache(maxsize=8)\ndef bounded(key): ...\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "fresh.py").write_text("TTL = 5\n\n@lru_cache(maxsize=1)\ndef timed(): ...\n", encoding="utf-8")
+    (tmp_path / "resets.py").write_text("probe.cache_clear()\n", encoding="utf-8")
+    found = _cached_functions(tmp_path, min_files=1)
+    assert [one.message for one in _of_rule("unbounded", found)] == ["endless", "bare"]
+    assert _without_a_reset(found, _cleared_function_names(tmp_path, min_files=1)) == ["src/pyutilz/caches.py:8 settings"]

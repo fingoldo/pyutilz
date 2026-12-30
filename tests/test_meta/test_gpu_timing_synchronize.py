@@ -18,11 +18,14 @@ Static only -- no CUDA device, no cupy, no GPU of any kind is needed to run it.
 
 from __future__ import annotations
 
+import ast
 from pathlib import Path
 
 # py-ci-shared requires python>=3.9, so tests/conftest.py ignores this module on the 3.8 legs; on every other leg a
 # missing install fails collection instead of skipping the gate.
 from py_ci_shared import gpu_timing_sync
+from py_ci_shared._core import Finding, ParsedFile, nodes_of
+from py_ci_shared._core.gate_scan import findings_over
 
 import pyutilz
 
@@ -69,36 +72,29 @@ def time_backend(fn, make_inputs, *, n_iters=2, timer: Callable[[], float] = tim
     assert [(f.function, f.shape) for f in findings] == [("_run", "injected-callable-in-gpu-module")]
 
 
-def _null_stream_sync_calls(path: Path) -> list:
-    """``(line, source)`` of every ``<x>.Stream.null.synchronize()`` / ``<x>.null.synchronize()`` call in ``path``."""
-    import ast
-
-    tree = ast.parse(path.read_text(encoding="utf-8"))
-    out = []
-    for node in ast.walk(tree):
-        if (
-            isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Attribute)
-            and node.func.attr == "synchronize"
-            and isinstance(node.func.value, ast.Attribute)
-            and node.func.value.attr == "null"
-        ):
-            out.append((node.lineno, ast.unparse(node) if hasattr(ast, "unparse") else "null.synchronize()"))
-    return out
+def _null_stream_syncs_in(parsed: ParsedFile) -> list[Finding]:
+    """Every ``<x>.Stream.null.synchronize()`` / ``<x>.null.synchronize()`` call of one file."""
+    return [
+        Finding(parsed.rel, node.lineno, "null-stream-sync", ast.unparse(node))
+        for node in nodes_of(parsed.tree, ast.Call)
+        if isinstance(node.func, ast.Attribute)
+        and node.func.attr == "synchronize"
+        and isinstance(node.func.value, ast.Attribute)
+        and node.func.value.attr == "null"
+    ]
 
 
 def test_no_null_stream_only_sync_in_pyutilz() -> None:
     """The shared gate accepts ANY sync call, so it could not see that ``synchronize_gpu_if_available`` waited only on
     cupy's null stream (other streams, per-thread default streams and numba.cuda were timed at launch; audit
     2026-09-26 GEN-4). A null-stream wait is never a device barrier; use ``cupy.cuda.runtime.deviceSynchronize()``."""
-    offenders = [f"{p.relative_to(SRC_ROOT).as_posix()}:{line}: {src}" for p in sorted(PYUTILZ_DIR.rglob("*.py")) for line, src in _null_stream_sync_calls(p)]
-    assert offenders == [], "null-stream-only GPU sync (not a device barrier):\n" + "\n".join(offenders)
+    offenders = findings_over(PYUTILZ_DIR, _null_stream_syncs_in, min_files=150, allow_unparsed=False, use_git=None)
+    assert offenders == [], "null-stream-only GPU sync (not a device barrier):\n" + "\n".join(one.render() for one in offenders)
 
 
 def test_null_stream_checker_can_fail(tmp_path: Path) -> None:
-    path = tmp_path / "m.py"
-    path.write_text("import cupy as _cp\n\ndef f():\n    _cp.cuda.Stream.null.synchronize()\n", encoding="utf-8")
-    assert [line for line, _ in _null_stream_sync_calls(path)] == [4]
+    (tmp_path / "m.py").write_text("import cupy as _cp\n\ndef f():\n    _cp.cuda.Stream.null.synchronize()\n    _cp.cuda.runtime.deviceSynchronize()\n", encoding="utf-8")
+    assert [one.line for one in findings_over(tmp_path, _null_stream_syncs_in, min_files=1, allow_unparsed=False, use_git=None)] == [4]
 
 
 def test_the_timing_helper_is_a_device_barrier() -> None:

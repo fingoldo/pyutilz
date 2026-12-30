@@ -9,6 +9,9 @@ from __future__ import annotations
 import ast
 from pathlib import Path
 
+from py_ci_shared._core import Finding, ParsedFile, nodes_of, parse_file
+from py_ci_shared._core.gate_scan import findings_over
+
 REPO = Path(__file__).resolve().parents[2]
 SRC = REPO / "src" / "pyutilz"
 _IN_PIECES = frozenset({"iter_content", "iter_bytes", "iter_raw", "aiter_bytes", "aiter_raw", "copyfileobj", "decompressobj", "_read_capped", "read_chunked", "stream"})
@@ -27,20 +30,21 @@ _CUT = {
 }
 
 
-def _readers() -> set[tuple[str, str]]:
-    found = set()
-    for path in sorted(SRC.rglob("*.py")):
-        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8-sig"))):
-            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                continue
-            calls = {getattr(call.func, "attr", getattr(call.func, "id", None)) for call in ast.walk(node) if isinstance(call, ast.Call)}
-            if calls & _IN_PIECES:
-                found.add((path.relative_to(SRC).as_posix(), node.name))
-    return found
+def _readers_in(parsed: ParsedFile) -> list[Finding]:
+    """The functions of one file that read something in pieces."""
+    return [
+        Finding(parsed.rel, node.lineno, "reads-in-pieces", node.name)
+        for node in nodes_of(parsed.tree, ast.FunctionDef, ast.AsyncFunctionDef)
+        if any(getattr(call.func, "attr", getattr(call.func, "id", None)) in _IN_PIECES for call in nodes_of(node, ast.Call))
+    ]
+
+
+def _readers(root: Path, min_files: int) -> set[tuple[str, str]]:
+    return {(one.path, one.message) for one in findings_over(root, _readers_in, min_files=min_files, allow_unparsed=False, use_git=None)}
 
 
 def test_every_reader_in_pieces_has_a_test_with_a_cut_body():
-    found = _readers()
+    found = _readers(SRC, min_files=150)
     assert found, "no reader was found: the search is broken"
     assert found == set(_CUT), f"without a cut-body test: {sorted(found - set(_CUT))}; named but gone: {sorted(set(_CUT) - found)}"
 
@@ -50,5 +54,9 @@ def test_the_named_tests_exist():
     assert references
     for reference in references:
         path, name = reference.split("::")
-        nodes = ast.walk(ast.parse((REPO / path).read_text(encoding="utf-8-sig")))
-        assert name in {node.name for node in nodes if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))}, reference
+        assert name in {node.name for node in nodes_of(parse_file(REPO / path), ast.FunctionDef, ast.AsyncFunctionDef)}, reference
+
+
+def test_the_search_finds_a_function_that_reads_in_pieces(tmp_path):
+    (tmp_path / "body.py").write_text("def fetch(reply):\n    return b''.join(reply.iter_bytes())\n\ndef whole(reply):\n    return reply.read()\n", encoding="utf-8")
+    assert _readers(tmp_path, min_files=1) == {("body.py", "fetch")}

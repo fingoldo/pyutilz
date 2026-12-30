@@ -36,6 +36,8 @@ import re
 from pathlib import Path
 
 import pytest
+from py_ci_shared._core import Finding, ParsedFile, SourceError, parse_file
+from py_ci_shared._core.gate_scan import findings_over
 
 import pyutilz
 
@@ -94,34 +96,22 @@ def _has_removal_or_bound_evidence(src: str, name: str) -> bool:
     return bool(removal.search(src) or size_check.search(src))
 
 
-def _find_unbounded_dict_caches(root: Path) -> list[str]:
-    out: list[str] = []
-    for py in root.rglob("*.py"):
-        if "__pycache__" in py.parts:
-            continue
-        try:
-            src = py.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError):
-            continue
-        try:
-            tree = ast.parse(src)
-        except SyntaxError:
-            continue
-        rel = py.relative_to(_REPO_ROOT).as_posix()
-        for name, lineno in _module_level_dict_names(tree):
-            if not _has_insert_site(src, name):
-                continue
-            if _has_removal_or_bound_evidence(src, name):
-                continue
-            key = f"{rel}:{name}"
-            if key in _PERMITTED_UNBOUNDED_DICTS:
-                continue
-            out.append(f"{rel}:{lineno} {name}")
-    return out
+def _unbounded_dicts_in(parsed: ParsedFile) -> list[Finding]:
+    """The module-level dicts of one file that something is put into and nothing is taken out of."""
+    return [
+        Finding(parsed.rel, lineno, "unbounded-dict", name)
+        for name, lineno in _module_level_dict_names(parsed.tree)
+        if _has_insert_site(parsed.source, name) and not _has_removal_or_bound_evidence(parsed.source, name)
+    ]
+
+
+def _find_unbounded_dict_caches(root: Path, min_files: int) -> list[str]:
+    found = findings_over(root, _unbounded_dicts_in, min_files=min_files, allow_unparsed=False, use_git=None)
+    return [f"src/pyutilz/{one.path}:{one.line} {one.message}" for one in found if f"src/pyutilz/{one.path}:{one.message}" not in _PERMITTED_UNBOUNDED_DICTS]
 
 
 def test_no_unbounded_module_level_dict_caches():
-    found = _find_unbounded_dict_caches(_SRC_DIR)
+    found = _find_unbounded_dict_caches(_SRC_DIR, min_files=150)
     if found:
         pytest.fail(
             f"{len(found)} module-level dict/OrderedDict used as an insert-only cache with no "
@@ -146,8 +136,8 @@ def test_permitted_unbounded_dicts_still_exist():
             missing.append(f"{key} (file no longer exists)")
             continue
         try:
-            tree = ast.parse(py.read_text(encoding="utf-8"))
-        except (OSError, SyntaxError, UnicodeDecodeError):
+            tree = parse_file(py)
+        except SourceError:
             missing.append(f"{key} (file unreadable/unparsable)")
             continue
         names = {n for n, _ in _module_level_dict_names(tree)}
@@ -155,3 +145,11 @@ def test_permitted_unbounded_dicts_still_exist():
             missing.append(key)
     if missing:
         pytest.fail(f"_PERMITTED_UNBOUNDED_DICTS has entries for dict(s) that no longer exist -- clean up after rename/removal:\n  " + "\n  ".join(missing))
+
+
+def test_the_scan_finds_a_dict_that_only_grows(tmp_path):
+    (tmp_path / "caches.py").write_text(
+        "_grows = {}\n_bounded = OrderedDict()\n_table = {'a': 1}\n\ndef put(key, value):\n    _grows[key] = value\n    _bounded[key] = value\n    if len(_bounded) > 9:\n        _bounded.popitem()\n",
+        encoding="utf-8",
+    )
+    assert _find_unbounded_dict_caches(tmp_path, min_files=1) == ["src/pyutilz/caches.py:1 _grows"]

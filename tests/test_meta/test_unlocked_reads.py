@@ -11,9 +11,11 @@ from __future__ import annotations
 
 import ast
 from pathlib import Path
-from typing import List, Set
+from typing import Callable, List, Set
 
 import pytest
+from py_ci_shared._core import Finding, ParsedFile, nodes_of, walk
+from py_ci_shared._core.gate_scan import findings_over
 
 import pyutilz
 
@@ -29,9 +31,9 @@ def _is_lock(value: ast.AST) -> bool:
 def _under_lock(tree: ast.AST) -> Set[int]:
     """The ids of the nodes inside a ``with`` whose context is named like a lock."""
     out: Set[int] = set()
-    for node in ast.walk(tree):
-        if isinstance(node, (ast.With, ast.AsyncWith)) and any("lock" in ast.dump(item.context_expr).lower() for item in node.items):
-            out.update(id(sub) for stmt in node.body for sub in ast.walk(stmt))
+    for node in nodes_of(tree, ast.With, ast.AsyncWith):
+        if any("lock" in ast.dump(item.context_expr).lower() for item in node.items):
+            out.update(id(sub) for stmt in node.body for sub in walk(stmt))
     return out
 
 
@@ -40,18 +42,16 @@ def find_torn_reads(tree: ast.Module) -> List[int]:
     if not any(isinstance(node, (ast.Assign, ast.AnnAssign)) and node.value is not None and _is_lock(node.value) for node in tree.body):
         return []
     locked = _under_lock(tree)
-    functions = [node for node in ast.walk(tree) if isinstance(node, FUNCTIONS)]
+    functions = nodes_of(tree, *FUNCTIONS)
     together: List[Set[str]] = []
     for function in functions:
-        declared = {name for node in ast.walk(function) if isinstance(node, ast.Global) for name in node.names}
-        written = {
-            node.id for node in ast.walk(function) if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store) and node.id in declared and id(node) in locked
-        }
+        declared = {name for node in nodes_of(function, ast.Global) for name in node.names}
+        written = {node.id for node in nodes_of(function, ast.Name) if isinstance(node.ctx, ast.Store) and node.id in declared and id(node) in locked}
         if len(written) > 1:
             together.append(written)
     found = []
     for function in functions:
-        reads = [node for node in ast.walk(function) if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load) and id(node) not in locked]
+        reads = [node for node in nodes_of(function, ast.Name) if isinstance(node.ctx, ast.Load) and id(node) not in locked]
         for group in together:
             seen = [node for node in reads if node.id in group]
             if len({node.id for node in seen}) > 1:
@@ -68,36 +68,43 @@ def _index(node: ast.Subscript) -> str:
 def find_test_then_read(tree: ast.Module) -> List[int]:
     """Lines of ``if key in d`` whose body reads ``d[key]`` without a lock, where the module also removes from ``d``."""
     shrinking: Set[str] = set()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in ("pop", "popitem", "clear"):
-            shrinking.add(ast.dump(node.func.value))
-        elif isinstance(node, ast.Delete):
+    for node in nodes_of(tree, ast.Call, ast.Delete):
+        if isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Attribute) and node.func.attr in ("pop", "popitem", "clear"):
+                shrinking.add(ast.dump(node.func.value))
+        else:
             shrinking.update(ast.dump(target.value) for target in node.targets if isinstance(target, ast.Subscript))
     locked = _under_lock(tree)
     found = []
-    for node in ast.walk(tree):
-        if not (isinstance(node, ast.If) and isinstance(node.test, ast.Compare) and len(node.test.ops) == 1 and isinstance(node.test.ops[0], ast.In)):
+    for node in nodes_of(tree, ast.If):
+        if not (isinstance(node.test, ast.Compare) and len(node.test.ops) == 1 and isinstance(node.test.ops[0], ast.In)):
             continue
         key, container = ast.dump(node.test.left), ast.dump(node.test.comparators[0])
         if container not in shrinking or id(node) in locked:
             continue
         for stmt in node.body:
             if any(
-                isinstance(sub, ast.Subscript) and isinstance(sub.ctx, ast.Load) and id(sub) not in locked and ast.dump(sub.value) == container and _index(sub) == key
-                for sub in ast.walk(stmt)
+                isinstance(sub.ctx, ast.Load) and id(sub) not in locked and ast.dump(sub.value) == container and _index(sub) == key
+                for sub in nodes_of(stmt, ast.Subscript)
             ):
                 found.append(node.lineno)
                 break
     return sorted(set(found))
 
 
+def _unlocked_reads(root: Path, finder: Callable[[ast.Module], List[int]], min_files: int) -> List[str]:
+    """What *finder* says of the files below *root*, without the lines that carry the marker."""
+
+    def reads_in(parsed: ParsedFile) -> List[Finding]:
+        lines = parsed.lines
+        return [Finding(parsed.rel, line, "unlocked-read", lines[line - 1].strip()) for line in finder(parsed.tree) if MARKER not in lines[line - 1]]
+
+    return [f"{one.path}:{one.line}  {one.message}" for one in findings_over(root, reads_in, min_files=min_files, allow_unparsed=False, use_git=None)]
+
+
 @pytest.mark.parametrize("finder", [find_torn_reads, find_test_then_read], ids=["torn-read", "test-then-read"])
 def test_no_unlocked_read(finder):
-    found = []
-    for path in sorted(SRC.rglob("*.py")):
-        text = path.read_text(encoding="utf-8")
-        lines = text.splitlines()
-        found += [f"{path.relative_to(SRC).as_posix()}:{line}  {lines[line - 1].strip()}" for line in finder(ast.parse(text)) if MARKER not in lines[line - 1]]
+    found = _unlocked_reads(SRC, finder, min_files=150)
     assert not found, "\n".join(found)
 
 
@@ -138,3 +145,11 @@ def get_locked(key):
 def test_the_finders_report_the_unlocked_function_and_not_its_locked_twin():
     assert find_torn_reads(ast.parse(TORN)) == [13]
     assert find_test_then_read(ast.parse(TEST_THEN_READ)) == [6]
+
+
+def test_the_scan_shows_the_place_and_passes_over_a_marked_line(tmp_path):
+    (tmp_path / "torn.py").write_text(TORN, encoding="utf-8")
+    (tmp_path / "cached.py").write_text(TEST_THEN_READ, encoding="utf-8")
+    (tmp_path / "marked.py").write_text(TEST_THEN_READ.replace("if key in cache:", f"if key in cache:  {MARKER} one thread", 1), encoding="utf-8")
+    assert _unlocked_reads(tmp_path, find_torn_reads, min_files=3) == ["torn.py:13  return _pool, _dsn"]
+    assert _unlocked_reads(tmp_path, find_test_then_read, min_files=3) == ["cached.py:6  if key in cache:"]

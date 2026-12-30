@@ -36,108 +36,63 @@ import ast
 from pathlib import Path
 
 import pytest
+from py_ci_shared._core import Finding, ParsedFile, nodes_of
+from py_ci_shared._core.gate_scan import findings_over
 
 import pyutilz
 
-_REPO_ROOT = Path(pyutilz.__file__).resolve().parents[2]
 _SRC_DIR = Path(pyutilz.__file__).resolve().parent
 
 
-def _set_parents(tree: ast.Module) -> None:
-    for node in ast.walk(tree):
-        for child in ast.iter_child_nodes(node):
-            child.parent = node  # type: ignore[attr-defined]
-
-
-def _has_close_call_on_name(fn: ast.AST) -> bool:
-    for sub in ast.walk(fn):
-        if isinstance(sub, ast.Call) and isinstance(sub.func, ast.Attribute) and sub.func.attr == "close" and isinstance(sub.func.value, ast.Name):
-            return True
-    return False
+def _close_calls(node: ast.AST) -> list[ast.expr]:
+    """What ``.close()`` is called on anywhere below *node*."""
+    return [call.func.value for call in nodes_of(node, ast.Call) if isinstance(call.func, ast.Attribute) and call.func.attr == "close"]
 
 
 def _module_scope_findings(tree: ast.Module, rel: str) -> list[str]:
-    module_close_names: set[str] = set()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "close":
-            recv = node.func.value
-            if isinstance(recv, ast.Name):
-                module_close_names.add(recv.id)
+    module_close_names = {recv.id for recv in _close_calls(tree) if isinstance(recv, ast.Name)}
 
     out: list[str] = []
-    for fn in ast.walk(tree):
-        if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            continue
-        globals_here: set[str] = set()
-        for stmt in ast.walk(fn):
-            if isinstance(stmt, ast.Global):
-                globals_here.update(stmt.names)
+    for fn in nodes_of(tree, ast.FunctionDef, ast.AsyncFunctionDef):
+        globals_here = {name for stmt in nodes_of(fn, ast.Global) for name in stmt.names}
         relevant = globals_here & module_close_names
-        if not relevant:
+        if not relevant or any(isinstance(recv, ast.Name) for recv in _close_calls(fn)):
             continue
-        for stmt in ast.walk(fn):
-            if not (isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name)):
-                continue
-            name = stmt.targets[0].id
-            if name not in relevant or not isinstance(stmt.value, ast.Call):
-                continue
-            if not _has_close_call_on_name(fn):
-                out.append(f"{rel}:{stmt.lineno} global {name}")
+        for stmt in nodes_of(fn, ast.Assign):
+            if len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name) and stmt.targets[0].id in relevant and isinstance(stmt.value, ast.Call):
+                out.append(f"{rel}:{stmt.lineno} global {stmt.targets[0].id}")
     return out
 
 
 def _class_scope_findings(tree: ast.Module, rel: str) -> list[str]:
     out: list[str] = []
-    for cls in ast.walk(tree):
-        if not isinstance(cls, ast.ClassDef):
-            continue
-        close_attrs: set[str] = set()
-        for node in ast.walk(cls):
-            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "close":
-                recv = node.func.value
-                if isinstance(recv, ast.Attribute) and isinstance(recv.value, ast.Name) and recv.value.id == "self":
-                    close_attrs.add(recv.attr)
+    for cls in nodes_of(tree, ast.ClassDef):
+        close_attrs = {recv.attr for recv in _close_calls(cls) if isinstance(recv, ast.Attribute) and isinstance(recv.value, ast.Name) and recv.value.id == "self"}
         if not close_attrs:
             continue
         for method in cls.body:
-            if not isinstance(method, (ast.FunctionDef, ast.AsyncFunctionDef)) or method.name in ("__init__", "__new__"):
+            if not isinstance(method, (ast.FunctionDef, ast.AsyncFunctionDef)) or method.name in ("__init__", "__new__") or _close_calls(method):
                 continue
-            for stmt in ast.walk(method):
-                if not (isinstance(stmt, ast.Assign) and len(stmt.targets) == 1):
+            for stmt in nodes_of(method, ast.Assign):
+                if len(stmt.targets) != 1 or not isinstance(stmt.value, ast.Call):
                     continue
                 t = stmt.targets[0]
-                if not (isinstance(t, ast.Attribute) and isinstance(t.value, ast.Name) and t.value.id == "self" and t.attr in close_attrs):
-                    continue
-                if not isinstance(stmt.value, ast.Call):
-                    continue
-                has_close = any(isinstance(sub, ast.Call) and isinstance(sub.func, ast.Attribute) and sub.func.attr == "close" for sub in ast.walk(method))
-                if not has_close:
+                if isinstance(t, ast.Attribute) and isinstance(t.value, ast.Name) and t.value.id == "self" and t.attr in close_attrs:
                     out.append(f"{rel}:{stmt.lineno} {cls.name}.self.{t.attr}")
     return out
 
 
-def _find_leaked_reassignments(root: Path) -> list[str]:
-    out: list[str] = []
-    for py in root.rglob("*.py"):
-        if "__pycache__" in py.parts:
-            continue
-        try:
-            src = py.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError):
-            continue
-        try:
-            tree = ast.parse(src)
-        except SyntaxError:
-            continue
-        _set_parents(tree)
-        rel = py.relative_to(_REPO_ROOT).as_posix()
-        out.extend(_module_scope_findings(tree, rel))
-        out.extend(_class_scope_findings(tree, rel))
-    return out
+def _leaked_reassignments_in(parsed: ParsedFile) -> list[Finding]:
+    rel = f"src/pyutilz/{parsed.rel}"
+    return [Finding(parsed.rel, 1, "leaked-resource", text) for text in _module_scope_findings(parsed.tree, rel) + _class_scope_findings(parsed.tree, rel)]
+
+
+def _find_leaked_reassignments(root: Path, min_files: int) -> list[str]:
+    return [one.message for one in findings_over(root, _leaked_reassignments_in, min_files=min_files, allow_unparsed=False, use_git=None)]
 
 
 def test_no_resource_reassignment_without_close():
-    found = _find_leaked_reassignments(_SRC_DIR)
+    found = _find_leaked_reassignments(_SRC_DIR, min_files=150)
     if found:
         pytest.fail(
             f"{len(found)} resource-holding global/self.attr reassigned to a fresh constructed "
@@ -147,3 +102,35 @@ def test_no_resource_reassignment_without_close():
             f"web.init_vars()'s old_sess.close() / database.redislib.rconnect()'s "
             f"old_rc.close()):\n  " + "\n  ".join(found)
         )
+
+
+def test_the_scan_finds_a_replacement_that_closes_nothing(tmp_path):
+    source = """
+def rotate():
+    global session
+    session = Session()
+
+def careful():
+    global session
+    old = session
+    session = Session()
+    old.close()
+
+def stop():
+    session.close()
+
+class Pool:
+    def __init__(self):
+        self.client = Client()
+
+    def renew(self):
+        self.client = Client()
+
+    def forget(self):
+        self.client = None
+
+    def close(self):
+        self.client.close()
+"""
+    (tmp_path / "pool.py").write_text(source, encoding="utf-8")
+    assert _find_leaked_reassignments(tmp_path, min_files=1) == ["src/pyutilz/pool.py:4 global session", "src/pyutilz/pool.py:20 Pool.self.client"]
