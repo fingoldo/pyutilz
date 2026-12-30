@@ -26,8 +26,7 @@ Mechanism: AST-walk every ``.py`` file for ``ast.Call`` nodes shaped ``<logger>.
 where ``<logger>`` is a bare name or attribute access ending in ``logger``/``log``/``_logger``
 (filters out unrelated ``.exception()`` methods on other objects, e.g.
 ``concurrent.futures.Future.exception()`` / tenacity's ``RetryCallState.outcome.exception()``,
-which produced a false positive during design). For each match, walk up the PARENT chain (built
-via a preliminary ``ast.iter_child_nodes`` pass) until hitting either an ``ast.ExceptHandler``
+which produced a false positive during design). For each match, walk up the PARENT chain until hitting either an ``ast.ExceptHandler``
 (pass) or a ``FunctionDef``/``AsyncFunctionDef``/``Module`` boundary with no ``ExceptHandler`` in
 between (fail) -- a lexically nested function called asynchronously (a thread-pool submission, a
 callback, a scheduled task) is exactly the shape that produces a stale/empty ``sys.exc_info()``.
@@ -39,10 +38,11 @@ import ast
 from pathlib import Path
 
 import pytest
+from py_ci_shared._core import Finding, ParsedFile, nodes_of, parent_of
+from py_ci_shared._core.gate_scan import findings_over
 
 import pyutilz
 
-_REPO_ROOT = Path(pyutilz.__file__).resolve().parents[2]
 _SRC_DIR = Path(pyutilz.__file__).resolve().parent
 
 _LOGGER_NAMES = {"logger", "log", "_logger"}
@@ -56,50 +56,31 @@ def _is_logger_receiver(value: ast.expr) -> bool:
     return False
 
 
-def _set_parents(tree: ast.Module) -> None:
-    for node in ast.walk(tree):
-        for child in ast.iter_child_nodes(node):
-            child.parent = node  # type: ignore[attr-defined]
-
-
-def _has_enclosing_handler(node: ast.AST) -> bool:
-    cur: object = node
+def _has_enclosing_handler(tree: ast.Module, node: ast.AST) -> bool:
+    cur: "ast.AST | None" = node
     while cur is not None:
         if isinstance(cur, ast.ExceptHandler):
             return True
         if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Module)):
             return False
-        cur = getattr(cur, "parent", None)
+        cur = parent_of(tree, cur)
     return False
 
 
-def _find_exception_calls_outside_handlers(root: Path) -> list[str]:
-    out: list[str] = []
-    for py in root.rglob("*.py"):
-        if "__pycache__" in py.parts:
-            continue
-        try:
-            src = py.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError):
-            continue
-        try:
-            tree = ast.parse(src)
-        except SyntaxError:
-            continue
-        _set_parents(tree)
-        rel = py.relative_to(_REPO_ROOT).as_posix()
-        for node in ast.walk(tree):
-            if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "exception"):
-                continue
-            if not _is_logger_receiver(node.func.value):
-                continue
-            if not _has_enclosing_handler(node):
-                out.append(f"{rel}:{node.lineno}")
-    return out
+def _exception_calls_outside_handlers_in(parsed: ParsedFile) -> list[Finding]:
+    return [
+        Finding(parsed.rel, node.lineno, "exception-outside-handler", f"src/pyutilz/{parsed.rel}:{node.lineno}")
+        for node in nodes_of(parsed.tree, ast.Call)
+        if isinstance(node.func, ast.Attribute) and node.func.attr == "exception" and _is_logger_receiver(node.func.value) and not _has_enclosing_handler(parsed.tree, node)
+    ]
+
+
+def _find_exception_calls_outside_handlers(root: Path, min_files: int) -> list[str]:
+    return [one.message for one in findings_over(root, _exception_calls_outside_handlers_in, min_files=min_files, allow_unparsed=False, use_git=None)]
 
 
 def test_no_logger_exception_calls_outside_an_active_handler():
-    found = _find_exception_calls_outside_handlers(_SRC_DIR)
+    found = _find_exception_calls_outside_handlers(_SRC_DIR, min_files=150)
     if found:
         pytest.fail(
             f"{len(found)} logger.exception() call(s) with no enclosing except handler in the "
@@ -111,3 +92,11 @@ def test_no_logger_exception_calls_outside_an_active_handler():
             f"except block, or capture the exception object explicitly (`except Exception as e:`) "
             f"and pass it to the deferred callback so it can log with `exc_info=e`:\n  " + "\n  ".join(found)
         )
+
+
+def test_the_scan_finds_a_call_without_an_active_handler(tmp_path):
+    (tmp_path / "beat.py").write_text(
+        "try:\n    beat()\nexcept OSError:\n    logger.exception('in the handler')\n    def later():\n        self._logger.exception('its traceback is gone')\nfuture.exception()\n",
+        encoding="utf-8",
+    )
+    assert _find_exception_calls_outside_handlers(tmp_path, min_files=1) == ["src/pyutilz/beat.py:6"]

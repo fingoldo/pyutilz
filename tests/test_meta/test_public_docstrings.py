@@ -21,6 +21,8 @@ import sys
 from pathlib import Path
 
 import pytest
+from py_ci_shared._core import Finding, ParsedFile
+from py_ci_shared._core.gate_scan import findings_over
 
 import pyutilz
 
@@ -28,9 +30,6 @@ PYUTILZ_DIR = Path(pyutilz.__file__).resolve().parent
 _BASELINE_PATH = Path(__file__).resolve().parent / "_docstring_baseline.json"
 
 _EXEMPT_FILES = {"version.py", "__init__.py", "__main__.py"}
-_EXEMPT_PATH_FRAGMENTS = ("__pycache__", "tests")
-
-
 def _refresh_requested() -> bool:
     return "--refresh-docstring-baseline" in sys.argv
 
@@ -42,39 +41,19 @@ def _has_docstring(node) -> bool:
     return isinstance(first, ast.Expr) and isinstance(first.value, ast.Constant) and isinstance(first.value.value, str)
 
 
-def _public_top_level_nodes(path: Path):
-    try:
-        src = path.read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError):
-        return
-    try:
-        tree = ast.parse(src)
-    except SyntaxError:
-        return
-    for node in tree.body:
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            if not node.name.startswith("_"):
-                yield node
+def _undocumented_in(parsed: ParsedFile) -> list[Finding]:
+    if parsed.path.name in _EXEMPT_FILES:
+        return []
+    public = [node for node in parsed.tree.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and not node.name.startswith("_")]
+    return [Finding(parsed.rel, node.lineno, "undocumented", f"{parsed.rel}::{node.name}") for node in public if not _has_docstring(node)]
 
 
-def _build_missing_set() -> set[str]:
-    bare: set[str] = set()
-    for py in PYUTILZ_DIR.rglob("*.py"):
-        if py.name in _EXEMPT_FILES:
-            continue
-        if any(frag in py.parts for frag in _EXEMPT_PATH_FRAGMENTS):
-            continue
-        if py.name.endswith(".py.old"):
-            continue
-        rel = py.relative_to(PYUTILZ_DIR).as_posix()
-        for node in _public_top_level_nodes(py):
-            if not _has_docstring(node):
-                bare.add(f"{rel}::{node.name}")
-    return bare
+def _build_missing_set(root: Path, min_files: int) -> set[str]:
+    return {one.message for one in findings_over(root, _undocumented_in, min_files=min_files, allow_unparsed=False, use_git=None)}
 
 
 def test_no_new_undocumented_public_symbols():
-    current = _build_missing_set()
+    current = _build_missing_set(PYUTILZ_DIR, min_files=150)
 
     if _refresh_requested() or not _BASELINE_PATH.exists():
         _BASELINE_PATH.write_text(
@@ -106,3 +85,10 @@ def test_no_new_undocumented_public_symbols():
             + "\n  ".join(new[:30])
             + (f"\n  ... and {len(new) - 30} more" if len(new) > 30 else "")
         )
+
+
+def test_the_scan_finds_a_public_symbol_that_lacks_it(tmp_path):
+    source = "def told():\n    'It tells.'\ndef silent(): ...\nclass Silent: ...\ndef _private(): ...\n"
+    for name in ("api.py", "__init__.py"):
+        (tmp_path / name).write_text(source, encoding="utf-8")
+    assert _build_missing_set(tmp_path, min_files=1) == {"api.py::silent", "api.py::Silent"}

@@ -37,8 +37,11 @@ from __future__ import annotations
 
 import ast
 from pathlib import Path
+from typing import Callable
 
 import pytest
+from py_ci_shared._core import Finding, ParsedFile, nodes_of
+from py_ci_shared._core.gate_scan import findings_over
 
 import pyutilz
 
@@ -65,9 +68,7 @@ def _calls_to_open(tree: ast.AST):
     the builtin, where the default encoding falls back to
     ``locale.getpreferredencoding()``.
     """
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.Call):
-            continue
+    for node in nodes_of(tree, ast.Call):
         func = node.func
         if isinstance(func, ast.Name) and func.id == "open":
             yield node
@@ -104,9 +105,7 @@ def _calls_to_read_text_or_write_text(tree: ast.AST):
     Unlike bare ``.open(...)``, these two method names have no common meaning outside
     ``pathlib.Path`` in this codebase, so the receiver expression isn't restricted.
     """
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.Call):
-            continue
+    for node in nodes_of(tree, ast.Call):
         func = node.func
         if isinstance(func, ast.Attribute) and func.attr in ("read_text", "write_text"):
             yield node
@@ -125,50 +124,41 @@ def _calls_to_configparser_read(tree: ast.AST):
     from a ``ConfigParser(...)``/``RawConfigParser(...)`` construction earlier in the same file.
     """
     configparser_names: set[str] = set()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+    for node in nodes_of(tree, ast.Assign):
+        if len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
             if _is_configparser_construction(node.value):
                 configparser_names.add(node.targets[0].id)
     if not configparser_names:
         return
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.Call):
-            continue
+    for node in nodes_of(tree, ast.Call):
         func = node.func
         if isinstance(func, ast.Attribute) and func.attr == "read" and isinstance(func.value, ast.Name) and func.value.id in configparser_names:
             yield node
 
 
-def test_every_open_call_specifies_encoding_or_binary_mode():
-    bad: list[str] = []
-    audited = 0
-    for py in PYUTILZ_DIR.rglob("*.py"):
-        if "__pycache__" in py.parts:
-            continue
-        if py.name.endswith(".py.old"):
-            continue
-        rel = py.relative_to(PYUTILZ_DIR).as_posix()
-        if rel in _EXEMPT_FILES:
-            continue
-        try:
-            src = py.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError):
-            continue
-        try:
-            tree = ast.parse(src)
-        except SyntaxError:
-            continue
-        for call in _calls_to_open(tree):
-            audited += 1
-            if _is_binary_mode(call):
-                continue
-            if _has_encoding_kwarg(call):
-                continue
-            entry = f"{rel}:{call.lineno}"
-            if entry in _USER_DEFERRED_CALLS:
-                continue
-            bad.append(entry)
+def _audited(parsed: ParsedFile, call: ast.Call, shown: str, fine: bool) -> Finding:
+    """What the scan says of one call: rule ``fine`` or ``no-encoding``, and the place as the failure shows it."""
+    return Finding(parsed.rel, call.lineno, "fine" if fine else "no-encoding", f"{parsed.rel}:{call.lineno}{shown}")
 
+
+def _open_calls_in(parsed: ParsedFile) -> list[Finding]:
+    return [_audited(parsed, call, "", _is_binary_mode(call) or _has_encoding_kwarg(call)) for call in _calls_to_open(parsed.tree)]
+
+
+def _path_and_configparser_calls_in(parsed: ParsedFile) -> list[Finding]:
+    found = [_audited(parsed, call, f" .{call.func.attr}(...)", _has_encoding_kwarg(call)) for call in _calls_to_read_text_or_write_text(parsed.tree)]
+    return found + [_audited(parsed, call, " ConfigParser.read(...)", _has_encoding_kwarg(call)) for call in _calls_to_configparser_read(parsed.tree)]
+
+
+def _audit(root: Path, calls_in: Callable[[ParsedFile], list[Finding]], min_files: int) -> tuple[int, list[str]]:
+    """How many calls there are, and the places of those that leave the encoding to the locale."""
+    found = findings_over(root, calls_in, min_files=min_files, allow_unparsed=False, use_git=None)
+    bad = {one.message for one in found if one.rule == "no-encoding" and one.path not in _EXEMPT_FILES and one.message not in _USER_DEFERRED_CALLS}
+    return len(found), sorted(bad)
+
+
+def test_every_open_call_specifies_encoding_or_binary_mode():
+    audited, bad = _audit(PYUTILZ_DIR, _open_calls_in, min_files=150)
     assert audited > 5, f"only {audited} open(...) calls audited — AST walk broken?"
     if bad:
         pytest.fail(
@@ -178,9 +168,7 @@ def test_every_open_call_specifies_encoding_or_binary_mode():
             f"UnicodeDecodeError will happen on any non-ASCII file. "
             f'Either add ``encoding="utf-8"`` (or other appropriate '
             f'encoding), OR use ``"rb"``/``"wb"`` mode for bytes. '
-            f"Whitelist via _EXEMPT_FILES if intentional:\n  "
-            + "\n  ".join(sorted(set(bad))[:30])
-            + (f"\n  ... and {len(set(bad)) - 30} more" if len(set(bad)) > 30 else "")
+            f"Whitelist via _EXEMPT_FILES if intentional:\n  " + "\n  ".join(bad[:30]) + (f"\n  ... and {len(bad) - 30} more" if len(bad) > 30 else "")
         )
 
 
@@ -188,46 +176,22 @@ def test_every_read_text_write_text_and_configparser_read_specifies_encoding():
     """Extended (2026-07-21 audit round 2 meta-test review): the same locale-dependent-text-I/O
     bug class as the open()-scanner above, for Path.read_text()/write_text() and
     ConfigParser.read() -- see the module docstring for the exact shapes covered."""
-    bad: list[str] = []
-    audited = 0
-    for py in PYUTILZ_DIR.rglob("*.py"):
-        if "__pycache__" in py.parts:
-            continue
-        if py.name.endswith(".py.old"):
-            continue
-        rel = py.relative_to(PYUTILZ_DIR).as_posix()
-        if rel in _EXEMPT_FILES:
-            continue
-        try:
-            src = py.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError):
-            continue
-        try:
-            tree = ast.parse(src)
-        except SyntaxError:
-            continue
-        for call in _calls_to_read_text_or_write_text(tree):
-            audited += 1
-            if _has_encoding_kwarg(call):
-                continue
-            entry = f"{rel}:{call.lineno} .{call.func.attr}(...)"  # type: ignore[attr-defined]
-            if entry in _USER_DEFERRED_CALLS:
-                continue
-            bad.append(entry)
-        for call in _calls_to_configparser_read(tree):
-            audited += 1
-            if _has_encoding_kwarg(call):
-                continue
-            entry = f"{rel}:{call.lineno} ConfigParser.read(...)"
-            if entry in _USER_DEFERRED_CALLS:
-                continue
-            bad.append(entry)
-
+    _, bad = _audit(PYUTILZ_DIR, _path_and_configparser_calls_in, min_files=150)
     if bad:
         pytest.fail(
             f"{len(bad)} Path.read_text()/write_text() or ConfigParser.read() call(s) in "
             f"pyutilz production code don't specify encoding=. Same Windows cp1251/cp1252 "
             f'UnicodeDecodeError risk as bare open() -- add encoding="utf-8" (see '
             f"text.strings.configfiles.read_config_file's fix). Whitelist via "
-            f"_EXEMPT_FILES/_USER_DEFERRED_CALLS if intentional:\n  " + "\n  ".join(sorted(set(bad))[:30]) + (f"\n  ... and {len(set(bad)) - 30} more" if len(set(bad)) > 30 else "")
+            f"_EXEMPT_FILES/_USER_DEFERRED_CALLS if intentional:\n  " + "\n  ".join(bad[:30]) + (f"\n  ... and {len(bad) - 30} more" if len(bad) > 30 else "")
         )
+
+
+def test_the_scans_find_a_call_that_leaves_the_encoding_to_the_locale(tmp_path):
+    (tmp_path / "files.py").write_text(
+        "open(p)\nopen(p, 'rb')\nopen(p, 'w', encoding='utf-8')\nimage.open(p)\np.read_text()\np.write_text(t, encoding='utf-8')\n"
+        "config = configparser.ConfigParser()\nconfig.read(p)\nsocket.read(p)\n",
+        encoding="utf-8",
+    )
+    assert _audit(tmp_path, _open_calls_in, min_files=1) == (3, ["files.py:1"])
+    assert _audit(tmp_path, _path_and_configparser_calls_in, min_files=1) == (3, ["files.py:5 .read_text(...)", "files.py:8 ConfigParser.read(...)"])

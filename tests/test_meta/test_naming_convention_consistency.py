@@ -45,10 +45,11 @@ import sys
 from pathlib import Path
 
 import pytest
+from py_ci_shared._core import Finding, ParsedFile
+from py_ci_shared._core.gate_scan import findings_over
 
 import pyutilz
 
-_REPO_ROOT = Path(pyutilz.__file__).resolve().parents[2]
 _SRC_DIR = Path(pyutilz.__file__).resolve().parent
 _BASELINE_PATH = Path(__file__).resolve().parent / "_naming_convention_baseline.json"
 
@@ -69,32 +70,19 @@ def _refresh_requested() -> bool:
     return "--refresh-naming-convention-baseline" in sys.argv
 
 
-def _build_findings() -> set[str]:
-    out: set[str] = set()
-    for py in _SRC_DIR.rglob("*.py"):
-        if "__pycache__" in py.parts:
-            continue
-        try:
-            src = py.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError):
-            continue
-        try:
-            tree = ast.parse(src)
-        except SyntaxError:
-            continue
-        rel = py.relative_to(_REPO_ROOT).as_posix()
-        names = [node.name for node in tree.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and not node.name.startswith("_")]
-        if not names:
-            continue
-        matching = [n for n in names if _SNAKE_CASE_RE.match(n)]
-        nonmatching = [n for n in names if not _SNAKE_CASE_RE.match(n)]
-        if matching and nonmatching:
-            out.update(f"{rel} {n}" for n in nonmatching)
-    return out
+def _odd_names_in(parsed: ParsedFile) -> list[Finding]:
+    """The public functions of one file that are not in snake_case, when another one is."""
+    public = [node for node in parsed.tree.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and not node.name.startswith("_")]
+    odd = [node for node in public if not _SNAKE_CASE_RE.match(node.name)]
+    return [Finding(parsed.rel, node.lineno, "naming", f"src/pyutilz/{parsed.rel} {node.name}") for node in odd] if len(odd) < len(public) else []
+
+
+def _build_findings(root: Path, min_files: int) -> set[str]:
+    return {one.message for one in findings_over(root, _odd_names_in, min_files=min_files, allow_unparsed=False, use_git=None)}
 
 
 def test_no_new_naming_convention_inconsistency():
-    current = _build_findings()
+    current = _build_findings(_SRC_DIR, min_files=150)
 
     if _refresh_requested() or not _BASELINE_PATH.exists():
         _BASELINE_PATH.write_text(jsonlib.dumps(sorted(current), indent=True), encoding="utf-8")
@@ -122,3 +110,9 @@ def test_no_new_naming_convention_inconsistency():
             + "\n  ".join(new[:30])
             + (f"\n  ... and {len(new) - 30} more" if len(new) > 30 else "")
         )
+
+
+def test_the_scan_finds_a_name_that_differs_from_its_siblings(tmp_path):
+    (tmp_path / "mixed.py").write_text("def read_table(): ...\ndef ReadTable(): ...\ndef _Private(): ...\n", encoding="utf-8")
+    (tmp_path / "old_style.py").write_text("def ReadTable(): ...\n", encoding="utf-8")
+    assert _build_findings(tmp_path, min_files=1) == {"src/pyutilz/mixed.py ReadTable"}

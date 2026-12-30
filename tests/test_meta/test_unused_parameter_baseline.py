@@ -33,6 +33,7 @@ from pathlib import Path
 from typing import Optional
 
 import pytest
+from py_ci_shared._core import SourceError, child_nodes, parse_file
 
 import pyutilz
 
@@ -48,14 +49,14 @@ def _enclosing_functions(path: Path) -> dict[tuple[int, int], str]:
     the owner is what makes the baseline survive reformatting.
     """
     try:
-        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-    except (OSError, SyntaxError, UnicodeDecodeError):
+        tree = parse_file(path)
+    except SourceError:
         return {}
 
     out: dict[tuple[int, int], str] = {}
 
     def walk(node: ast.AST, prefix: str) -> None:
-        for child in ast.iter_child_nodes(node):
+        for child in child_nodes(node):
             if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 qualified = f"{prefix}.{child.name}" if prefix else child.name
                 a = child.args

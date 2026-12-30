@@ -13,38 +13,31 @@ from __future__ import annotations
 import ast
 from pathlib import Path
 
+from py_ci_shared._core import Finding, ParsedFile, nodes_of, parent_of, parse_text
+from py_ci_shared._core.gate_scan import findings_over
+
 _SRC = Path(__file__).resolve().parents[2] / "src" / "pyutilz"
 
 
 def _mentions(node: ast.AST, needle: str) -> bool:
     """True if *needle* appears as a name, attribute or string anywhere under *node*."""
-    for sub in ast.walk(node):
-        if (isinstance(sub, ast.Name) and sub.id == needle) or (isinstance(sub, ast.Attribute) and sub.attr == needle):
-            return True
-        if isinstance(sub, ast.Constant) and sub.value == needle:
-            return True
-    return False
+    return any(needle in (getattr(sub, "id", None), getattr(sub, "attr", None), getattr(sub, "value", None)) for sub in nodes_of(node, ast.Name, ast.Attribute, ast.Constant))
 
 
-def _violations(src: str) -> "list[tuple[int, str]]":
-    """``(line, what)`` for each 3.8-unsafe ``ast.unparse`` call or ``Subscript.slice`` read in *src*."""
-    if "unparse" not in src and "slice" not in src:
-        return []  # both rules need an attribute of one of these two names, so the parse and the parent map are skipped
-    tree = ast.parse(src)
-    parents: "dict[ast.AST, ast.AST]" = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
+def _violations(tree: ast.Module) -> "list[tuple[int, str]]":
+    """``(line, what)`` for each 3.8-unsafe ``ast.unparse`` call or ``Subscript.slice`` read in the module."""
 
     def enclosing(node: ast.AST, kinds: tuple) -> "list[ast.AST]":
         chain = []
-        while node in parents:
-            node = parents[node]
-            if isinstance(node, kinds):
-                chain.append(node)
+        above = parent_of(tree, node)
+        while above is not None:
+            if isinstance(above, kinds):
+                chain.append(above)
+            above = parent_of(tree, above)
         return chain
 
     found = []
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.Attribute):
-            continue
+    for node in nodes_of(tree, ast.Attribute):
         if node.attr == "unparse" and isinstance(node.value, ast.Name) and node.value.id == "ast":
             # Guarded when an enclosing conditional tests hasattr(ast, "unparse").
             tests = [n.test for n in enclosing(node, (ast.If, ast.IfExp))]
@@ -55,7 +48,11 @@ def _violations(src: str) -> "list[tuple[int, str]]":
             funcs = enclosing(node, (ast.FunctionDef, ast.AsyncFunctionDef))
             if not (funcs and _mentions(funcs[0], "Index")):
                 found.append((node.lineno, ".slice"))
-    return sorted(found)  # ast.walk is breadth-first, not source order
+    return sorted(found)  # the walk is breadth-first, not source order
+
+
+def _unsafe_uses_in(parsed: ParsedFile) -> "list[Finding]":
+    return [Finding(parsed.rel, line, "py38-ast", f"{parsed.rel}:{line} {what}") for line, what in _violations(parsed.tree)]
 
 
 def test_the_check_tells_guarded_from_unguarded():
@@ -77,14 +74,12 @@ def key(sub):
     index = sub.slice
     return index.value if isinstance(index, ast.Index) else index
 '''
-    assert [what for _, what in _violations(unsafe)] == ["ast.unparse", ".slice"]
-    assert _violations(safe) == []
+    assert [what for _, what in _violations(parse_text(unsafe))] == ["ast.unparse", ".slice"]
+    assert _violations(parse_text(safe)) == []
 
 
 def test_no_py38_unsafe_ast_use_in_the_package():
-    offenders = []
-    for py in sorted(_SRC.rglob("*.py")):
-        offenders += [f"{py.relative_to(_SRC).as_posix()}:{line} {what}" for line, what in _violations(py.read_text(encoding="utf-8", errors="replace"))]
+    offenders = [one.message for one in findings_over(_SRC, _unsafe_uses_in, min_files=150, allow_unparsed=False, use_git=None)]
     assert offenders == [], (  # audit-exempt: source_text_assertion -- the source is parsed and the violations are AST findings; the assertion is on those, not on a text substring
         "python 3.8 is supported: use getattr(ast, 'unparse', ast.dump)(node) instead of ast.unparse, and "
         "_base._subscript_index(node) instead of reading Subscript.slice directly:\n  " + "\n  ".join(offenders)

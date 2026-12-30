@@ -32,13 +32,13 @@ import sys
 from pathlib import Path
 
 import pytest
+from py_ci_shared._core import Finding, ParsedFile, nodes_of
+from py_ci_shared._core.gate_scan import findings_over
 
 import pyutilz
 
 PYUTILZ_DIR = Path(pyutilz.__file__).resolve().parent
 _BASELINE_PATH = Path(__file__).resolve().parent / "_logger_lazy_baseline.json"
-
-_EXEMPT_PATH_FRAGMENTS = ("__pycache__", "tests")
 
 # Methods we audit. WARNING / ERROR / CRITICAL paths are exempt because
 # (a) they're rare relative to INFO/DEBUG, (b) f-string is more
@@ -83,34 +83,20 @@ def _first_arg_is_eager_format(call: ast.Call) -> bool:
     return False
 
 
-def _build_offending_set() -> set[str]:
-    out: set[str] = set()
-    for py in PYUTILZ_DIR.rglob("*.py"):
-        if any(frag in py.parts for frag in _EXEMPT_PATH_FRAGMENTS):
-            continue
-        if py.name.endswith(".py.old"):
-            continue
-        try:
-            src = py.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError):
-            continue
-        try:
-            tree = ast.parse(src)
-        except SyntaxError:
-            continue
-        rel = py.relative_to(PYUTILZ_DIR).as_posix()
-        for node in ast.walk(tree):
-            if not isinstance(node, ast.Call):
-                continue
-            if not _is_logger_call(node):
-                continue
-            if _first_arg_is_eager_format(node):
-                out.add(f"{rel}:{node.lineno}")
-    return out
+def _eager_calls_in(parsed: ParsedFile) -> list[Finding]:
+    return [
+        Finding(parsed.rel, node.lineno, "eager-log-format", f"{parsed.rel}:{node.lineno}")
+        for node in nodes_of(parsed.tree, ast.Call)
+        if _is_logger_call(node) and _first_arg_is_eager_format(node)
+    ]
+
+
+def _build_offending_set(root: Path, min_files: int) -> set[str]:
+    return {one.message for one in findings_over(root, _eager_calls_in, min_files=min_files, allow_unparsed=False, use_git=None)}
 
 
 def test_no_new_eager_log_format_on_debug_or_info():
-    current = _build_offending_set()
+    current = _build_offending_set(PYUTILZ_DIR, min_files=150)
 
     if _refresh_requested() or not _BASELINE_PATH.exists():
         _BASELINE_PATH.write_text(jsonlib.dumps(sorted(current), indent=True), encoding="utf-8")
@@ -137,3 +123,9 @@ def test_no_new_eager_log_format_on_debug_or_info():
             f"so disabled log levels can skip the format work, OR "
             f"refresh the baseline if intentional:\n  " + "\n  ".join(new[:30]) + (f"\n  ... and {len(new) - 30} more" if len(new) > 30 else "")
         )
+
+
+def test_the_scan_finds_every_eager_form(tmp_path):
+    lines = ["logger.info(f'{n} rows')", "logger.debug('%d rows' % n)", "log.info('{} rows'.format(n))", "logger.info('rows: ' + n)", "logger.info('%d rows', n)", "logger.info(f'rows')", "logger.error(f'{n}')"]
+    (tmp_path / "calls.py").write_text("\n".join(lines), encoding="utf-8")
+    assert _build_offending_set(tmp_path, min_files=1) == {"calls.py:1", "calls.py:2", "calls.py:3", "calls.py:4"}

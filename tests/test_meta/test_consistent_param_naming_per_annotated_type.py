@@ -41,10 +41,11 @@ from collections import defaultdict
 from pathlib import Path
 
 import pytest
+from py_ci_shared._core import Finding, ParsedFile
+from py_ci_shared._core.gate_scan import findings_over
 
 import pyutilz
 
-_REPO_ROOT = Path(pyutilz.__file__).resolve().parents[2]
 _SRC_DIR = Path(pyutilz.__file__).resolve().parent
 _BASELINE_PATH = Path(__file__).resolve().parent / "_param_naming_baseline.json"
 
@@ -83,47 +84,32 @@ def _dotted_annotation(ann: ast.expr | None) -> str | None:
     return None
 
 
-def _build_findings() -> set[str]:
-    out: set[str] = set()
-    for py in _SRC_DIR.rglob("*.py"):
-        if "__pycache__" in py.parts:
+def _differing_names_in(parsed: ParsedFile) -> list[Finding]:
+    """The public functions of one file whose first parameter has the type of a sibling's and another name."""
+    groups: dict[str, set[tuple[str, str, int]]] = defaultdict(set)
+    for node in parsed.tree.body:
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) or node.name.startswith("_"):
             continue
-        try:
-            src = py.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError):
-            continue
-        try:
-            tree = ast.parse(src)
-        except SyntaxError:
-            continue
-        rel = py.relative_to(_REPO_ROOT).as_posix()
-        groups: dict[str, set[tuple[str, str]]] = defaultdict(set)
-        for node in tree.body:
-            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) or node.name.startswith("_"):
-                continue
-            params = list(node.args.posonlyargs) + list(node.args.args)
-            if not params:
-                continue
-            first = params[0]
-            if first.arg == "self":
-                if len(params) < 2:
-                    continue
-                first = params[1]
-            ann = _dotted_annotation(first.annotation)
-            if ann is None:
-                continue
-            groups[ann].add((node.name, first.arg))
-        for ann, items in groups.items():
-            param_names = {p for _, p in items}
-            if len(param_names) < 2:
-                continue
-            for funcname, paramname in sorted(items):
-                out.add(f"{rel} {ann}::{funcname}({paramname})")
-    return out
+        params = [*node.args.posonlyargs, *node.args.args]
+        if params and params[0].arg == "self":
+            params = params[1:]
+        ann = _dotted_annotation(params[0].annotation) if params else None
+        if ann is not None:
+            groups[ann].add((node.name, params[0].arg, node.lineno))
+    return [
+        Finding(parsed.rel, line, "param-naming", f"src/pyutilz/{parsed.rel} {ann}::{function}({param})")
+        for ann, items in groups.items()
+        if len({param for _, param, _ in items}) > 1
+        for function, param, line in sorted(items)
+    ]
+
+
+def _build_findings(root: Path, min_files: int) -> set[str]:
+    return {one.message for one in findings_over(root, _differing_names_in, min_files=min_files, allow_unparsed=False, use_git=None)}
 
 
 def test_no_new_param_naming_inconsistency_per_annotated_type():
-    current = _build_findings()
+    current = _build_findings(_SRC_DIR, min_files=150)
 
     if _refresh_requested() or not _BASELINE_PATH.exists():
         _BASELINE_PATH.write_text(jsonlib.dumps(sorted(current), indent=True), encoding="utf-8")
@@ -151,3 +137,9 @@ def test_no_new_param_naming_inconsistency_per_annotated_type():
             f"polarslib.py's entropy_for_column/mi_for_column ``bins``), refresh the baseline "
             f"after reviewing:\n  " + "\n  ".join(new[:30]) + (f"\n  ... and {len(new) - 30} more" if len(new) > 30 else "")
         )
+
+
+def test_the_scan_finds_two_names_for_one_type(tmp_path):
+    (tmp_path / "frames.py").write_text("def a(df: pd.DataFrame): ...\ndef b(ds: pd.DataFrame): ...\ndef c(x: pl.DataFrame): ...\ndef d(n: int): ...\ndef e(k: int): ...\n", encoding="utf-8")
+    (tmp_path / "even.py").write_text("def a(df: pd.DataFrame): ...\ndef b(df: pd.DataFrame): ...\n", encoding="utf-8")
+    assert _build_findings(tmp_path, min_files=1) == {"src/pyutilz/frames.py pd.DataFrame::a(df)", "src/pyutilz/frames.py pd.DataFrame::b(ds)"}
