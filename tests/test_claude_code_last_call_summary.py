@@ -13,7 +13,7 @@ from pyutilz.core import jsonlib
 from pyutilz.dev.attempt_archive import metadata_from_provider
 from pyutilz.llm import claude_code_provider as ccp
 from pyutilz.llm._claude_code_accounting import cost_by_model
-from pyutilz.llm.exceptions import ClaudeCodeCallError
+from pyutilz.llm.exceptions import ClaudeCodeCallError, LLMTruncationError
 
 _ANSWERED = {
     "type": "result",
@@ -75,7 +75,7 @@ def _after_one_call(monkeypatch, events: "list[dict]", read=lambda provider: pro
     async def go():
         try:
             outcome: object = await provider.generate("ping")
-        except ClaudeCodeCallError as error:
+        except (ClaudeCodeCallError, LLMTruncationError) as error:
             outcome = error
         return outcome, read(provider)
 
@@ -84,7 +84,7 @@ def _after_one_call(monkeypatch, events: "list[dict]", read=lambda provider: pro
 
 def test_a_call_names_the_model_the_whole_prompt_the_ending_and_the_cost_of_each_model(monkeypatch):
     answer, summary = _after_one_call(monkeypatch, [_assistant("claude-sonnet-5-5"), _ANSWERED])
-    assert answer == "pong"
+    assert isinstance(answer, LLMTruncationError) and answer.partial_text == "pong", "an answer cut at the ceiling is an error that carries its text"
     assert summary == {
         "requested_model": "claude-sonnet-5-5",
         "upstream_model": "claude-sonnet-5-5",

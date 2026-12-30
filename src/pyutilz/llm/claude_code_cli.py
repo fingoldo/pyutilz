@@ -430,12 +430,10 @@ def _consume_cli_stream(
         try:
             answer.observe(event)
         except LLMTruncationError as exc:
-            # The ``result`` event is not waited for; what is known of the call reaches the caller all the same. The stream does not state the size of a cut answer.
-            exc.details = {
-                "result_event": {
-                    "usage": answer.prompt_usage, "stop_reason": "max_tokens", "thinking_blocks": thinking_blocks, "thinking_text": capture.text(), "served_model": capture.model,
-                }
-            }
+            # A cut seen in the stream ends the call before its ``result`` event, so only the prompt's figures are known. A cut that the ``result`` event itself
+            # reports comes with the whole bill, and the caller gets it.
+            figures = event if event.get("type") == "result" else {"usage": answer.prompt_usage, "stop_reason": "max_tokens"}
+            exc.details = {"result_event": {**figures, "thinking_blocks": thinking_blocks, "thinking_text": capture.text(), "served_model": capture.model}}
             raise
         if event.get("type") == "result":
             result_event = event
