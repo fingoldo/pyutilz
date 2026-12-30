@@ -192,6 +192,20 @@ try:
                 raise
         _sc.SubprocessCLITransport._read_messages_impl = _patched_read_messages  # type: ignore[method-assign]
 
+        # -- PATCH 6: a stream left early is closed by the task that opened it --
+        async def _closing_query(*, prompt, options):
+            """Stand in for ``claude_code_sdk.query``, which leaves ``process_query`` open when it is closed itself. The event loop then closes that generator from
+            another task, and its task group cancels the one that made the call: the next await of the caller, a further question after a cut answer, was cancelled."""
+            os.environ["CLAUDE_CODE_ENTRYPOINT"] = "sdk-py"
+            messages = _cc_client.InternalClient().process_query(prompt=prompt, options=options)
+            try:
+                async for message in messages:
+                    yield message
+            finally:
+                await messages.aclose()  # type: ignore[attr-defined]  # an async generator, annotated as an iterator
+
+        cc_query = _closing_query
+
         # -- PATCH 5: the same executable as the CLI backend (never one of the current directory), and its whole process tree ended --
         _sc.SubprocessCLITransport._find_cli = lambda self: _find_claude_executable()  # type: ignore[method-assign]  # unused-ok: replaces a method
         _orig_close = _sc.SubprocessCLITransport.close

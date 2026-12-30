@@ -197,6 +197,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Claude Code, SDK backend: after an answer that ended early the next call of the same task was cancelled; the message stream is now closed by the task that opened it
 - `ClaudeCodeProvider`: an answer that hits the output ceiling raises `LLMTruncationError` with everything written so far in `partial_text`, on both backends. The CLI went on by itself, sometimes after replacing the prompt with a summary of it, and only the text of the last turn came back as the whole answer.
 - `secrets_scrub.DSN_PASSWORD_RE` and the throttle state in `dev.logginglib` are importable again; their removal broke consumers at import.
 - `json_pg_dumps`: text outside Latin-1 is quoted without a connection too; it raised, or lost letters.
