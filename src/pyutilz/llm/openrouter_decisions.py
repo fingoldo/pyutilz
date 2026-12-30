@@ -5,8 +5,14 @@ answer per question with probabilities attached. It is served on its own endpoin
 
 * ``POST https://openrouter.ai/api/v1/decisions`` with ``{model, state, questions}``. It began as ``/api/alpha/decisions``, and the
   documentation asks to move on from there: the body and the answers are the same (https://openrouter.ai/docs/guides/features/decisions).
-* ``questions`` maps an id to one of three question types: ``noul`` (yes/no, ``criteria: {"true", "false"}``),
-  ``choice`` (``criteria: {label: description}``) and ``score`` (``criteria: [low, ..., high]``).
+* ``questions`` maps an id to a judgment or to a value question. Judgments: ``noul`` (yes/no, ``criteria: {"true", "false"}``),
+  ``choice`` (``criteria: {label: description}``), ``score`` (``criteria: [low, ..., high]``), ``box`` (where in a picture, Jev only) and
+  ``multi_choice`` (every option that applies, Ant Digital only). Value questions: ``extract_*`` and ``multi_extract_*``, see ``ExtractQuestion``,
+  ``EstimateQuestion`` and ``ForecastQuestion``.
+* Files: ``image_part`` and its siblings make an item of ``state``, which judgments read; ``assets`` holds files by a key that the state or a question
+  names, and is the only way for value questions. What a model is documented not to take raises ``ValueError`` before anything is sent, see ``_decision_media``.
+* No model takes everything. A type that the model cannot serve is an HTTP 400, whose ``accepted_question_types`` say what it takes;
+  ``list_models`` names the models.
 * ``usage`` carries ``input_tokens`` / ``output_tokens`` / ``cost``, not chat's ``prompt_tokens``.
 
 Answer shapes, taken from a live call on 2026-09-25 against ``typesafe/jev-1.13`` (snapshot
@@ -18,7 +24,10 @@ Answer shapes, taken from a live call on 2026-09-25 against ``typesafe/jev-1.13`
 * ``score``: ``{"type": "score", "score": 0.85, "legend": {"0": level, ...}, "probabilities": {"0": p, ...},
   "confidence": c}``. ``score`` is the probability-weighted mean level index (a float), not a 0-based index.
 
-Not every provider returns ``probabilities``. One that declines a question answers it with ``{"type": "refusal"}``.
+Not every provider returns ``probabilities``. One that declines a question answers it with ``{"type": "refusal"}``; ``DecisionResult.refused`` names it.
+
+To read a number that is printed in a picture, ask a ``ChoiceQuestion`` over the possible numbers, or an ``ExtractQuestion`` for one cell at a time: lists of
+cells came back with items repeated or left out (measured on tables of medical articles, 2026-12-30).
 
 ``DecisionResult.missing`` names every question without a usable answer: one that the model left out or declined, and one whose
 answer does not fit it, a label that was never offered for instance. Callers treat it as an abstain.
@@ -29,9 +38,10 @@ from __future__ import annotations
 import contextlib
 import logging
 import time
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Union
+from datetime import date
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, Union
 
 if TYPE_CHECKING:
     from tenacity.wait import wait_base
@@ -43,6 +53,46 @@ except ImportError:  # optional extra 'llm': absent in a core-only install
     httpx = None
 
 from pyutilz.core.env_number import finite_float
+from pyutilz.llm._decision_answers import (
+    BoxAnswer,
+    DecisionAnswer,
+    EstimateAnswer,
+    ExtractedAnswer,
+    _float_map,
+    _opt_float,
+    parse_box,
+    parse_extracted,
+    parse_multi_choice,
+)
+from pyutilz.llm._decision_media import (
+    MediaPart,
+    audio_part,
+    check_media,
+    file_part,
+    holds_media,
+    image_part,
+    media_limits,
+    strings_in,
+    video_part,
+    wire_assets,
+    wire_media,
+)
+from pyutilz.llm._decision_models import MODEL_QUERIES, DecisionModel, merge_models
+from pyutilz.llm._decision_questions import (
+    JUDGMENTS,
+    MAX_CHOICE_OPTIONS,
+    MAX_SCORE_LEVELS,
+    VALUE_QUESTIONS,
+    BoxQuestion,
+    ChoiceQuestion,
+    EstimateQuestion,
+    ExtractQuestion,
+    ForecastQuestion,
+    MultiChoiceQuestion,
+    NoulQuestion,
+    Question,
+    ScoreQuestion,
+)
 from pyutilz.llm.config import resolve_api_key
 from pyutilz.llm.exceptions import LLMProviderError
 from pyutilz.llm._client_errors import is_transport_error, may_have_been_served, raise_provider_error
@@ -55,10 +105,45 @@ from pyutilz.text.secrets_scrub import log_excerpt
 
 logger = logging.getLogger(__name__)
 
+__all__ = [
+    "BASE_URL",
+    "DEFAULT_MAX_ATTEMPTS",
+    "DEFAULT_MODEL",
+    "DEFAULT_TIMEOUT_S",
+    "MAX_CHOICE_OPTIONS",
+    "MAX_RETRY_AFTER_S",
+    "MAX_SCORE_LEVELS",
+    "RETRYABLE_STATUSES",
+    "BoxAnswer",
+    "BoxQuestion",
+    "ChoiceQuestion",
+    "DecisionAnswer",
+    "DecisionModel",
+    "DecisionResult",
+    "EstimateAnswer",
+    "EstimateQuestion",
+    "ExtractQuestion",
+    "ExtractedAnswer",
+    "ForecastQuestion",
+    "MediaPart",
+    "MultiChoiceQuestion",
+    "NoulQuestion",
+    "OpenRouterDecisionsClient",
+    "OpenRouterDecisionsError",
+    "Question",
+    "ScoreQuestion",
+    "State",
+    "audio_part",
+    "build_payload",
+    "file_part",
+    "image_part",
+    "parse_answer",
+    "parse_response",
+    "video_part",
+]
+
 BASE_URL = "https://openrouter.ai/api/v1"
 DEFAULT_MODEL = "typesafe/jev-1.13"
-MAX_CHOICE_OPTIONS = 255
-MAX_SCORE_LEVELS = 10
 DEFAULT_TIMEOUT_S = 15.0
 DEFAULT_MAX_ATTEMPTS = 5
 #: The statuses after which the request is sent again: those of all clients of this package, but for two. An empty account (402) is reported at once,
@@ -96,96 +181,31 @@ class OpenRouterDecisionsError(LLMProviderError, RuntimeError):
         return self.status_code in RETRYABLE_STATUSES or self.unreadable
 
     @property
+    def accepted_question_types(self) -> List[str]:
+        """The question types that the model does take, when the call failed because it cannot serve one that was asked; empty for every other error."""
+        error = self.raw.get("error") if isinstance(self.raw, Mapping) else None
+        metadata = error.get("metadata") if isinstance(error, Mapping) else None
+        accepted = metadata.get("accepted_question_types") if isinstance(metadata, Mapping) else None
+        return [str(t) for t in accepted] if isinstance(accepted, list) else []
+
+    @property
     def unreadable(self) -> bool:
         """True when the server reported a success, but the body is no JSON object: the page of a proxy, or an answer that was cut off."""
         return self.status_code is not None and 200 <= self.status_code < 300
 
 
-@dataclass(frozen=True)
-class NoulQuestion:
-    """A yes/no question. ``true`` and ``false`` describe when each answer applies."""
-
-    instructions: str
-    true: str
-    false: str
-
-    def to_payload(self) -> Dict[str, Any]:
-        """The wire form of the question, after checking that no field is empty."""
-        if not self.instructions.strip() or not self.true.strip() or not self.false.strip():
-            raise ValueError("noul question needs non-empty instructions, true and false criteria")
-        return {"type": "noul", "instructions": self.instructions, "criteria": {"true": self.true, "false": self.false}}
-
-
-@dataclass(frozen=True)
-class ChoiceQuestion:
-    """A multiple-choice question: ``criteria`` maps each option label to its description (2 to 255 options)."""
-
-    instructions: str
-    criteria: Mapping[str, str]
-
-    def to_payload(self) -> Dict[str, Any]:
-        """The wire form of the question, after the option-count and label checks."""
-        n = len(self.criteria)
-        if not 2 <= n <= MAX_CHOICE_OPTIONS:
-            raise ValueError(f"choice question needs 2..{MAX_CHOICE_OPTIONS} options, got {n}")
-        if not self.instructions.strip():
-            raise ValueError("choice question needs non-empty instructions")
-        if any(not str(k).strip() for k in self.criteria):
-            raise ValueError("choice option labels must be non-empty")
-        return {"type": "choice", "instructions": self.instructions, "criteria": {str(k): str(v) for k, v in self.criteria.items()}}
-
-
-@dataclass(frozen=True)
-class ScoreQuestion:
-    """An ordered-score question: ``levels`` runs from lowest to highest (2 to 10 levels)."""
-
-    instructions: str
-    levels: Sequence[str]
-
-    def to_payload(self) -> Dict[str, Any]:
-        """The wire form of the question, after the level-count check."""
-        if isinstance(self.levels, str):
-            raise TypeError("score levels must be a sequence of strings, not one string")
-        n = len(self.levels)
-        if not 2 <= n <= MAX_SCORE_LEVELS:
-            raise ValueError(f"score question needs 2..{MAX_SCORE_LEVELS} levels, got {n}")
-        if not self.instructions.strip():
-            raise ValueError("score question needs non-empty instructions")
-        return {"type": "score", "instructions": self.instructions, "criteria": [str(x) for x in self.levels]}
-
-
-Question = Union[NoulQuestion, ChoiceQuestion, ScoreQuestion]
 # String forward references: a runtime alias is evaluated even under `from __future__ import annotations`, and
 # collections.abc classes are not subscriptable on Python 3.8 (collection error on every 3.8 CI leg).
-State = Union[str, "Mapping[str, Any]", "Sequence[str]"]
-
-
-@dataclass(frozen=True)
-class DecisionAnswer:
-    """One parsed answer.
-
-    ``value`` is ``bool`` for noul (``p_true >= 0.5``), the chosen label for choice, and the most probable
-    0-based level index for score. A score without ``probabilities`` does not say which level that is: its ``value``
-    is then ``expected_score``, the mean, rounded to the nearest index (a half to the even one).
-    ``probabilities`` is keyed by label for choice, by ``"true"``/``"false"``
-    for noul (derived from ``p_true``) and by level index as a string for score; it is empty when the provider
-    returned none. ``confidence`` is what the model reported, a measure of how concentrated the distribution is,
-    not of correctness; None when it reported none.
-    """
-
-    type: str
-    value: Union[bool, str, int]
-    probabilities: Dict[str, float]
-    confidence: Optional[float] = None
-    p_true: Optional[float] = None
-    expected_score: Optional[float] = None
-    legend: Dict[str, str] = field(default_factory=dict)
-    raw: Dict[str, Any] = field(default_factory=dict)
+State = Union[str, MediaPart, "Mapping[str, Any]", "Sequence[Union[str, MediaPart, Mapping[str, Any]]]"]
 
 
 @dataclass(frozen=True)
 class DecisionResult:
-    """A parsed decisions response. ``missing`` lists asked ids with no usable answer (treat as abstain)."""
+    """A parsed decisions response. ``missing`` lists asked ids with no usable answer (treat as abstain), ``refused`` those of them that the provider declined.
+
+    ``truncated`` says whether the model read only the beginning of the state, and ``state_text`` is the text that spans point into, when it was asked for;
+    both come with value questions only.
+    """
 
     answers: Dict[str, DecisionAnswer]  # audit-exempt: unread_declared_field -- part of the result, read by the caller
     missing: List[str]
@@ -197,6 +217,9 @@ class DecisionResult:
     cost_usd: Optional[float]
     latency_s: float  # audit-exempt: unread_declared_field -- part of the result, read by the caller
     raw: Dict[str, Any] = field(default_factory=dict)
+    refused: List[str] = field(default_factory=list)  # audit-exempt: unread_declared_field -- part of the result, read by the caller
+    truncated: Optional[bool] = None
+    state_text: Optional[str] = None  # audit-exempt: unread_declared_field -- part of the result, read by the caller
 
     @property
     def cost_reported(self) -> bool:
@@ -204,28 +227,91 @@ class DecisionResult:
         return self.cost_usd is not None
 
 
-def build_payload(model: str, state: State, questions: Mapping[str, Question], *, allow_moving_alias: bool = False) -> Dict[str, Any]:
-    """Build the request body, raising ``ValueError``/``TypeError`` on any limit violation before a call is spent."""
+def build_payload(
+    model: str,
+    state: Optional[State],
+    questions: Mapping[str, Question],
+    *,
+    allow_moving_alias: bool = False,
+    assets: Optional[Mapping[str, MediaPart]] = None,
+    reference_date: Union[str, date, None] = None,
+    provider: Optional[Mapping[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Build the request body, raising ``ValueError``/``TypeError`` on any limit violation before a call is spent.
+
+    Args:
+        model: model id.
+        state: what is judged or read. It may be empty or None when there are ``assets`` and every question extracts a value: the files are then what is read.
+        questions: the questions by id. Letters, digits, ``_`` and ``-``, 64 of them at most, make an id that every model takes.
+        allow_moving_alias: allows a model such as ``~typesafe/jev-latest``, which is another model from time to time.
+        assets: files by key. Each key has to stand in the state or a question. On most models that is an item of the ``state`` list which is the key and
+            nothing else; Jev and Microsoft-Decision find it inside a longer text too.
+        reference_date: the day from which dates without a year are read.
+        provider: OpenRouter's routing preferences, and settings of a provider under ``options``.
+    """
+    _check_model_id(model, allow_moving_alias)
+    if not questions:
+        raise ValueError("at least one question is required")
+    parts: List[Tuple[MediaPart, int]] = []
+    values = [isinstance(q, VALUE_QUESTIONS) for q in questions.values()]
+    read_as_files = bool(assets) and all(values) and (state is None or (isinstance(state, str) and not state.strip()))
+    payload: Dict[str, Any] = {"model": model}
+    if not read_as_files:
+        payload["state"] = _wire_state(state, parts)
+    payload["questions"] = _wire_questions(questions)
+    _check_places_of_media(model, holds_media(payload.get("state")), bool(assets), questions, parts)
+    if assets:
+        wire_questions = [{k: v for k, v in q.items() if k != "type"} for q in payload["questions"].values()]
+        texts = [*strings_in(payload.get("state")), *strings_in(wire_questions)]
+        payload["assets"] = wire_assets(assets, texts, judgments_only=not any(values), unnamed_ok=read_as_files)
+    check_media(model, [part for part, _ in parts] + list((assets or {}).values()))
+    if reference_date is not None:
+        payload["reference_date"] = _iso_day(reference_date)
+    if provider is not None:
+        payload["provider"] = dict(provider)
+    return payload
+
+
+def _check_model_id(model: str, allow_moving_alias: bool) -> None:
+    """Refuse an empty id, and an alias that is another model from time to time unless the caller wants one."""
     if not model:
         raise ValueError("model is required")
     if model.startswith("~") and not allow_moving_alias:
         raise ValueError(f"{model!r} is a moving alias; pin a version such as {DEFAULT_MODEL!r} or pass allow_moving_alias=True")
-    if not questions:
-        raise ValueError("at least one question is required")
-    wire_state = _wire_state(state)
-    return {"model": model, "state": wire_state, "questions": _wire_questions(questions)}
 
 
-def _wire_state(state: State) -> Any:
-    """Validate ``state`` and return the JSON-ready form sent on the wire."""
-    if isinstance(state, str):
-        if not state.strip():
+def _check_places_of_media(model: str, in_state: bool, has_assets: bool, questions: Mapping[str, Question], parts: Sequence[Tuple[MediaPart, int]]) -> None:
+    """Refuse media where the questions or the model do not read them."""
+    if in_state and any(isinstance(q, VALUE_QUESTIONS) for q in questions.values()):
+        raise ValueError("questions that extract a value do not read media in the state; pass the files as assets")
+    if not in_state and not has_assets and any(isinstance(q, BoxQuestion) for q in questions.values()):
+        raise ValueError("a box question needs a picture in the state or among the assets")
+    if any(depth > 1 and (part.kind != "image" or not media_limits(model).nested) for part, depth in parts):
+        raise ValueError(f"{model} reads media only as an item of the state list, not inside an object")
+
+
+def _iso_day(day: Union[str, date]) -> str:
+    """A day as ``YYYY-MM-DD``; ``ValueError`` for a text that is none."""
+    return (date.fromisoformat(day) if isinstance(day, str) else day).strftime("%Y-%m-%d")
+
+
+def _is_bytes(value: object) -> bool:
+    """Bytes are a sequence too, of numbers, and no state."""
+    return isinstance(value, (bytes, bytearray))
+
+
+def _wire_state(state: Optional[State], parts: List[Tuple[MediaPart, int]]) -> Any:
+    """Validate ``state`` and return the JSON-ready form sent on the wire. The media parts in it are added to ``parts`` with their depth."""
+    if state is None or isinstance(state, str):
+        if state is None or not state.strip():
             raise ValueError("state must not be empty")
         return state
-    if isinstance(state, Mapping):
-        return dict(state)
-    if isinstance(state, Sequence) and all(isinstance(s, str) for s in state):
-        return list(state)
+    if isinstance(state, (Mapping, MediaPart)):
+        return wire_media(state, parts)
+    if isinstance(state, Sequence) and not _is_bytes(state):
+        if all(isinstance(s, (str, MediaPart, Mapping)) for s in state):
+            return wire_media(list(state), parts)
+        raise TypeError("the items of a state list must be strings, media parts or mappings")
     raise TypeError("state must be a string, a mapping or a sequence of strings")
 
 
@@ -235,7 +321,7 @@ def _wire_questions(questions: Mapping[str, Question]) -> Dict[str, Any]:
     for qid, q in questions.items():
         if not isinstance(qid, str) or not qid.strip():
             raise ValueError(f"question ids must be non-empty strings, got {qid!r}")
-        if not isinstance(q, (NoulQuestion, ChoiceQuestion, ScoreQuestion)):
+        if not isinstance(q, (*JUDGMENTS, *VALUE_QUESTIONS)):
             raise TypeError(f"question {qid!r}: unsupported type {type(q).__name__}")
         try:
             wire_q[qid] = q.to_payload()
@@ -244,54 +330,64 @@ def _wire_questions(questions: Mapping[str, Question]) -> Dict[str, Any]:
     return wire_q
 
 
-def _float_map(obj: Any) -> Dict[str, float]:
-    """A ``{key: number}`` object as ``{str: float}``; anything else gives an empty dict."""
-    if not isinstance(obj, Mapping):
-        return {}
-    numbers = {str(k): _opt_float(v) for k, v in obj.items()}
-    return {k: number for k, number in numbers.items() if number is not None}
+def _parse_noul(item: Mapping[str, Any]) -> Optional[DecisionAnswer]:
+    """A yes-or-no answer with the probability of yes."""
+    p = _opt_float(item.get("noul"))
+    if isinstance(item.get("noul"), bool):  # the docs' boolean form, in case the live shape changes back
+        p = 1.0 if item["noul"] else 0.0
+    if p is None:
+        return None
+    conf = _opt_float(item.get("confidence"))
+    return DecisionAnswer(type="noul", value=p >= 0.5, probabilities={"true": p, "false": 1.0 - p}, confidence=conf, p_true=p, raw=dict(item))
 
 
-def _opt_float(v: Any) -> Optional[float]:
-    """A number as float; None for a missing or non-numeric value, ``nan`` and ``inf``."""
-    return finite_float(v) if isinstance(v, (int, float)) else None
+def _parse_choice(item: Mapping[str, Any]) -> Optional[DecisionAnswer]:
+    """One option out of several."""
+    choice = item.get("choice")
+    if not isinstance(choice, str) or not choice:
+        return None
+    return DecisionAnswer(type="choice", value=choice, probabilities=_float_map(item.get("probabilities")), confidence=_opt_float(item.get("confidence")), raw=dict(item))
+
+
+def _parse_score(item: Mapping[str, Any]) -> Optional[DecisionAnswer]:
+    """A level of a scale: the most probable one, or the expected score rounded where no probabilities came."""
+    probs = _float_map(item.get("probabilities"))
+    legend = {str(k): str(v) for k, v in item["legend"].items()} if isinstance(item.get("legend"), Mapping) else {}
+    expected = _opt_float(item.get("score"))
+    if probs:
+        best = max(probs.items(), key=lambda kv: kv[1])[0]
+        try:
+            idx = int(best)
+        except ValueError as exc:
+            logger.warning("parse_answer: answer index is not an integer, answer is None: %s: %s", type(exc).__name__, exc)
+            return None
+    elif expected is not None:
+        idx = round(expected)
+    else:
+        return None
+    conf = _opt_float(item.get("confidence"))
+    return DecisionAnswer(type="score", value=idx, probabilities=probs, confidence=conf, expected_score=expected, legend=legend, raw=dict(item))
+
+
+_PARSERS: Dict[str, Callable[[Mapping[str, Any]], Optional[DecisionAnswer]]] = {
+    "noul": _parse_noul,
+    "box": parse_box,
+    "multi_choice": parse_multi_choice,
+    "choice": _parse_choice,
+    "score": _parse_score,
+}
 
 
 def parse_answer(qtype: str, item: Mapping[str, Any]) -> Optional[DecisionAnswer]:
     """Map one ``answers[id]`` object to a ``DecisionAnswer``; None when it does not carry a usable answer."""
     atype = str(item.get("type") or qtype)
-    raw = dict(item)
-    conf = _opt_float(item.get("confidence"))
-    if atype == "noul":
-        p = _opt_float(item.get("noul"))
-        if isinstance(item.get("noul"), bool):  # the docs' boolean form, in case the live shape changes back
-            p = 1.0 if item["noul"] else 0.0
-        if p is None:
-            return None
-        return DecisionAnswer(type="noul", value=p >= 0.5, probabilities={"true": p, "false": 1.0 - p}, confidence=conf, p_true=p, raw=raw)
-    probs = _float_map(item.get("probabilities"))
-    if atype == "choice":
-        choice = item.get("choice")
-        if not isinstance(choice, str) or not choice:
-            return None
-        return DecisionAnswer(type="choice", value=choice, probabilities=probs, confidence=conf, raw=raw)
-    if atype == "score":
-        legend = {str(k): str(v) for k, v in item["legend"].items()} if isinstance(item.get("legend"), Mapping) else {}
-        expected = _opt_float(item.get("score"))
-        if probs:
-            best = max(probs.items(), key=lambda kv: kv[1])[0]
-            try:
-                idx = int(best)
-            except ValueError as exc:
-                logger.warning("parse_answer: answer index is not an integer, answer is None: %s: %s", type(exc).__name__, exc)
-                return None
-        elif expected is not None:
-            idx = round(expected)
-        else:
-            return None
-        return DecisionAnswer(type="score", value=idx, probabilities=probs, confidence=conf, expected_score=expected, legend=legend, raw=raw)
-    logger.warning("decisions: unknown answer type %r", atype)
-    return None
+    if atype.startswith(("extract_", "multi_extract_")):
+        return parse_extracted(atype, item)
+    parser = _PARSERS.get(atype)
+    if parser is None:
+        logger.warning("decisions: unknown answer type %r", atype)
+        return None
+    return parser(item)
 
 
 def _answer_to(qid: str, question: Question, item: Any) -> Optional[DecisionAnswer]:
@@ -312,6 +408,8 @@ def _answer_to(qid: str, question: Question, item: Any) -> Optional[DecisionAnsw
         why = f"it is of type {answer.type}, and the question of type {asked['type']}"
     elif answer.type == "choice" and answer.value not in asked["criteria"]:
         why = f"no such option: {log_excerpt(str(answer.value), 100)!r}"
+    elif answer.type == "multi_choice" and not set(answer.value) <= set(asked["criteria"]):
+        why = f"no such option among {log_excerpt(str(answer.value), 100)!r}"
     elif answer.type == "score" and not 0 <= int(answer.value) < len(asked["criteria"]):
         why = f"no such level: {answer.value} of {len(asked['criteria'])}"
     else:
@@ -328,12 +426,19 @@ def parse_response(body: Mapping[str, Any], questions: Mapping[str, Question], *
     answers_raw = answers_raw if isinstance(answers_raw, Mapping) else {}
     answers: Dict[str, DecisionAnswer] = {}
     missing: List[str] = []
+    refused: List[str] = []
     for qid, question in questions.items():
         answer = _answer_to(qid, question, answers_raw.get(qid))
-        if answer is None:
-            missing.append(qid)
-        else:
+        if answer is not None:
             answers[qid] = answer
+            continue
+        missing.append(qid)
+        item = answers_raw.get(qid)
+        if isinstance(item, Mapping) and item.get("type") == "refusal":
+            refused.append(qid)
+    truncated, state_text = body.get("truncated"), body.get("state_text")
+    if truncated is True:
+        logger.warning("decisions %s: the model read only the beginning of the state", body.get("id"))
     usage = body.get("usage")
     usage = usage if isinstance(usage, Mapping) else {}
     return DecisionResult(
@@ -347,6 +452,9 @@ def parse_response(body: Mapping[str, Any], questions: Mapping[str, Question], *
         cost_usd=finite_float(usage.get("cost")),
         latency_s=latency_s,
         raw=dict(body),
+        refused=refused,
+        truncated=truncated if isinstance(truncated, bool) else None,
+        state_text=state_text if isinstance(state_text, str) else None,
     )
 
 
@@ -527,14 +635,17 @@ class OpenRouterDecisionsClient:
 
     def decide(
         self,
-        state: State,
+        state: Optional[State],
         questions: Mapping[str, Question],
         *,
         model: str = DEFAULT_MODEL,
         allow_moving_alias: bool = False,
+        assets: Optional[Mapping[str, MediaPart]] = None,
+        reference_date: Union[str, date, None] = None,
+        provider: Optional[Mapping[str, Any]] = None,
     ) -> DecisionResult:
-        """Ask ``questions`` about ``state``; limits are checked before any HTTP call, transient failures retried."""
-        payload = build_payload(model, state, questions, allow_moving_alias=allow_moving_alias)
+        """Ask ``questions`` about ``state``; limits are checked before any HTTP call, transient failures retried. ``build_payload`` explains the rest."""
+        payload = build_payload(model, state, questions, allow_moving_alias=allow_moving_alias, assets=assets, reference_date=reference_date, provider=provider)
         from tenacity import Retrying
 
         try:
@@ -548,14 +659,17 @@ class OpenRouterDecisionsClient:
 
     async def adecide(
         self,
-        state: State,
+        state: Optional[State],
         questions: Mapping[str, Question],
         *,
         model: str = DEFAULT_MODEL,
         allow_moving_alias: bool = False,
+        assets: Optional[Mapping[str, MediaPart]] = None,
+        reference_date: Union[str, date, None] = None,
+        provider: Optional[Mapping[str, Any]] = None,
     ) -> DecisionResult:
         """Async ``decide``."""
-        payload = build_payload(model, state, questions, allow_moving_alias=allow_moving_alias)
+        payload = build_payload(model, state, questions, allow_moving_alias=allow_moving_alias, assets=assets, reference_date=reference_date, provider=provider)
         from tenacity import AsyncRetrying
 
         try:
@@ -566,3 +680,37 @@ class OpenRouterDecisionsClient:
         except Exception as exc:
             raise_provider_error(exc)
         return self._account(result)
+
+    def list_models(self, *, reads: Optional[str] = None, judges: Optional[bool] = None, extracts: Optional[bool] = None) -> List[DecisionModel]:
+        """The models that the API lists now, with their inputs and prices.
+
+        Args:
+            reads: only models with this input: ``text``, ``image``, ``file``, ``audio`` or ``video``.
+            judges: True for the models that answer noul, choice and the like, False for the others.
+            extracts: True for the models that answer ``extract_*``, False for the others.
+        """
+        from tenacity import Retrying
+
+        bodies: List[Dict[str, Any]] = []
+        try:
+            for query in MODEL_QUERIES:
+                for attempt in Retrying(**self._retry_kwargs):
+                    with attempt:
+                        bodies.append(_check_response(self._client.get("/models", params=query)))  # audit-exempt: missing_network_timeout -- the client is built with a timeout
+        except Exception as exc:
+            raise_provider_error(exc)
+        return merge_models(bodies, reads=reads, judges=judges, extracts=extracts)
+
+    async def alist_models(self, *, reads: Optional[str] = None, judges: Optional[bool] = None, extracts: Optional[bool] = None) -> List[DecisionModel]:
+        """Async ``list_models``."""
+        from tenacity import AsyncRetrying
+
+        bodies: List[Dict[str, Any]] = []
+        try:
+            for query in MODEL_QUERIES:
+                async for attempt in AsyncRetrying(**self._retry_kwargs):
+                    with attempt:
+                        bodies.append(_check_response(await self._aclient.get("/models", params=query)))
+        except Exception as exc:
+            raise_provider_error(exc)
+        return merge_models(bodies, reads=reads, judges=judges, extracts=extracts)
